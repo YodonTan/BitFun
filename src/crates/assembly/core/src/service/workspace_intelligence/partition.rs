@@ -9,10 +9,14 @@
 //! touches storage, and otherwise forwards the caller's own scope key to the
 //! store unchanged.
 //!
-//! What this slice persists: the partition root and the `partition_state` shape
-//! only. `cursor` and `incarnation_token` are shape-only values here; consuming a
-//! cursor or advancing an incarnation is WP1.4/WP1.5 work and is not delivered by
-//! this module.
+//! What this slice persists: the partition root and the v2 shape, which is
+//! `partition_state` plus the two content tables `cognition_entries` and
+//! `cognition_dependencies` and their indexes. [`WorkspaceIntelligenceCognition::initialize`]
+//! creates that shape for a scope that has no record yet and upgrades a v1 record
+//! to it; [`WorkspaceIntelligenceCognition::observe`] and
+//! [`WorkspaceIntelligenceCognition::read_entries`] only read. `cursor` and
+//! `incarnation_token` are shape-only values here; consuming a cursor or advancing
+//! an incarnation is WP1.4/WP1.5 work and is not delivered by this module.
 //!
 //! What this module deliberately does not deliver:
 //!
@@ -83,7 +87,8 @@ impl WorkspaceIntelligenceCognition {
         &self.host
     }
 
-    /// Creates the v1 cognition partition of `scope` if it does not exist yet.
+    /// Creates the v2 cognition partition of `scope` if it does not exist yet, and
+    /// upgrades an existing v1 partition to v2.
     ///
     /// A scope owned by another host is rejected with
     /// [`CognitionError::HostScopeMismatch`] before any store call, so a foreign
@@ -93,9 +98,14 @@ impl WorkspaceIntelligenceCognition {
     /// same single encoding the control slice uses. Nothing is derived from a
     /// path, and no default or fallback scope exists.
     ///
-    /// This call persists the partition root and the `partition_state` shape only.
-    /// It assigns no cursor and no incarnation token: cursor consumption is
-    /// WP1.5 and incarnation advancement is WP1.4.
+    /// The returned [`CognitionInitialization`] names which of the three outcomes
+    /// happened: [`CognitionInitialization::Initialized`] when this call created the
+    /// v2 schema and its single partition row,
+    /// [`CognitionInitialization::Upgraded`] when it added the two content tables and
+    /// the version stamp to a v1 record without rewriting any partition field, and
+    /// [`CognitionInitialization::Existing`] when the record was already v2 and was
+    /// read without writing a user field. It assigns no cursor and no incarnation
+    /// token: cursor consumption is WP1.5 and incarnation advancement is WP1.4.
     pub(crate) fn initialize(
         &self,
         scope: &WorkspaceControlScope,

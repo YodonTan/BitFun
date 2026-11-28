@@ -9,10 +9,10 @@
 //! # One scope encoder, one partition key
 //!
 //! The store names a record and filters stored rows by the lowercase-hex SHA-256 of
-//! [`WorkspaceControlScope::as_str`]. That digest helper is crate-private in the
-//! services store, so [`partition_key_for_scope`] reproduces the same digest over
-//! the same bytes. The two must stay in step: a change on either side is a storage
-//! format change, and the round-trip test below pins the agreement.
+//! [`WorkspaceControlScope::as_str`], and it derives the stored
+//! `workspace_partition` column from that same digest itself. This module therefore
+//! supplies no partition key: it hands the scope string to the store, and the
+//! round-trip test below pins the agreement by reading the committed row back.
 //!
 //! # Storage root
 //!
@@ -38,7 +38,6 @@ use openbitfun_services_core::workspace_intelligence_cognition::{
     EntryRetirement, NewCognitionEntry, StoredCognitionEntry,
     WorkspaceIntelligenceCognitionError, WorkspaceIntelligenceCognitionStore,
 };
-use sha2::{Digest, Sha256};
 
 use crate::infrastructure::PathManager;
 
@@ -262,7 +261,6 @@ fn new_cognition_entry(
         authority: AUTHORITY_HUMAN.to_string(),
         state: state_code(CognitionState::Active).to_string(),
         statement: validated.statement.clone(),
-        workspace_partition: String::new(),
         visibility: PARTITION_VISIBILITY.to_string(),
         shared_scope: None,
         shared_authorization: None,
@@ -284,9 +282,8 @@ async fn write_entry(
     paths: &PathManager,
     store_scope: String,
     expected_cursor: Option<String>,
-    mut entry: NewCognitionEntry,
+    entry: NewCognitionEntry,
 ) -> Result<HumanEntryReceipt, EntryWriteError> {
-    entry.workspace_partition = partition_key_for_scope(&store_scope);
     let entry_id = entry.entry_id.clone();
     let store = cognition_store(paths);
     let committed = tokio::task::spawn_blocking(move || {
@@ -362,16 +359,6 @@ async fn read_entries(
 /// read through that handle observe the same record.
 fn cognition_store(paths: &PathManager) -> WorkspaceIntelligenceCognitionStore {
     WorkspaceIntelligenceCognitionStore::new(paths.workspace_intelligence_cognition_dir())
-}
-
-/// The stored `workspace_partition` value of one scope string.
-///
-/// This must equal the digest the store derives from the same scope bytes: the
-/// store selects rows by that value, so a different digest would store a row no
-/// reader ever sees. The digest is lowercase hex SHA-256 of
-/// [`WorkspaceControlScope::as_str`], exactly as the store computes it.
-pub(crate) fn partition_key_for_scope(store_scope: &str) -> String {
-    format!("{:x}", Sha256::digest(store_scope.as_bytes()))
 }
 
 /// Maps one store failure onto the typed entry write error.
@@ -509,8 +496,9 @@ mod tests {
         assert_eq!(stored[0].observed_at_unix_ms, NOW);
         assert_eq!(stored[0].shared_scope, None);
         // Reading one row back through the store is itself the evidence that the
-        // partition key core wrote equals the digest the store selects by: a
-        // different key would have stored a row this read cannot see.
+        // stored partition column is the digest the store selects by: the commit
+        // writes that column itself, and a row under any other key would be
+        // invisible to this read.
         let validated = validate_human_entry(&human("ship the scoped read"))
             .expect("the fixture statement is acceptable");
         assert_eq!(
@@ -663,7 +651,6 @@ mod tests {
             authority: "derived".to_string(),
             state: "active".to_string(),
             statement: "derived text".to_string(),
-            workspace_partition: partition_key_for_scope(&scope),
             visibility: "partition".to_string(),
             shared_scope: None,
             shared_authorization: None,

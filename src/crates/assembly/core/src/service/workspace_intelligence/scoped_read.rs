@@ -16,15 +16,20 @@
 //! and reads this host's cognition partition; both halves stay apart so the
 //! decision can be tested without a filesystem.
 //!
-//! # What a permitted read returns today
+//! # What a permitted read returns
 //!
-//! Nothing. The v1 cognition partition holds the partition state only (cursor and
-//! incarnation token) and no content table has been written yet, so the IO half
-//! reports [`ScopedReadDiagnostic::PartitionV1NoContent`] and no entries. An empty
-//! read never falls back to the legacy global memory files: a permitted scoped
-//! read that finds nothing injects nothing, because mixing another workspace's
-//! content into this workspace's prompt is exactly what the scoped read exists to
-//! prevent.
+//! The eligible content of this workspace's own v2 partition, projected into
+//! [`ScopedMemoryEntry`] and bounded by the injection limits of
+//! [`super::entries_contract`]. A v2 partition whose rows are all inactive,
+//! expired, shared or a commitment without a validity bound answers
+//! [`ScopedReadDiagnostic::NoEligibleEntries`] and no entries. A v1 partition is
+//! the explicit degraded case: it holds the partition state only and no content
+//! table, so the IO half answers
+//! [`ScopedReadDiagnostic::PartitionV1NoContent`] and never upgrades the record to
+//! read it. An empty read never falls back to the legacy global memory files: a
+//! permitted scoped read that finds nothing injects nothing, because mixing another
+//! workspace's content into this workspace's prompt is exactly what the scoped read
+//! exists to prevent.
 //!
 //! The global `memories.use_memories` switch still gates the section: a permitted
 //! tier is necessary but not sufficient, and this contract never overrides the
@@ -74,10 +79,10 @@ impl ScopedMemoryReadContext {
 
 /// One narrow cognition record a scoped read would carry into the prompt.
 ///
-/// It keeps the three fields a prompt needs and nothing else: the record kind,
-/// the rendered text and the revision the reader saw. A record identifier stays
-/// out on purpose, because the prompt text is not a place to expose storage
-/// identity.
+/// It keeps the three fields a prompt needs — the record kind, the rendered text and
+/// the revision the reader saw — plus one fact about the section it belongs to, and
+/// nothing else. A record identifier stays out on purpose, because the prompt text
+/// is not a place to expose storage identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScopedMemoryEntry {
     /// Which cognition axis this record belongs to.
@@ -86,6 +91,15 @@ pub(crate) struct ScopedMemoryEntry {
     pub(crate) text: String,
     /// Revision the reader observed.
     pub(crate) revision: CognitionRevision,
+    /// How many further injection-eligible records the section bound left out after
+    /// this entry.
+    ///
+    /// Only the last entry of a bounded section carries a non-zero value, and
+    /// [`super::entries_contract::project_for_injection`] is the only producer, so a
+    /// zero on every entry means the list is the complete eligible set. The count is
+    /// not printed per entry: [`render_scoped_memory_reminder`] sums it once to say
+    /// how many records the section shows out of how many exist.
+    pub(crate) omitted_after: usize,
 }
 
 /// Why a permitted scoped read produced no entries.
@@ -178,8 +192,15 @@ pub(crate) fn explain_visibility(
 ///
 /// `None` for an empty list is the whole contract today: a scoped read with no
 /// entries injects no section. The text names the workspace so a reader can tell
-/// which scope the records belong to, and it states that the records are complete
-/// for this workspace so a model does not assume content that is not there.
+/// which scope the records belong to.
+///
+/// The completeness sentence follows what the section actually carries. When no
+/// entry reports an omitted tail, the list is the complete eligible set and the
+/// section says so. When the projection bound left records out
+/// ([`super::entries_contract::MAX_INJECTED_ENTRIES`] or
+/// [`super::entries_contract::MAX_INJECTED_TOTAL_CHARS`]), the section states how
+/// many of how many records it shows instead, so a model is never told a bounded
+/// list is complete.
 ///
 /// The revision travels in the entry but is deliberately not printed: the version
 /// is storage metadata, and putting it in a prompt would invite a model to reason
@@ -192,11 +213,28 @@ pub(crate) fn render_scoped_memory_reminder(
         return None;
     }
 
+    let omitted: usize = entries.iter().map(|entry| entry.omitted_after).sum();
     let mut rendered = String::from("## Memory\n\n");
-    rendered.push_str(&format!(
-        "Scoped workspace records for `{workspace_id}`. These records are the complete\
-         scoped set for this workspace; do not assume records from other workspaces.\n\n"
-    ));
+    rendered.push_str(&format!("Scoped workspace records for `{workspace_id}`. "));
+    if omitted == 0 {
+        rendered.push_str(concat!(
+            "These records are the complete scoped set for this workspace; ",
+            "do not assume records from other workspaces.\n\n"
+        ));
+    } else {
+        // The bound dropped rows before this call, so the section states what it
+        // shows instead of claiming to be the whole scoped set.
+        let shown = entries.len();
+        let total = shown + omitted;
+        rendered.push_str(&format!(
+            concat!(
+                "Showing {} of {} records for this workspace: ",
+                "the section bound left {} further record(s) out, so this list is ",
+                "not the complete scoped set. Do not assume records from other workspaces.\n\n"
+            ),
+            shown, total, omitted,
+        ));
+    }
     for entry in entries {
         rendered.push_str(&format!(
             "- [{}] {}\n",
@@ -217,6 +255,7 @@ mod tests {
             kind,
             text: text.to_string(),
             revision: CognitionRevision::new(revision),
+            omitted_after: 0,
         }
     }
 
@@ -259,8 +298,65 @@ mod tests {
         assert!(reminder.contains("workspace-a"));
         assert!(reminder.contains("[goal] ship the scoped read"));
         assert!(reminder.contains("[knowledge] the partition is v1"));
+        assert!(
+            reminder.contains("These records are the complete scoped set for this workspace"),
+            "an unbounded section states the complete set: {reminder}"
+        );
         assert!(!reminder.contains("revision"));
         assert!(!reminder.ends_with('\n'));
+    }
+
+    /// A bounded section never claims to be the complete scoped set: the projection
+    /// drops the over-limit tail before rendering, so only the count can say what the
+    /// rendered list leaves out.
+    #[test]
+    fn a_bounded_section_states_how_many_of_how_many_records_it_shows() {
+        use super::super::entries_contract::{
+            project_for_injection, InjectionSkip, StoredEntryProjection, MAX_INJECTED_ENTRIES,
+        };
+
+        // One eligible record more than the section may carry, so the entry bound is
+        // the only reason a record stays out.
+        let stored = (0..=MAX_INJECTED_ENTRIES)
+            .map(|index| StoredEntryProjection {
+                kind: "goal".to_string(),
+                state: "active".to_string(),
+                visibility: "partition".to_string(),
+                authority: "human".to_string(),
+                statement: format!("record {index}"),
+                revision: 1,
+                valid_until_unix_ms: None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stored.len(),
+            33,
+            "the fixture assumes the current entry bound: {MAX_INJECTED_ENTRIES}"
+        );
+
+        let (entries, skipped) = project_for_injection(&stored, 1_000);
+        assert_eq!(entries.len(), MAX_INJECTED_ENTRIES);
+        assert_eq!(skipped, vec![InjectionSkip::EntryLimitExceeded]);
+
+        let reminder =
+            render_scoped_memory_reminder(&entries, "workspace-a").expect("a section renders");
+
+        assert!(
+            !reminder.contains("complete scoped set for this workspace"),
+            "a bounded section must not claim to be complete: {reminder}"
+        );
+        assert!(
+            reminder.contains(&format!(
+                "Showing {MAX_INJECTED_ENTRIES} of {} records for this workspace",
+                MAX_INJECTED_ENTRIES + 1
+            )),
+            "the section must state how many of how many records it shows: {reminder}"
+        );
+        assert_eq!(
+            reminder.matches("- [goal]").count(),
+            MAX_INJECTED_ENTRIES,
+            "every entry of the bounded list is still rendered"
+        );
     }
 
     #[test]

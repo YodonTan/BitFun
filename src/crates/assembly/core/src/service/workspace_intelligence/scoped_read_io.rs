@@ -283,7 +283,7 @@ mod tests {
 
     use crate::service::workspace_intelligence::cognition::CognitionKind;
     use crate::service::workspace_intelligence::entries::{
-        create_human_entry, partition_key_for_scope, retire_human_entry,
+        create_human_entry, retire_human_entry,
     };
     use crate::service::workspace_intelligence::entries_contract::NewHumanEntry;
     use crate::service::workspace_intelligence::host::WorkspaceIntelligenceHost;
@@ -549,7 +549,6 @@ mod tests {
             authority: "human".to_string(),
             state: "active".to_string(),
             statement: "bounded goal".to_string(),
-            workspace_partition: partition_key_for_scope(&store_scope),
             visibility: "partition".to_string(),
             shared_scope: None,
             shared_authorization: None,
@@ -583,5 +582,69 @@ mod tests {
             read_scoped_memory_at(&paths, FIXTURE_WORKSPACE_ID, NOW).await;
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(entries.expect("the live bound is injected").len(), 1);
+    }
+
+    /// One record more than a section may carry: the read returns the bounded list and
+    /// the rendered section says how many of how many records it shows, instead of
+    /// calling a truncated list the complete scoped set.
+    #[tokio::test]
+    async fn a_read_over_the_entry_bound_reports_how_many_records_it_shows() {
+        use crate::service::workspace_intelligence::entries_contract::MAX_INJECTED_ENTRIES;
+        use crate::service::workspace_intelligence::scoped_read::render_scoped_memory_reminder;
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let (_host, scope) = owned_scope(&paths).await;
+        let store = WorkspaceIntelligenceCognitionStore::new(
+            paths.workspace_intelligence_cognition_dir(),
+        );
+        let store_scope = scope.as_str();
+        let entries = (0..=MAX_INJECTED_ENTRIES)
+            .map(|index| NewCognitionEntry {
+                entry_id: format!("bounded-{index}"),
+                kind: "goal".to_string(),
+                category: "fact".to_string(),
+                authority: "human".to_string(),
+                state: "active".to_string(),
+                statement: format!("bounded goal {index}"),
+                visibility: "partition".to_string(),
+                shared_scope: None,
+                shared_authorization: None,
+                source_owner: "human".to_string(),
+                source_resource: None,
+                source_revision: None,
+                observed_at_unix_ms: NOW,
+                valid_until_unix_ms: None,
+                confidence: None,
+                revision: 1,
+                epoch: 1,
+                supersedes: None,
+                invalidated_reason: None,
+            })
+            .collect::<Vec<_>>();
+        store
+            .commit_entries_with_cursor(&store_scope, None, None, &entries, &[])
+            .expect("the bounded fixture is stored");
+
+        let (entries, diagnostics) =
+            read_scoped_memory_at(&paths, FIXTURE_WORKSPACE_ID, NOW).await;
+
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let entries = entries.expect("an eligible section is read");
+        assert_eq!(entries.len(), MAX_INJECTED_ENTRIES);
+        let reminder =
+            render_scoped_memory_reminder(&entries, FIXTURE_WORKSPACE_ID)
+                .expect("a section renders");
+        assert!(
+            reminder.contains(&format!(
+                "Showing {MAX_INJECTED_ENTRIES} of {} records for this workspace",
+                MAX_INJECTED_ENTRIES + 1
+            )),
+            "the section must state how many of how many records it shows: {reminder}"
+        );
+        assert!(
+            !reminder.contains("complete scoped set for this workspace"),
+            "a bounded section must not claim to be complete: {reminder}"
+        );
     }
 }

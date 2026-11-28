@@ -242,6 +242,12 @@ pub(crate) mod legacy_preview;
 // workspace, its payload identity and its replay rule. Pure like `cognition` and
 // `cursor`, so it stays feature-free; only the two items that project the legacy
 // preview fingerprint carry that preview's own gate.
+// The module is feature-free but its consumers are not: `app` reaches only the
+// validation half unconditionally, the decode half is reached through the gated
+// `control` and `host` slices and the encode/replay half only through `confirm`
+// and the test targets. A feature-off build therefore reaches part of this
+// module, and the allowance stays module-wide because that is the shape of the
+// gap rather than a single item inside it.
 #[allow(dead_code)]
 pub(crate) mod migration;
 // WP3.1a app-facing facade: one typed projection of the host's own facts plus the five

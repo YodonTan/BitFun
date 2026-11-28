@@ -3003,6 +3003,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mismatched_control_root_is_refused_before_the_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        seed_disabled(tmp.path(), SCOPE, None).await;
+        let before = control_bytes(tmp.path());
+        let reservation = reserved(reserve(tmp.path(), SCOPE, present(1, None)).await);
+        // The handle verified its authority in this control root, so a promotion
+        // handed another control root cannot be carrying this tenure, even when the
+        // lease root it passes is the one it holds.
+        let error = reservation
+            .promote(
+                &control(elsewhere.path()),
+                cognition(tmp.path()),
+                leases(tmp.path()),
+                ControlGenerationExpectation::Exactly(1),
+                promote_patch(),
+            )
+            .await
+            .expect_err("another control root is a call-site error");
+        assert!(matches!(
+            error,
+            WorkspaceIntelligenceClaimError::UnexpectedFenceOutcome {
+                operation: "promote_control_root"
+            }
+        ));
+        // The pure check ran before any write: the record is byte identical and no
+        // partition was created.
+        assert_eq!(control_bytes(tmp.path()), before);
+        assert_no_partition(tmp.path());
+        assert_lease_free(tmp.path()).await;
+    }
+
+    #[tokio::test]
     async fn a_record_disabled_after_the_promotion_write_is_refused_as_an_authority_change() {
         let tmp = tempfile::tempdir().unwrap();
         seed_disabled(tmp.path(), SCOPE, None).await;

@@ -535,7 +535,7 @@ impl WorkspaceIntelligenceStore {
                     document.insert("schema_version".to_string(), json!(version));
                 }
                 document.insert("control_generation".to_string(), json!(1));
-                apply_patch(&mut document, &patch)?;
+                apply_patch(&path, &mut document, &patch)?;
                 let document = Value::Object(document);
                 JsonFileStore
                     .write_atomic_strict(&path, &document)
@@ -570,7 +570,7 @@ impl WorkspaceIntelligenceStore {
                     }
                 };
                 let previous = document.clone();
-                apply_patch(&mut document, &patch)?;
+                apply_patch(&path, &mut document, &patch)?;
                 if document == previous {
                     return Ok(WorkspaceIntelligenceControlWrite::Unchanged(record));
                 }
@@ -673,7 +673,7 @@ impl WorkspaceIntelligenceStore {
         };
         let mut patched = fields.clone();
         let previous = patched.clone();
-        apply_patch(&mut patched, patch)?;
+        apply_patch(path, &mut patched, patch)?;
         if patched == previous {
             return Ok(Some(WorkspaceIntelligenceControlWrite::Unchanged(record)));
         }
@@ -815,7 +815,13 @@ fn validate_patch(
 }
 
 /// Applies the modeled fields of a patch, leaving every other field untouched.
+///
+/// `path` is the record the patched document belongs to. Every structural
+/// rejection here is the same rule [`validate_patch`] applies before the
+/// transaction starts, so both refusals of the same payload have to name the same
+/// record instead of reporting an empty path.
 fn apply_patch(
+    path: &Path,
     document: &mut Map<String, Value>,
     patch: &WorkspaceIntelligenceControlPatch,
 ) -> Result<(), WorkspaceIntelligenceStoreError> {
@@ -862,7 +868,7 @@ fn apply_patch(
             // would publish a record no reader can decode.
             if !migration.is_object() {
                 return Err(WorkspaceIntelligenceStoreError::InvalidRecord {
-                    path: PathBuf::new(),
+                    path: path.to_path_buf(),
                     fault: ControlRecordFault::MigrationShapeInvalid,
                 });
             }
@@ -1589,6 +1595,51 @@ mod tests {
                 "{payload}: {error:?}"
             );
             assert_eq!(bytes(&record_path).await, stored, "{payload}");
+        }
+    }
+
+    /// The write pre-check and the patch application refuse the same non-object
+    /// decision, so both have to attribute the refusal to the record the write
+    /// would have published instead of reporting an empty path. The application
+    /// branch is defence in depth behind the pre-check, so it is exercised
+    /// directly; a difference between the two is what a caller's diagnostics see.
+    #[test]
+    fn a_non_object_migration_is_refused_against_the_record_path() {
+        let store = store(Path::new("sidecar"));
+        let record_path = store.record_path("workspace-a@host-1").unwrap();
+        let patch = WorkspaceIntelligenceControlPatch {
+            migration: ControlFieldUpdate::Set(json!([{"kind": "keep_shared"}])),
+            ..Default::default()
+        };
+
+        let refusals = [
+            ("pre-check", validate_patch(&record_path, &patch).unwrap_err()),
+            ("apply", {
+                let mut document = Map::new();
+                let refusal = apply_patch(&record_path, &mut document, &patch).unwrap_err();
+                assert!(
+                    document.is_empty(),
+                    "a refused patch must not touch the document"
+                );
+                refusal
+            }),
+        ];
+        for (stage, error) in refusals {
+            let described = error.to_string();
+            match error {
+                WorkspaceIntelligenceStoreError::InvalidRecord { path, fault } => {
+                    assert_eq!(fault, ControlRecordFault::MigrationShapeInvalid, "{stage}");
+                    assert_eq!(
+                        path, record_path,
+                        "{stage}: the refusal must name the record the write would publish"
+                    );
+                }
+                other => panic!("{stage}: expected an invalid-record refusal: {other}"),
+            }
+            assert!(
+                described.contains(&record_path.display().to_string()),
+                "{stage}: the diagnostic must name the record: {described}"
+            );
         }
     }
 

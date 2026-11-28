@@ -82,9 +82,10 @@
 //! [`WorkspaceIntelligenceCognitionStore::commit_entries_with_cursor`] inserts new
 //! entries, retires stored entries with an exact revision expectation and
 //! optionally replaces the cursor, all inside one IMMEDIATE transaction. It
-//! derives `content_digest` from the statement text, compares the cursor exactly
-//! like `advance_cursor`, never creates a record, a table or a row for a missing
-//! partition and never upgrades a v1 record.
+//! derives `content_digest` from the statement text and `workspace_partition` from
+//! the scope it was called with, so it never stores a partition name a caller
+//! supplied; it compares the cursor exactly like `advance_cursor`, never creates a
+//! record, a table or a row for a missing partition and never upgrades a v1 record.
 //!
 //! # Schema v2
 //!
@@ -819,7 +820,8 @@ impl WorkspaceIntelligenceCognitionStore {
         connection.busy_timeout(BUSY_TIMEOUT).map_err(|e| sqlite_error(&path, e))?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| sqlite_error(&path, e))?;
-        match schema_version(&transaction, &path)? {
+        let observed_version = schema_version(&transaction, &path)?;
+        match observed_version {
             V1_SCHEMA_VERSION | COGNITION_SCHEMA_VERSION => {}
             0 => return Err(WorkspaceIntelligenceCognitionError::UninitializedDatabase { path }),
             observed => return Err(WorkspaceIntelligenceCognitionError::UnsupportedSchemaVersion { path, observed }),
@@ -836,7 +838,12 @@ impl WorkspaceIntelligenceCognitionStore {
         if request_token != live_token {
             return Err(WorkspaceIntelligenceCognitionError::StaleIncarnation { path });
         }
-        let state = observe_v1_partition(&transaction, &path, &key)?;
+        let state = match observed_version {
+            COGNITION_SCHEMA_VERSION => observe_v2_partition(&transaction, &path, &key)?,
+            // Only v1 can reach this arm: version 0 and every other version returned
+            // above, before either marker was compared.
+            _ => observe_v1_partition(&transaction, &path, &key)?,
+        };
         drop(transaction);
         Ok(CognitionInitialization::Existing(state))
     }
@@ -869,9 +876,13 @@ fn read_cursor(connection: &Connection, path: &Path) -> Result<Option<String>, W
 /// One entry a caller asks [`WorkspaceIntelligenceCognitionStore::commit_entries_with_cursor`]
 /// to insert.
 ///
-/// The caller supplies every stored column except `content_digest`: this store
-/// derives that digest from `statement`, so a caller cannot commit a digest that
-/// disagrees with the stored text.
+/// The caller supplies every stored column except the two this store derives.
+/// `content_digest` is derived from `statement`, so a caller cannot commit a digest
+/// that disagrees with the stored text. `workspace_partition` is derived from the
+/// scope the commit is called with, so a caller cannot name a partition at all:
+/// every reader filters stored rows by that same scope digest, so a caller-supplied
+/// value could only ever have produced a row no reader sees while still occupying
+/// its `entry_id` in this partition's database.
 #[cfg(feature = "workspace-intelligence-commit")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewCognitionEntry {
@@ -887,8 +898,6 @@ pub struct NewCognitionEntry {
     pub state: String,
     /// Statement text; the content digest is derived from these bytes.
     pub statement: String,
-    /// Partition this row belongs to; readers filter on it.
-    pub workspace_partition: String,
     /// Visibility code; the schema accepts only `partition` and `shared`.
     pub visibility: String,
     /// Shared scope, when the visibility is shared.
@@ -1071,7 +1080,9 @@ impl WorkspaceIntelligenceCognitionStore {
                         &entry.authority,
                         &entry.state,
                         &entry.statement,
-                        &entry.workspace_partition,
+                        // The store's own scope digest, never a caller value: every
+                        // reader filters by this column, so the writer has to own it.
+                        &key,
                         &entry.visibility,
                         &entry.shared_scope,
                         &entry.shared_authorization,
@@ -3870,6 +3881,40 @@ mod tests {
         }
 
         #[test]
+        fn verify_incarnation_rejects_a_v2_partition_with_a_dropped_content_table() {
+            // `claimed` is the v2 fixture of this module: `advance_incarnation` creates
+            // the full v2 shape and writes a live token, so the two marker comparisons
+            // succeed and only the content-table shape can reject the call.
+            let temp = TempDir::new().unwrap();
+            let (store, path) = claimed(&temp);
+            let token = store
+                .read(SCOPE)
+                .unwrap()
+                .expect("the claim created a partition")
+                .incarnation_token
+                .expect("the claim wrote a token");
+            raw_write_connection(&path)
+                .execute_batch("DROP TABLE cognition_dependencies;")
+                .expect("missing dependency-table fixture is created");
+            let bytes = file_bytes(&path);
+
+            let error = store.verify_incarnation(SCOPE, &token, &token).unwrap_err();
+
+            assert_eq!(error.code(), "invalid_partition_shape", "{error}");
+            assert!(
+                matches!(
+                    error,
+                    WorkspaceIntelligenceCognitionError::InvalidPartitionShape {
+                        fault: PartitionShapeFault::DependenciesTableMissing,
+                        ..
+                    }
+                ),
+                "unexpected shape fault: {error}"
+            );
+            assert_eq!(file_bytes(&path), bytes, "a refused verification writes nothing");
+        }
+
+        #[test]
         fn claim_operations_still_accept_a_v1_record_without_upgrading_it() {
             let temp = TempDir::new().unwrap();
             let root = store_root(&temp);
@@ -3911,7 +3956,6 @@ mod tests {
                 authority: "human".to_string(),
                 state: "active".to_string(),
                 statement: statement.to_string(),
-                workspace_partition: scope_digest(SCOPE).expect("scope digest"),
                 visibility: "partition".to_string(),
                 shared_scope: None,
                 shared_authorization: None,
@@ -3974,6 +4018,52 @@ mod tests {
             assert_eq!(stored[0].revision, 1);
             assert_eq!(stored[0].workspace_partition, scope_digest(SCOPE).unwrap());
             assert_eq!(stored[0].content_digest, hex_digest("the build is green"));
+        }
+
+        #[test]
+        fn a_committed_row_carries_the_store_key_of_the_scope_it_was_committed_to() {
+            // `NewCognitionEntry` has no partition field, so a caller cannot name a
+            // partition at all. The stored column is the store's own scope digest,
+            // which is the same value every reader filters by: before this, a wrong
+            // caller value produced a row no read could ever return while its
+            // `entry_id` primary key stayed occupied, so the next legitimate insert
+            // reported `entry_duplicate`.
+            let temp = TempDir::new().unwrap();
+            let (store, path) = v2_partition(&temp);
+            store
+                .commit_entries_with_cursor(
+                    SCOPE,
+                    None,
+                    None,
+                    &[new_entry("e-1", "knowledge", "the build is green")],
+                    &[],
+                )
+                .unwrap();
+
+            let stored_partition: String = raw_read_connection(&path)
+                .query_row(
+                    "SELECT workspace_partition FROM cognition_entries WHERE entry_id = 'e-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("the committed row is readable");
+
+            assert_eq!(stored_partition, scope_digest(SCOPE).expect("scope digest"));
+            let stored = store.read_entries(SCOPE).unwrap().expect("the record exists");
+            assert_eq!(stored.len(), 1, "the row reads back under the store's own key");
+            assert_eq!(stored[0].workspace_partition, stored_partition);
+            // The id is still free for this partition only because the row belongs to
+            // it; a second commit of the same id is refused as a duplicate.
+            let duplicate = store
+                .commit_entries_with_cursor(
+                    SCOPE,
+                    None,
+                    None,
+                    &[new_entry("e-1", "knowledge", "same id")],
+                    &[],
+                )
+                .unwrap_err();
+            assert_eq!(duplicate.code(), "entry_duplicate");
         }
 
         #[test]

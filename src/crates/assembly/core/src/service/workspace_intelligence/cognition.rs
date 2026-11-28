@@ -518,15 +518,14 @@ pub(crate) fn backward_requires_recheck(downstream_state: CognitionState) -> boo
 /// retained: an unknown kind and a known kind with an unreadable body are the same fact for
 /// policy, and neither is deleted, reset or promoted. The flag stays in the signature because a
 /// later interpreter needs the distinction for diagnostics, and because a caller must not be
-/// able to express "drop it" through this decision. The two values currently agree, so a caller
-/// must not infer from this answer whether the body was readable.
+/// able to express "drop it" through this decision. Both answers currently converge on
+/// [`CognitionState::UnknownRetained`], so this function returns that state without branching
+/// and a caller must not infer from this answer whether the body was readable.
 pub(crate) fn interpret_unknown(kind_known: bool) -> CognitionState {
-    match kind_known {
-        // The kind itself is unknown to this build.
-        false => CognitionState::UnknownRetained,
-        // The kind is known but the body could not be read.
-        true => CognitionState::UnknownRetained,
-    }
+    // An unknown kind and a known kind with an unreadable body share this outcome
+    // today: `kind_known` is retained for diagnostics, not for a different state.
+    let _ = kind_known;
+    CognitionState::UnknownRetained
 }
 
 #[cfg(test)]

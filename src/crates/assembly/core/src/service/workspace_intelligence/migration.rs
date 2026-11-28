@@ -71,6 +71,7 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::fmt;
 
 #[cfg(all(feature = "workspace-intelligence-cognition", feature = "agent-runtime"))]
 use super::legacy_preview::LegacySourceFingerprint;
@@ -412,12 +413,18 @@ impl MigrationDecodeError {
             Self::Shape => "shape",
         }
     }
+}
 
-    /// The offending field, when the error names one.
-    pub(crate) fn field(self) -> Option<&'static str> {
+impl fmt::Display for MigrationDecodeError {
+    /// Diagnostic rendering: the stable code, plus the dotted field path when the
+    /// fault names one. The field names are this module's own persisted contract,
+    /// never a stored value, so naming them adds no payload content to a log or an
+    /// error message. [`Self::as_str`] stays the stable code a consumer matches.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingField(field) | Self::WrongType(field) => Some(field),
-            Self::Shape => None,
+            Self::MissingField(field) => write!(formatter, "{}: {field}", self.as_str()),
+            Self::WrongType(field) => write!(formatter, "{}: {field}", self.as_str()),
+            Self::Shape => formatter.write_str(self.as_str()),
         }
     }
 }
@@ -912,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_codes_are_stable_and_name_the_offending_field() {
+    fn decode_codes_are_stable_and_the_diagnostic_names_the_offending_field() {
         assert_eq!(
             MigrationDecodeError::MissingField("idempotency_key").as_str(),
             "missing_field"
@@ -923,15 +930,17 @@ mod tests {
         );
         assert_eq!(MigrationDecodeError::Shape.as_str(), "shape");
 
+        // The stable code is what a consumer matches; the diagnostic a log or a
+        // report renders carries the dotted field path as well.
         assert_eq!(
-            MigrationDecodeError::MissingField("idempotency_key").field(),
-            Some("idempotency_key")
+            MigrationDecodeError::MissingField("source.db_present").to_string(),
+            "missing_field: source.db_present"
         );
         assert_eq!(
-            MigrationDecodeError::WrongType("source").field(),
-            Some("source")
+            MigrationDecodeError::WrongType("source").to_string(),
+            "wrong_type: source"
         );
-        assert_eq!(MigrationDecodeError::Shape.field(), None);
+        assert_eq!(MigrationDecodeError::Shape.to_string(), "shape");
     }
 
     #[cfg(all(feature = "workspace-intelligence-cognition", feature = "agent-runtime"))]

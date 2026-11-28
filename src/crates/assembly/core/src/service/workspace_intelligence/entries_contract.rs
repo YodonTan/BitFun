@@ -25,9 +25,12 @@
 //! [`MAX_INJECTED_TOTAL_CHARS`]. This is the first forgetting layer of one
 //! prompt, not a storage policy: an over-limit row stays stored and keeps its
 //! revision, it is only left out of this section and reported as
-//! [`InjectionSkip::EntryLimitExceeded`]. The two numbers are initial values, and
-//! the slice that first measures a real model's context should tune them from
-//! that measurement rather than from intuition.
+//! [`InjectionSkip::EntryLimitExceeded`]. The number of rows the bound left out
+//! travels back on the last injected entry
+//! ([`ScopedMemoryEntry::omitted_after`]), so the rendered section can state how
+//! many records it shows instead of calling a bounded list complete. The two
+//! numbers are initial values, and the slice that first measures a real model's
+//! context should tune them from that measurement rather than from intuition.
 
 use sha2::{Digest, Sha256};
 
@@ -207,6 +210,11 @@ impl InjectionSkip {
 /// filter, so an over-limit section never hides a content reason, and it never
 /// touches storage: the row stays stored with its revision.
 ///
+/// The number of rows the bound left out is written onto the last injected entry as
+/// [`ScopedMemoryEntry::omitted_after`], so the section can say how many of how many
+/// records it shows. Nothing else in the output changes: an unbounded section leaves
+/// the count at zero on every row.
+///
 /// The output order follows the stored order, and an empty result is a valid
 /// answer: it means this partition has content and none of it may be injected
 /// today.
@@ -260,21 +268,36 @@ pub(crate) fn project_for_injection(
             // A negative stored revision is unreadable storage, not a reason to
             // drop an otherwise eligible row; it reports as the zero revision.
             revision: CognitionRevision::new(u64::try_from(entry.revision).unwrap_or(0)),
+            // Filled in below, once the section bound has decided how many rows are
+            // left out of this section.
+            omitted_after: 0,
         });
     }
 
     let mut injected = Vec::with_capacity(eligible.len().min(MAX_INJECTED_ENTRIES));
     let mut injected_chars = 0usize;
+    let mut bounded_out = 0usize;
     for entry in eligible {
         let entry_chars = entry.text.chars().count();
         if injected.len() >= MAX_INJECTED_ENTRIES
             || injected_chars + entry_chars > MAX_INJECTED_TOTAL_CHARS
         {
+            bounded_out += 1;
             skipped.push(InjectionSkip::EntryLimitExceeded);
             continue;
         }
         injected_chars += entry_chars;
         injected.push(entry);
+    }
+
+    // The bound is a fact about the section, not about one record, and the renderer
+    // sees only this list. The count therefore rides on the last surviving entry so
+    // the section can state how many records it shows out of how many exist instead
+    // of claiming a bounded list is complete.
+    if bounded_out > 0 {
+        if let Some(last) = injected.last_mut() {
+            last.omitted_after = bounded_out;
+        }
     }
 
     (injected, skipped)
@@ -493,6 +516,10 @@ mod tests {
         assert_eq!(eligible[0].kind, CognitionKind::Goal);
         assert_eq!(eligible[0].text, "a statement");
         assert_eq!(eligible[0].revision, CognitionRevision::new(3));
+        assert_eq!(
+            eligible[0].omitted_after, 0,
+            "a section under the bounds states no omitted tail"
+        );
     }
 
     #[test]
@@ -627,6 +654,16 @@ mod tests {
             "the first rows win and the tail is dropped"
         );
         assert_eq!(skipped, vec![InjectionSkip::EntryLimitExceeded]);
+        assert_eq!(
+            injected[MAX_INJECTED_ENTRIES - 1].omitted_after, 1,
+            "the last surviving row carries the count the bound left out"
+        );
+        assert!(
+            injected[..MAX_INJECTED_ENTRIES - 1]
+                .iter()
+                .all(|entry| entry.omitted_after == 0),
+            "no other row carries the section count"
+        );
     }
 
     #[test]
@@ -658,6 +695,10 @@ mod tests {
             "no row is truncated in the middle"
         );
         assert_eq!(skipped, vec![InjectionSkip::EntryLimitExceeded]);
+        assert_eq!(
+            injected[1].omitted_after, 1,
+            "the last surviving row carries the count the character bound left out"
+        );
         assert!(
             MAX_INJECTED_TOTAL_CHARS >= 10_000 && MAX_INJECTED_TOTAL_CHARS < 15_000,
             "the fixture assumes the current character bound: {MAX_INJECTED_TOTAL_CHARS}"
