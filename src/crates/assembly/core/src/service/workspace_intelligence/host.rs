@@ -172,7 +172,8 @@
 //! itself, entered before the reservation leaves its slot and left only after the
 //! lease is gone, so no drain can report `Drained` while an OS lease of this host is
 //! still being freed. Releasing a lease is blocking IO, so it always happens outside
-//! every lock.
+//! every lock. The catalog-unreadable settle, the teardown-during-publish clear and
+//! the final drained clear all take the maps under the lock and drop them after it.
 //!
 //! One complete preparation is one host-owned task registered in the in-flight
 //! account under the same book lock as the drain transition, so a dropped caller
@@ -305,51 +306,6 @@ impl WorkspaceIntelligenceHostUnsupportedProfile {
             Self::SdkHostApp => "profile_sdk_host_app",
             Self::PeerController => "profile_peer_controller",
         }
-    }
-}
-
-/// Serializes as the stable code, never as the variant name.
-///
-/// The variant name is a Rust fact; only [`code`](Self::code) is a protocol value, and
-/// a hand-written impl keeps the two from drifting the way a derived one would.
-impl serde::Serialize for WorkspaceIntelligenceHostState {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.code())
-    }
-}
-
-/// Serializes as the stable code, never as the variant name.
-impl serde::Serialize for WorkspaceIntelligenceHostUnsupportedProfile {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.code())
-    }
-}
-
-/// Serializes as the stable code, never as the variant name.
-impl serde::Serialize for WorkspaceIntelligenceHostUnsupportedScope {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.code())
-    }
-}
-
-/// Serializes as the stable code, never as the variant name.
-impl serde::Serialize for WorkspaceIntelligenceHostReason {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.code())
-    }
-}
-
-/// Serializes as the stable code, never as the variant name.
-impl serde::Serialize for WorkspaceIntelligenceHostScopeState {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.code())
-    }
-}
-
-/// Serializes as the stable code, never as the variant name.
-impl serde::Serialize for WorkspaceIntelligenceHostBlock {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.code())
     }
 }
 
@@ -515,7 +471,11 @@ pub struct WorkspaceIntelligenceHostScopeReport {
 
 impl WorkspaceIntelligenceHostScopeReport {
     /// Persisted workspace id of this scope.
-    pub fn scope(&self) -> &str {
+    ///
+    /// Named for the value it returns: the control scope string, which embeds the
+    /// storage-namespace host id, is an internal storage key and never reaches this
+    /// accessor.
+    pub fn workspace_id(&self) -> &str {
         &self.workspace_id
     }
 
@@ -1951,12 +1911,17 @@ mod compiled {
                     // prove it still holds a scope, so it must not settle
                     // `Unavailable` — documented as "no scope is owned" — while
                     // still holding one. The leases release on drop, and a later
-                    // pass re-claims from fresh persisted facts.
-                    book.claims.clear();
-                    book.cursors.clear();
+                    // pass re-claims from fresh persisted facts. Both maps are taken
+                    // under the lock and dropped after it, because releasing a lease
+                    // is blocking IO.
+                    let released = std::mem::take(&mut book.claims);
+                    let released_cursors = std::mem::take(&mut book.cursors);
                     book.fatal = Some(WorkspaceIntelligenceHostReason::CatalogUnreadable);
                     book.scopes.clear();
                     book.settle();
+                    drop(book);
+                    drop(released);
+                    drop(released_cursors);
                     return;
                 }
             };
@@ -2427,6 +2392,9 @@ mod compiled {
             // published by this pass, not only one that was already held. Every claim
             // cleared here is released, and no row may keep claiming `active`.
             reports.sort_by(|left, right| left.workspace_id.cmp(&right.workspace_id));
+            // The tenure a pass that raced the drain took out of its own map. It is
+            // dropped after the lock below, because releasing a lease is blocking IO.
+            let mut released_published: Option<BTreeMap<String, GovernedClaim>> = None;
             let spawn_worker = {
                 #[cfg(test)]
                 if let Some(lock_pause) = self.at_book_lock.as_ref() {
@@ -2443,7 +2411,9 @@ mod compiled {
                             | WorkspaceIntelligenceHostState::Stopped
                     );
                 if tearing_down {
-                    published.clear();
+                    // Taken under the lock and released after it, so no lease of this
+                    // pass is freed while the book is held.
+                    released_published = Some(std::mem::take(&mut published));
                     demote_active_reports(&mut reports);
                 }
                 book.claims = published;
@@ -2467,6 +2437,9 @@ mod compiled {
                 }
                 spawn_worker && book.worker.is_none()
             };
+            if let Some(released) = released_published {
+                drop(released);
+            }
             if spawn_worker {
                 let worker = self.spawn_worker();
                 // The task is spawned outside the lock, so the slot is re-checked
@@ -2625,20 +2598,26 @@ mod compiled {
             // it covers physically released.
             let outstanding = self.in_flight.load(Ordering::SeqCst);
             if outstanding == 0 {
-                // Tenure handles are dropped here. This is not a rollback and is
-                // not reported as one: the persisted control record, the cognition
-                // partition and the owner's own writes are untouched.
-                book.claims.clear();
-                book.cursors.clear();
+                // The tenure handles are taken out under the lock and dropped after
+                // it is released, because releasing a lease is blocking IO. This is
+                // not a rollback and is not reported as one: the persisted control
+                // record, the cognition partition and the owner's own writes are
+                // untouched.
+                let released_claims = std::mem::take(&mut book.claims);
+                let released_cursors = std::mem::take(&mut book.cursors);
                 // No scope is owned any more, so the per-scope snapshot is cleared
                 // instead of leaving stale `active` rows behind.
                 book.scopes.clear();
                 book.state = WorkspaceIntelligenceHostState::Stopped;
                 info!("Workspace intelligence host stopped: drain=stopped");
-                WorkspaceIntelligenceHostShutdown::new(
+                let verdict = WorkspaceIntelligenceHostShutdown::new(
                     WorkspaceIntelligenceHostDrain::Drained,
                     book.state,
-                )
+                );
+                drop(book);
+                drop(released_claims);
+                drop(released_cursors);
+                verdict
             } else {
                 book.settle_state_after_timeout();
                 warn!(
@@ -2684,6 +2663,12 @@ mod compiled {
             bindings: &BTreeMap<String, (ExecutionBinding, Option<serde_json::Value>)>,
             cursors: &mut BTreeMap<String, CursorProgress>,
         ) {
+            // How many invalid-entry reason codes one advance line carries. The codes are
+            // stable and identifier-free, the line already bounds itself by the count it
+            // reports, and the reasons arrive ordered by entry key, so the prefix is
+            // deterministic.
+            const LOGGED_INVALID_REASONS: usize = 3;
+
             for (scope_id, claim) in published {
                 let Some((binding, expected_policy)) = bindings.get(scope_id) else {
                     continue;
@@ -2795,7 +2780,24 @@ mod compiled {
                 };
                 let (marker, gap) = match action {
                     ConsumerAction::Advance { to, gap } => (to, gap),
-                    ConsumerAction::Nothing => continue,
+                    ConsumerAction::Nothing => {
+                        // A duplicate observation is the quiet case: the recorded marker
+                        // already names these bytes, so nothing is written and nothing is
+                        // said. An incomplete observation is not quiet. A bound was
+                        // reached, the source offers no marker for it, and the cursor
+                        // therefore stops advancing until the bound is no longer hit.
+                        // That gap stays visible as a stable code, because the stage
+                        // writes nothing here and a stopped cursor would otherwise be
+                        // indistinguishable from an unchanged workspace.
+                        if let Some(reason) = observation.incomplete() {
+                            warn!(
+                                "Workspace intelligence host observed an incomplete Session snapshot: workspace={} code={}",
+                                label,
+                                reason.as_str()
+                            );
+                        }
+                        continue;
+                    }
                     ConsumerAction::SourceMismatch => {
                         warn!(
                             "Workspace intelligence host left a foreign source cursor: workspace={} code=cursor_source_mismatch",
@@ -2836,13 +2838,28 @@ mod compiled {
                         let previous_index_state = cursors
                             .get(scope_id.as_str())
                             .and_then(|progress| progress.last_index_state);
+                        // The leading reason codes travel with the count. An invalid entry is
+                        // reported as a code and never as its Session identifier, so the line
+                        // can say why the snapshot was degraded without naming an entry.
+                        let invalid_reasons = observation
+                            .invalid_reasons()
+                            .iter()
+                            .take(LOGGED_INVALID_REASONS)
+                            .map(|reason| reason.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
                         info!(
-                            "Workspace intelligence host advanced a source cursor: workspace={} index_state={} previous_index_state={} sessions={} invalid={} gap={}",
+                            "Workspace intelligence host advanced a source cursor: workspace={} index_state={} previous_index_state={} sessions={} invalid={} invalid_reasons={} gap={}",
                             label,
                             observation.index_state().as_str(),
                             previous_index_state.map_or("none", |state| state.as_str()),
                             observation.sessions(),
                             observation.invalid_sessions(),
+                            if invalid_reasons.is_empty() {
+                                "none"
+                            } else {
+                                invalid_reasons.as_str()
+                            },
                             gap.as_str()
                         );
                         cursors.insert(
@@ -3062,6 +3079,21 @@ mod compiled {
             WorkspaceIntelligenceStoreError::BlankModelReference => "blank_model_reference",
             WorkspaceIntelligenceStoreError::Storage(_) => "storage",
             WorkspaceIntelligenceStoreError::Transaction(_) => "transaction",
+        }
+    }
+
+    /// Generation one applied promotion writes for the comparator expectation it took.
+    ///
+    /// The confirmation's promotion is an applied compare-and-swap: it creates an absent
+    /// record at generation 1 and moves an existing one exactly one generation forward,
+    /// because the patch it applies always moves the switch to on, so the store can never
+    /// answer `Unchanged` there. Deriving the answer from the expectation keeps the
+    /// confirmation from re-reading a record it has just written.
+    #[cfg(feature = "agent-runtime")]
+    fn promoted_generation(expectation: ControlGenerationExpectation) -> u64 {
+        match expectation {
+            ControlGenerationExpectation::Absent => 1,
+            ControlGenerationExpectation::Exactly(generation) => generation.saturating_add(1),
         }
     }
 
@@ -4138,6 +4170,10 @@ mod compiled {
                 None => ControlGenerationExpectation::Absent,
                 Some(record) => ControlGenerationExpectation::Exactly(record.control_generation),
             };
+            // The generation this promotion writes, decided before the compare-and-swap
+            // consumes the expectation. The promotion below is the only write, and the
+            // answer it produces is built from this value instead of a read after it.
+            let promoted_generation = promoted_generation(expectation);
 
             // Step 7: the promotion. The reservation is moved out of the guard first,
             // because a consumed reservation releases its own lease.
@@ -4165,20 +4201,15 @@ mod compiled {
                     // claims the scope through the ordinary ON path, which also
                     // initializes the partition. Dropping here releases the lease.
                     drop(claim);
-                    let generation = match self.core.control.read(&scope_key).await {
-                        Ok(Some(record)) => record.control_generation,
-                        Ok(None) => {
-                            return Err(ConfirmRefusal::Control("control_record_missing"))
-                        }
-                        Err(error) => {
-                            return Err(ConfirmRefusal::Control(control_error_code(&error)))
-                        }
-                    };
                     // One pass, so the scope the switch just opened is claimed and its
                     // partition initialized without waiting for the coarse fallback.
                     self.core.evaluate().await;
+                    // The switch and the decision are already stored, so the answer comes
+                    // from the generation the promotion wrote and never from a second
+                    // read: a record that became unreadable between the write and here
+                    // must not turn a completed enable into a refusal.
                     Ok(ConfirmOutcome::Enabled {
-                        generation,
+                        generation: promoted_generation,
                         intelligent,
                     })
                 }
@@ -4978,6 +5009,7 @@ mod tests {
     use crate::service::workspace_intelligence::scope::{
         HostExecutionDomainKey, WorkspaceControlScope,
     };
+    use crate::service::workspace_intelligence::session_source;
     use openbitfun_core_types::product_identity::product_id;
     use openbitfun_services_core::json_store::JsonFileStore;
     use openbitfun_services_core::persistence::{PersistenceService, StorageOptions};
@@ -7712,14 +7744,15 @@ mod tests {
         let debug = format!("{first_status:?}");
         for report in first_status.scopes() {
             assert_eq!(
-                report.scope(),
+                report.workspace_id(),
                 "workspace-a",
                 "the outward key of a scope is the persisted workspace id"
             );
             assert!(
-                !report.scope().contains(HOST_ID_PREFIX) && !report.scope().contains(suffix),
+                !report.workspace_id().contains(HOST_ID_PREFIX)
+                    && !report.workspace_id().contains(suffix),
                 "no report key may carry the anchor: {}",
-                report.scope()
+                report.workspace_id()
             );
         }
         assert!(
@@ -8237,9 +8270,10 @@ mod tests {
         );
         for report in status.scopes() {
             assert!(
-                report.scope() == "remote-workspace" || report.scope() == "assistant-workspace",
+                report.workspace_id() == "remote-workspace"
+                    || report.workspace_id() == "assistant-workspace",
                 "the outward key is the persisted id, got {}",
-                report.scope()
+                report.workspace_id()
             );
         }
         assert!(fixture.lock_files().is_empty(), "no lease may be created");
@@ -9576,7 +9610,7 @@ mod tests {
             after
                 .scopes()
                 .iter()
-                .find(|report| report.scope() == "workspace-a")
+                .find(|report| report.workspace_id() == "workspace-a")
                 .and_then(|report| report.block()),
             Some(WorkspaceIntelligenceHostBlock::Transient),
             "the demoted row reports a transient block, never `None`: {after:?}"
@@ -9660,7 +9694,7 @@ mod tests {
             changed
                 .scopes()
                 .iter()
-                .find(|report| report.scope() == "workspace-a")
+                .find(|report| report.workspace_id() == "workspace-a")
                 .and_then(|report| report.block()),
             Some(WorkspaceIntelligenceHostBlock::AwaitingNewAuthority),
             "the row is latched, not merely blocked for this pass"
@@ -9836,7 +9870,7 @@ mod tests {
             recovered
                 .scopes()
                 .iter()
-                .find(|report| report.scope() == "workspace-a")
+                .find(|report| report.workspace_id() == "workspace-a")
                 .and_then(|report| report.block()),
             None,
             "a recovered row is no longer latched"
@@ -9877,7 +9911,7 @@ mod tests {
             unverified
                 .scopes()
                 .iter()
-                .find(|report| report.scope() == "workspace-a")
+                .find(|report| report.workspace_id() == "workspace-a")
                 .and_then(|report| report.block()),
             Some(WorkspaceIntelligenceHostBlock::AwaitingNewAuthority),
             "the unverified scope is latched"
@@ -10005,7 +10039,7 @@ mod tests {
             latched
                 .scopes()
                 .iter()
-                .find(|report| report.scope() == "workspace-a")
+                .find(|report| report.workspace_id() == "workspace-a")
                 .and_then(|report| report.block()),
             Some(WorkspaceIntelligenceHostBlock::AwaitingNewAuthority)
         );
@@ -10038,7 +10072,7 @@ mod tests {
             during_blip
                 .scopes()
                 .iter()
-                .find(|report| report.scope() == "workspace-a")
+                .find(|report| report.workspace_id() == "workspace-a")
                 .and_then(|report| report.block()),
             Some(WorkspaceIntelligenceHostBlock::AwaitingNewAuthority),
             "the blip does not present the scope as plainly unsupported: {during_blip:?}"
@@ -10659,8 +10693,69 @@ mod tests {
     // ---- the cursor stage of a pass ---------------------------------------
     //
     // Every case below drives real passes over the real stores. None of them
-    // fabricates a cursor or a marker, and none of them asserts on log text: the
-    // durable cursor column is the observable.
+    // fabricates a cursor or a marker: the durable cursor column is the
+    // observable. The one exception is the incomplete-observation case: an
+    // observation that reached a bound advances nothing by design, so its only
+    // trace is the diagnostic it emits and that diagnostic is the thing asserted.
+
+    /// Records the diagnostics of the degraded paths a case has to prove.
+    ///
+    /// `log` has one process-wide sink, so the recorder is installed once and every
+    /// assertion filters on the exact code the arm under test emits, after a mark that
+    /// excludes everything a concurrently running case produced earlier.
+    mod diagnostics {
+        use std::sync::{Mutex, MutexGuard, Once};
+
+        use log::{Level, LevelFilter, Log, Metadata, Record};
+
+        struct Recorder;
+
+        static RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static RECORDER: Recorder = Recorder;
+
+        impl Log for Recorder {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.level() <= Level::Warn
+            }
+
+            fn log(&self, record: &Record<'_>) {
+                if !self.enabled(record.metadata()) {
+                    return;
+                }
+                records().push(record.args().to_string());
+            }
+
+            fn flush(&self) {}
+        }
+
+        fn records() -> MutexGuard<'static, Vec<String>> {
+            RECORDS
+                .lock()
+                .expect("the diagnostic recorder is not poisoned")
+        }
+
+        /// Installs the recorder once and returns the count every later read starts at.
+        pub(super) fn mark() -> usize {
+            static INSTALL: Once = Once::new();
+            INSTALL.call_once(|| {
+                // Warn is the only level the stage reports its gap codes at, so a lower
+                // level would only cost the other cases time.
+                log::set_logger(&RECORDER).expect("the diagnostic recorder is installed once");
+                log::set_max_level(LevelFilter::Warn);
+            });
+            records().len()
+        }
+
+        /// Every record after `mark` whose text contains `needle`.
+        pub(super) fn after(mark: usize, needle: &str) -> Vec<String> {
+            records()
+                .iter()
+                .skip(mark)
+                .filter(|record| record.contains(needle))
+                .cloned()
+                .collect()
+        }
+    }
 
     /// One enabled scope plus the paths its cursor stage will read.
     ///
@@ -10914,6 +11009,57 @@ mod tests {
             cursor.host.status().await.state(),
             WorkspaceIntelligenceHostState::Active,
             "a failed observation is not an admission fact"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_observation_reports_its_gap_and_writes_no_cursor() {
+        let cursor = CursorFixture::enabled().await;
+        let before = cursor.recorded();
+        let token = cursor.token();
+        // A file above the documented bound makes the observation incomplete instead of
+        // silently truncating it. An incomplete observation offers no marker, so the
+        // recorded cursor cannot move: this stage writes nothing at all, and the report
+        // is the only evidence that the cursor stopped on a bound and not on a duplicate.
+        std::fs::create_dir_all(cursor.sessions_root()).expect("create the Session root");
+        std::fs::File::create(cursor.sessions_root().join("index.json"))
+            .expect("create an oversized index")
+            .set_len(session_source::MAX_FILE_BYTES + 1)
+            .expect("grow the index past the bound");
+        let entries = session_entries(cursor.sessions_root());
+        let mark = diagnostics::mark();
+        cursor.host.evaluate_for_tests().await;
+        assert_eq!(
+            cursor.recorded(),
+            before,
+            "an incomplete observation advances no cursor"
+        );
+        assert_eq!(
+            cursor.token(),
+            token,
+            "an incomplete observation writes no other partition field either"
+        );
+        assert_eq!(
+            session_entries(cursor.sessions_root()),
+            entries,
+            "the stage writes nothing under the Session root"
+        );
+        assert_eq!(
+            cursor.host.status().await.state(),
+            WorkspaceIntelligenceHostState::Active,
+            "a bound is not an admission fact"
+        );
+        let reported = diagnostics::after(mark, "code=file_limit_exceeded");
+        assert_eq!(
+            reported.len(),
+            1,
+            "the stopped cursor is reported exactly once: {reported:?}"
+        );
+        assert!(
+            reported[0].contains("observed an incomplete Session snapshot")
+                && reported[0].contains("workspace="),
+            "the report names the stage and the scope: {}",
+            reported[0]
         );
     }
 
@@ -11868,6 +12014,144 @@ mod tests {
                 host.standby_spawns_for_tests(),
                 2,
                 "shutdown creates no task"
+            );
+        }
+    }
+
+    /// One confirmed enable of an OFF scope, and the answer it produces.
+    ///
+    /// The switch and the decision are persisted before the outcome is built, so the
+    /// outcome reports the generation the promotion wrote. It never re-reads the record it
+    /// has just written: a record that becomes unreadable after the write must not turn a
+    /// completed enable into a refusal.
+    #[cfg(feature = "agent-runtime")]
+    mod initial_enable_confirmation {
+        use super::*;
+        use crate::service::workspace_intelligence::confirm::ConfirmOutcome;
+        use crate::service::workspace_intelligence::legacy_preview::read_legacy_preview;
+        use crate::service::workspace_intelligence::migration::{
+            MigrationDecision, MigrationSourceFingerprint,
+        };
+
+        const ID: &str = "workspace-confirm";
+
+        async fn bootstrap(fixture: &Fixture) -> WorkspaceIntelligenceHost {
+            WorkspaceIntelligenceHost::bootstrap_with_options(
+                Arc::clone(&fixture.paths),
+                source(),
+                WorkspaceIntelligenceHostSurface::Desktop,
+                RuntimeDeployment::Embedded,
+                options(sleeping()),
+            )
+            .await
+        }
+
+        /// The decision a surface would produce for this fixture's legacy source.
+        ///
+        /// An absent database is a legitimate empty source, so the fingerprint compares
+        /// equal without the fixture having to seed one.
+        fn decision(paths: &PathManager) -> MigrationDecision {
+            let preview =
+                read_legacy_preview(&paths.memories_database_file(), &paths.memories_root_dir());
+            MigrationDecision {
+                idempotency_key: "decision-1".to_owned(),
+                decided_at_unix_ms: 1_700_000_000_000,
+                source: MigrationSourceFingerprint::from_preview(&preview.source),
+                assignments: Vec::new(),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_completed_enable_reports_the_generation_the_promotion_wrote() {
+            // An absent record: the promotion creates generation 1.
+            let created = Fixture::new().await;
+            created
+                .publish(vec![local_record(&created, ID, "created")])
+                .await;
+            let host = bootstrap(&created).await;
+            let permit = host
+                .prepare_initial_enable(ID)
+                .await
+                .expect("the preparation must succeed");
+            let outcome = host
+                .confirm_initial_enable(ID, decision(&created.paths))
+                .await
+                .expect("the confirmation must succeed");
+            assert_eq!(
+                outcome,
+                ConfirmOutcome::Enabled {
+                    generation: 1,
+                    intelligent: false,
+                }
+            );
+            let host_id = created.anchor().await;
+            let record = created
+                .control()
+                .read(&created.scope(&host_id, ID))
+                .await
+                .expect("readable")
+                .expect("the confirmation stored a record");
+            assert_eq!(record.enabled, Some(true));
+            assert_eq!(
+                record.control_generation, 1,
+                "the answer reports the generation the promotion wrote"
+            );
+            drop(permit);
+
+            // A pre-existing OFF record: the same enable moves exactly one generation.
+            let advanced = Fixture::new().await;
+            advanced
+                .publish(vec![local_record(&advanced, ID, "advanced")])
+                .await;
+            let host_id = advanced.anchor().await;
+            let scope = advanced.scope(&host_id, ID);
+            // No execution binding: an OFF record is admitted through its absent binding,
+            // which is the shape a disabled record has before its first enable.
+            advanced.seed_control(&scope, false, None).await;
+            let host = bootstrap(&advanced).await;
+            let permit = host
+                .prepare_initial_enable(ID)
+                .await
+                .expect("the preparation must succeed");
+            let outcome = host
+                .confirm_initial_enable(ID, decision(&advanced.paths))
+                .await
+                .expect("the confirmation must succeed");
+            assert_eq!(
+                outcome,
+                ConfirmOutcome::Enabled {
+                    generation: 2,
+                    intelligent: false,
+                }
+            );
+            let record = advanced
+                .control()
+                .read(&scope)
+                .await
+                .expect("readable")
+                .expect("the confirmation stored a record");
+            assert_eq!(record.control_generation, 2);
+            drop(permit);
+        }
+
+        /// The answer of a completed enable never consults the record a second time.
+        ///
+        /// No fixture can park the promotion between its control write and a later read,
+        /// so the property is pinned on the production source: the outcome is built from
+        /// the generation the promotion wrote, and the stable code the old second read
+        /// returned when that read failed is gone.
+        #[test]
+        fn the_enabled_answer_comes_from_the_promotion_and_not_a_second_read() {
+            let production = include_str!("host.rs");
+            assert!(
+                production.contains("generation: promoted_generation"),
+                "the enabled answer must come from the promotion's own generation"
+            );
+            // Assembled at run time so this test's own text cannot satisfy the search.
+            let removed_code = ["control_record", "missing"].join("_");
+            assert!(
+                !production.contains(removed_code.as_str()),
+                "a completed enable is never reported as a missing control record"
             );
         }
     }

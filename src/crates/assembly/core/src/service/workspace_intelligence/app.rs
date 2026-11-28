@@ -55,7 +55,7 @@ use super::legacy_preview::{
     UnattributedItem, UnattributedKind, UnattributedReason,
 };
 #[cfg(feature = "workspace-intelligence-host")]
-use super::mode::{CapabilityDelivery, DerivedMode, WorkspaceIntelligenceTier};
+use super::mode::{DerivedMode, WorkspaceIntelligenceTier};
 use super::migration::{
     validate_migration, Assignment, MigrationDecision, MigrationSourceFingerprint,
 };
@@ -107,16 +107,24 @@ pub struct WorkspaceIntelligenceScopeStatus {
     /// `control_fault`), never from `tier` alone.
     pub tier: String,
     /// Why the tier's model capability can or cannot be used: `available`,
-    /// `model_ref_unresolved`, `ai_not_delivered` or `control_unreadable`.
+    /// `model_ref_unresolved` or `control_unreadable`.
     ///
-    /// `control_unreadable` means the stored record could not be read at all, which
-    /// includes a record written by a newer build (an unsupported schema version), a
-    /// corrupt document and a storage failure. The workspace may well be enabled; this
-    /// build simply cannot say.
+    /// `control_unreadable` means this build could not observe the scope's control record
+    /// at all: a record written by a newer build (an unsupported schema version), a
+    /// corrupt document, a storage failure, or a catalogue/anchor read the scope needed
+    /// and did not get. The workspace may well be enabled; this build simply cannot say.
+    ///
+    /// A surface layers its own version-level `ai_not_delivered` over this column when its
+    /// delivery profile lacks the capability; the facade never reports it.
     pub availability: String,
-    /// Stable store-fault code of an unreadable record, when `availability` is
-    /// `control_unreadable`. It is a stable code only: no path, no raw document and no
-    /// error text.
+    /// Stable code of why the record is unreadable, when `availability` is
+    /// `control_unreadable`.
+    ///
+    /// It is always a stable code and never a path, a raw document or an error text: the
+    /// store's own fault code when the record was located but not decoded, and the
+    /// refusal's code (for example `anchor_unreadable`) when the scope itself could not be
+    /// read. The two stay distinguishable, so a failed read of a scope is never mistaken
+    /// for a damaged record.
     pub control_fault: Option<String>,
     /// True when a configured model reference does not resolve. Orthogonal to the tier:
     /// a degraded `intelligent` workspace is still `intelligent`.
@@ -351,8 +359,13 @@ enum ScopeRecord {
     Absent,
     /// The record was observed in one read.
     Observed(Box<ControlObservation>),
-    /// The scope or its record refused the read.
-    Unreadable,
+    /// The scope or its record refused this read, carried as its stable code.
+    ///
+    /// A refusal is not a decision about the workspace: the catalogue, the anchor or the
+    /// store may have failed, and the record may well exist and be enabled. It is kept as
+    /// the code the refusal already names, so the projection can report which one it was
+    /// instead of collapsing every refusal into one anonymous "unknown".
+    Unreadable(String),
 }
 
 /// The app-facing facade over one workspace intelligence host handle.
@@ -389,6 +402,10 @@ impl WorkspaceIntelligenceApp {
     /// A scope row costs one read of the catalogue, the anchor and the control record,
     /// which is the same read a single [`Self::scope_status`] makes: a host whose pass
     /// enumerated nothing reports no rows rather than inventing them.
+    ///
+    /// A scope whose read is refused keeps its row and reports the refusal's stable code
+    /// as `control_fault`, so a surface can tell "this record is corrupt" from "this scope
+    /// could not be read at all" instead of seeing one anonymous unknown.
     pub async fn status(&self) -> WorkspaceIntelligenceAppStatus {
         let status = self.host.status().await;
         let (surface_available, unavailability) = surface_availability(status.state());
@@ -397,10 +414,10 @@ impl WorkspaceIntelligenceApp {
             let mut scopes = Vec::with_capacity(status.scopes().len());
             for report in status.scopes() {
                 let record = self
-                    .scope_record(report.scope())
+                    .scope_record(report.workspace_id())
                     .await
-                    .unwrap_or(ScopeRecord::Unreadable);
-                let row = scope_projection(report.scope(), Some(report), record);
+                    .unwrap_or_else(|refusal| ScopeRecord::Unreadable(refusal.code().to_owned()));
+                let row = scope_projection(report.workspace_id(), Some(report), record);
                 scopes.push(row);
             }
             scopes
@@ -431,7 +448,7 @@ impl WorkspaceIntelligenceApp {
         let report = status
             .scopes()
             .iter()
-            .find(|report| report.scope() == workspace_id);
+            .find(|report| report.workspace_id() == workspace_id);
         let record = self.scope_record(workspace_id).await?;
         Ok(scope_projection(workspace_id, report, record))
     }
@@ -554,7 +571,7 @@ impl WorkspaceIntelligenceApp {
 struct ProjectedRecord {
     tier: &'static str,
     availability: &'static str,
-    control_fault: Option<&'static str>,
+    control_fault: Option<String>,
     degraded: bool,
     generation: Option<u64>,
     migration: Option<MigrationReport>,
@@ -562,8 +579,8 @@ struct ProjectedRecord {
 
 /// Projects one scope from its host disposition and its control record.
 ///
-/// The authority decides first, because "no record", "a record I cannot read" and "a
-/// record I read" are three different answers:
+/// The authority decides first, because "no record", "a record I cannot read", "a scope I
+/// could not read at all" and "a record I read" are four different answers:
 ///
 /// - no record at all is a genuine `off`/`available`, and so is a scope with no storage
 ///   namespace yet;
@@ -571,6 +588,9 @@ struct ProjectedRecord {
 ///   document, a storage fault — is `off` only as a fail-closed placeholder, paired with
 ///   `availability = control_unreadable` and the store's stable fault code. Projecting it
 ///   as a healthy `off` would tell a surface that an enabled workspace is switched off;
+/// - a scope whose own read was refused — an unreadable catalogue or anchor, a scope this
+///   host may not name — is unknown for the same reason and carries the refusal's stable
+///   code, so it stays distinguishable from a corrupt record instead of looking identical;
 /// - a record that was read projects its derived tier and its own availability.
 #[cfg(feature = "workspace-intelligence-host")]
 fn scope_projection(
@@ -591,13 +611,14 @@ fn scope_projection(
             generation: None,
             migration: None,
         },
-        // A scope whose record could not even be observed is unknown, not off: the same
-        // fail-closed placeholder and the same availability code the unreadable
-        // observation below uses, without a fault code because no store fault was named.
-        ScopeRecord::Unreadable => ProjectedRecord {
+        // A scope whose read was refused is unknown, not off: the same fail-closed
+        // placeholder and the same availability code the unreadable observation below
+        // uses, paired with the stable code the refusal named so the two causes stay
+        // distinguishable.
+        ScopeRecord::Unreadable(code) => ProjectedRecord {
             tier: "off",
             availability: "control_unreadable",
-            control_fault: None,
+            control_fault: Some(code.clone()),
             degraded: false,
             generation: None,
             migration: None,
@@ -609,7 +630,7 @@ fn scope_projection(
             ControlAuthority::Unavailable { fault } => ProjectedRecord {
                 tier: "off",
                 availability: "control_unreadable",
-                control_fault: Some(fault.code()),
+                control_fault: Some(fault.code().to_owned()),
                 degraded: false,
                 generation: None,
                 migration: None,
@@ -640,7 +661,7 @@ fn scope_projection(
         workspace_id: workspace_id.to_owned(),
         tier: projected.tier.to_owned(),
         availability: projected.availability.to_owned(),
-        control_fault: projected.control_fault.map(str::to_owned),
+        control_fault: projected.control_fault,
         degraded: projected.degraded,
         host_state,
         block,
@@ -663,18 +684,24 @@ fn tier_code(tier: WorkspaceIntelligenceTier) -> &'static str {
 
 /// Stable code of one tier's usability, separate from the tier itself.
 ///
-/// Delivery is checked first because a capability the host cannot deliver is the more
-/// fundamental fact; a delivered capability with an unresolvable model reference is the
-/// degraded case. `off` is never degraded, so it always reads `available`.
+/// `off` is never degraded, so it always reads `available`. Everything else is decided by
+/// the model reference alone: a usable capability whose configured reference does not
+/// resolve is the degraded `model_ref_unresolved` case.
+///
+/// `ai_not_delivered` is deliberately not produced here. The host's own delivery fact is
+/// constant in this tree, and folding it into a scope row would mark a `baseline`
+/// workspace as undelivered even though it needs no model at all; a surface that wants to
+/// report a version-level gap layers that code over the projection instead of asking the
+/// facade for it.
 #[cfg(feature = "workspace-intelligence-host")]
 fn availability_code(mode: &DerivedMode) -> &'static str {
     if matches!(mode.tier, WorkspaceIntelligenceTier::Off) {
         return "available";
     }
-    match mode.delivery {
-        CapabilityDelivery::Unavailable => "ai_not_delivered",
-        CapabilityDelivery::Delivered if mode.is_degraded() => "model_ref_unresolved",
-        CapabilityDelivery::Delivered => "available",
+    if mode.is_degraded() {
+        "model_ref_unresolved"
+    } else {
+        "available"
     }
 }
 
@@ -1147,7 +1174,7 @@ mod tests {
     #[cfg(feature = "workspace-intelligence-host")]
     #[test]
     fn the_tier_and_the_availability_are_two_columns() {
-        use super::super::mode::{derive_mode, ModeFacts};
+        use super::super::mode::{derive_mode, CapabilityDelivery, ModeFacts};
         use super::super::mode::WorkspaceModelRef;
 
         let reference = WorkspaceModelRef::parse("model-1").expect("test reference");
@@ -1179,7 +1206,7 @@ mod tests {
         let intelligent = derive_mode(
             ModeFacts {
                 enabled: Some(true),
-                model_ref: Some(reference.clone()),
+                model_ref: Some(reference),
                 delivery: CapabilityDelivery::Delivered,
             },
             |_| super::super::mode::WorkspaceModelResolution::Unresolvable,
@@ -1187,16 +1214,125 @@ mod tests {
         assert_eq!(tier_code(intelligent.tier), "intelligent");
         assert_eq!(availability_code(&intelligent), "model_ref_unresolved");
         assert!(intelligent.is_degraded());
+    }
 
-        let undelivered = derive_mode(
-            ModeFacts {
-                enabled: Some(true),
-                model_ref: Some(reference),
-                delivery: CapabilityDelivery::Unavailable,
-            },
-            |_| super::super::mode::WorkspaceModelResolution::Unresolvable,
+    /// A scope whose own read is refused reports that refusal's code in `control_fault`.
+    ///
+    /// The projection used to collapse every refused read into "unreadable" with no fault
+    /// at all, which made a scope this host could not even name look exactly like a record
+    /// this build cannot decode. Both still read `control_unreadable`, because the
+    /// workspace may well be enabled; the fault column is what keeps them apart.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn a_refused_scope_read_carries_its_code_in_the_fault_column() {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+        use openbitfun_services_core::workspace_intelligence_host_anchor::HOST_ANCHOR_FILE_NAME;
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{
+            disable_workspace, seed_local_workspace, test_path_manager,
+        };
+        use super::super::policy::CONTROL_SCHEMA_VERSION;
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        const WORKSPACE_ID: &str = "workspace-app";
+
+        /// One isolated user root with one catalogued workspace and one OFF record.
+        ///
+        /// OFF on purpose: only an enabled scope keeps a standby worker, and no pass may
+        /// replace the enumeration the assertions below depend on.
+        async fn off_scope(
+            workspace_id: &str,
+        ) -> (
+            tempfile::TempDir,
+            std::sync::Arc<crate::infrastructure::PathManager>,
+        ) {
+            let temp = tempfile::tempdir().expect("temporary root");
+            let paths = test_path_manager(&temp.path().join("user"));
+            seed_local_workspace(&paths, workspace_id, &temp.path().join("workspace"))
+                .await
+                .expect("seed one local workspace");
+            disable_workspace(&paths, workspace_id, None)
+                .await
+                .expect("seed one off record");
+            (temp, paths)
+        }
+
+        // (a) The anchor document cannot be read any more. The record itself is intact,
+        // but this host can no longer name the scope it belongs to.
+        let (temp, paths) = off_scope(WORKSPACE_ID).await;
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let anchor = paths.workspace_intelligence_dir().join(HOST_ANCHOR_FILE_NAME);
+        assert!(anchor.exists(), "the fixture minted one anchor");
+        std::fs::write(&anchor, b"not an anchor").expect("break the anchor document");
+        let status = host.app().status().await;
+        let row = status
+            .scopes
+            .iter()
+            .find(|row| row.workspace_id == WORKSPACE_ID)
+            .expect("the pass enumerated the scope before the anchor broke");
+        assert_eq!(row.availability, "control_unreadable");
+        assert_eq!(row.tier, "off", "off stays the fail-closed placeholder");
+        let unreadable_scope = row
+            .control_fault
+            .clone()
+            .expect("a refused scope read names its code");
+        assert_eq!(unreadable_scope, "anchor_unreadable");
+        drop(temp);
+
+        // (b) A record this build cannot decode: the same availability, another code.
+        let (temp, paths) = off_scope(WORKSPACE_ID).await;
+        let record_path = {
+            let mut files: Vec<std::path::PathBuf> =
+                std::fs::read_dir(paths.workspace_intelligence_control_dir())
+                    .expect("the control directory must exist")
+                    .map(|entry| entry.expect("readable entry").path())
+                    .filter(|path| {
+                        path.extension().and_then(|value| value.to_str()) == Some("json")
+                    })
+                    .collect();
+            files.sort();
+            assert_eq!(files.len(), 1, "the fixture holds exactly one control record");
+            files.pop().expect("one record")
+        };
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record_path).expect("read the record"))
+                .expect("the record is JSON");
+        document["schema_version"] = serde_json::json!(CONTROL_SCHEMA_VERSION + 1);
+        std::fs::write(
+            &record_path,
+            serde_json::to_vec(&document).expect("encode the record"),
+        )
+        .expect("rewrite the record");
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let status = host.app().status().await;
+        let row = status
+            .scopes
+            .iter()
+            .find(|row| row.workspace_id == WORKSPACE_ID)
+            .expect("the pass reports the workspace of an unreadable record");
+        assert_eq!(row.availability, "control_unreadable");
+        let unreadable_record = row
+            .control_fault
+            .clone()
+            .expect("a corrupt record names its fault");
+        assert_eq!(unreadable_record, "schema_version_unsupported");
+        assert_ne!(
+            unreadable_scope, unreadable_record,
+            "a refused scope read and a corrupt record must stay distinguishable"
         );
-        assert_eq!(tier_code(undelivered.tier), "intelligent");
-        assert_eq!(availability_code(&undelivered), "ai_not_delivered");
+        drop(temp);
     }
 }

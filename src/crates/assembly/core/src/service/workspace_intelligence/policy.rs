@@ -118,7 +118,7 @@ pub(crate) enum DomainPolicy {
 /// Typed state of the approval block.
 ///
 /// Three levels and no second boolean. `Off` means the approval path does not
-/// intervene (不干涉) and the domain is closed. `Recommend` adds no approval step
+/// intervene and the domain is closed. `Recommend` adds no approval step
 /// and never auto-allows or auto-denies: for an already pending approval request
 /// it only publishes an opinion labelled recommended (allow or deny) with a short
 /// reason, evidence and risk, starts no timer and submits nothing. `AutoTimeout`
