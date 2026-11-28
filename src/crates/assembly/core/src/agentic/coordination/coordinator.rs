@@ -91,7 +91,8 @@ use dashmap::DashMap;
 use log::{debug, error, info, warn};
 use openbitfun_agent_runtime::deep_review::FocusedReviewAssignment;
 use openbitfun_agent_runtime::permission::{
-    AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_MODE_CONTEXT_KEY,
+    AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY,
+    PERMISSION_MODE_CONTEXT_KEY,
 };
 use openbitfun_agent_runtime::prompt_suggestion::{
     prompt_suggestion_source_eligible, PROMPT_SUGGESTION_ELIGIBLE_CONTEXT_KEY,
@@ -605,6 +606,15 @@ fn metadata_bool(metadata: Option<&serde_json::Value>, key: &str) -> Option<bool
         .and_then(serde_json::Value::as_bool)
 }
 
+fn metadata_string(metadata: Option<&serde_json::Value>, key: &str) -> Option<String> {
+    metadata
+        .and_then(|metadata| metadata.get(key))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 /// Rebuild control facts from this turn's metadata, including on recovery.
 /// Session history and host-wide controller attachments are not its origin.
 fn copy_turn_control_context(
@@ -619,6 +629,13 @@ fn copy_turn_control_context(
         if let Some(value) = metadata_bool(metadata, key) {
             context.insert(key.to_string(), value.to_string());
         }
+    }
+    // The approval strategy a submission carried is a string, not a flag. It
+    // must reach the execution context: the permission commit point keeps an
+    // invocation that selected a strategy itself (a CLI `--auto` run) instead
+    // of re-reading the host, and it can only see that fact here.
+    if let Some(value) = metadata_string(metadata, PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY) {
+        context.insert(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(), value);
     }
 }
 
@@ -16908,6 +16925,51 @@ pub(crate) mod tests {
         let mut next_local_turn = HashMap::new();
         super::copy_turn_control_context(&mut next_local_turn, None);
         assert!(!next_local_turn.contains_key(TOOL_CONTEXT_PEER_DEVICE_CONTROL_KEY));
+    }
+
+    /// The approval strategy a submission carried is a string in turn metadata.
+    /// The permission commit point pins an invocation that selected one itself
+    /// (CLI `--auto`), so the key must survive metadata -> execution context.
+    #[test]
+    fn an_invocation_approval_strategy_reaches_the_execution_context() {
+        use openbitfun_agent_runtime::permission::{
+            AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY,
+        };
+        use serde_json::{Map, Value};
+        use std::collections::HashMap;
+
+        let mut metadata = Map::new();
+        metadata.insert(
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+            Value::String("immediate_allow".to_string()),
+        );
+        metadata.insert(AUTO_APPROVE_ASK_CONTEXT_KEY.to_string(), Value::Bool(true));
+        let metadata = Value::Object(metadata);
+
+        let mut context = HashMap::new();
+        super::copy_turn_control_context(&mut context, Some(&metadata));
+        assert_eq!(
+            context
+                .get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY)
+                .map(String::as_str),
+            Some("immediate_allow")
+        );
+        assert_eq!(
+            context.get(AUTO_APPROVE_ASK_CONTEXT_KEY).map(String::as_str),
+            Some("true"),
+            "the existing boolean control facts must keep their behavior"
+        );
+
+        // A submission that did not select a strategy must not invent one.
+        let mut plain = HashMap::new();
+        super::copy_turn_control_context(
+            &mut plain,
+            Some(&serde_json::json!({ "surface": "cli" })),
+        );
+        assert!(!plain.contains_key(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY));
+        let mut absent = HashMap::new();
+        super::copy_turn_control_context(&mut absent, None);
+        assert!(!absent.contains_key(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY));
     }
 
     #[test]

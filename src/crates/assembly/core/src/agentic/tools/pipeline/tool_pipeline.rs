@@ -795,8 +795,17 @@ fn native_hook_session_facts<'a>(
     }
 }
 
-/// Resolves the approval strategy the permission commit point must use.
-///
+// Test-only count of commit-point anchor reads.
+//
+// A workspace whose tier is OFF and a deleted re-read make the same decision,
+// so the focused fixtures count the host read itself instead of inferring it
+// from the outcome. The count is per test thread, so concurrently running
+// fixtures cannot pollute each other. Compiled out of production builds.
+#[cfg(all(test, feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+thread_local! {
+    static COMMIT_POINT_ANCHOR_READS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
 /// Resolves the approval strategy the permission commit point must use.
 ///
 /// The round-start snapshot stays authoritative unless workspace intelligence is
@@ -806,28 +815,44 @@ fn native_hook_session_facts<'a>(
 /// decision. A freshly bound model provider replaces `provider` in place; a
 /// failed binding leaves the round-start provider untouched.
 ///
-/// Two sources pin the strategy and neither may be overridden by a later
-/// configuration read: an invocation that ran `--auto`, and a hook that
-/// explicitly asked for user confirmation. Both decided what this batch must do,
-/// so re-reading would silently loosen (or tighten) that decision.
+/// Three facts pin the strategy: an invocation that selected one itself (`--auto`
+/// writes the strategy context key and reaches that key from turn metadata), a
+/// hook that explicitly asked for user confirmation, and a caller that already
+/// marked this batch. Pinning does not change the answer for the invocation case:
+/// the first resolution layer reads the same context key, so an unpinned batch
+/// would resolve to the same strategy whenever the configuration is unchanged. It
+/// avoids the host read, and it keeps a hook's ask from being answered by a
+/// configuration read that speaks for a different layer. A persisted
+/// `ImmediateAllow` strategy is a user preference rather than a pin: when the
+/// user changes the strategy during the round, this commit point must read the
+/// new value.
 ///
 /// Each registered group is its own approval batch and therefore re-reads. A
 /// configuration change between groups is then visible as a strategy difference
 /// between groups, instead of changing a group that is already waiting.
 ///
-/// Only the decision is re-read. `timeout_ms`, `on_ask` and `on_error` stay the
-/// round-start values: they bound approvals this round is already waiting for, so
-/// changing them mid-round would change how long a pending request waits.
+/// Only the decision is re-read. `on_ask` and `on_error` stay the round-start
+/// values: they decide what happens to a request this round is already waiting
+/// for. `timeout_ms` follows the freshly built provider, because the provider is
+/// constructed from the configuration current at the commit point.
+///
+/// Cost: every local workspace that carries a commit context performs one anchor
+/// and control-record read per approval batch, including a batch whose tier is
+/// OFF, because answering the tier question is what that read does. The read is
+/// the price of observing a mid-round change and is paid per batch.
 async fn reread_commit_point_strategy(
     options: &ToolExecutionOptions,
     dialog_turn_id: &str,
     round_start_strategy: PermissionApprovalStrategy,
+    batch_hook_forced: bool,
     provider: &mut Option<Arc<dyn PermissionDecisionPort>>,
 ) -> PermissionApprovalStrategy {
     let Some(commit) = options.workspace_intelligence.as_ref() else {
         return round_start_strategy;
     };
-    let pinned = options.auto_approve_ask || options.approval_strategy_pinned;
+    let pinned = options.permission_approval_strategy_invocation_pinned
+        || options.approval_strategy_pinned
+        || batch_hook_forced;
     #[cfg(test)]
     {
         // Injected facts skip the host reads; a pinned batch still wins.
@@ -846,6 +871,8 @@ async fn reread_commit_point_strategy(
         let scoped_permits = if pinned {
             false
         } else {
+            #[cfg(test)]
+            COMMIT_POINT_ANCHOR_READS.with(|reads| reads.set(reads.get() + 1));
             let scoped =
                 crate::service::workspace_intelligence::scoped_read_io::resolve_scoped_memory_context(
                     &commit.paths,
@@ -1429,6 +1456,19 @@ impl ToolPipeline {
         } else {
             options.permission_approval_strategy
         };
+        // A hook's explicit ask decided this batch before any configuration
+        // read. Derive it here, from the hook facts themselves, so a batch that
+        // is not bypassing permissions cannot lose the pin; `auto_approve_ask`
+        // has nothing to do with this decision.
+        let batch_hook_forced = {
+            let hook_asks = self.hook_asks.lock().await;
+            requests.iter().any(|request| {
+                request
+                    .tool_call_id
+                    .as_deref()
+                    .is_some_and(|id| hook_asks.contains_key(id))
+            })
+        };
         // The permission commit point may re-read the decision for an enabled
         // workspace. Without a commit context the snapshot below is used verbatim.
         let mut provider = self.permission_decision_provider.clone();
@@ -1436,6 +1476,7 @@ impl ToolPipeline {
             options,
             dialog_turn_id,
             round_start_strategy,
+            batch_hook_forced,
             &mut provider,
         )
         .await;
@@ -2093,29 +2134,38 @@ impl ToolPipeline {
             // requests' existing auto-approval policy and original ordering.
             let forced = self.hook_asks.lock().await.clone();
             let mut receivers = Vec::with_capacity(batch_requests.len());
-            let mut groups: Vec<(bool, Vec<PermissionRequest>)> = Vec::new();
+            // Group by the two facts that decide the commit point: whether this
+            // round bypasses permissions and whether a hook forced the ask. A
+            // hook-forced request must not drag an ordinary request of the same
+            // batch out of the re-read, so the two never share a group.
+            let mut groups: Vec<((bool, bool), Vec<PermissionRequest>)> = Vec::new();
             for request in batch_requests {
-                let approve = auto_approve
-                    && !request
-                        .tool_call_id
-                        .as_ref()
-                        .is_some_and(|id| forced.contains_key(id));
+                let hook_forced = request
+                    .tool_call_id
+                    .as_ref()
+                    .is_some_and(|id| forced.contains_key(id));
+                let approve = auto_approve && !hook_forced;
+                let group_key = (approve, hook_forced);
                 if let Some((_, requests)) = groups
                     .last_mut()
-                    .filter(|(previous, _)| *previous == approve)
+                    .filter(|(previous_key, _)| *previous_key == group_key)
                 {
                     requests.push(request);
                 } else {
-                    groups.push((approve, vec![request]));
+                    groups.push((group_key, vec![request]));
                 }
             }
-            for (approve, requests) in groups {
+            for ((approve, hook_forced), requests) in groups {
                 let mut options = base_options.clone();
                 if auto_approve && !approve {
                     options.auto_approve_ask = false;
                     options.permission_approval_strategy = PermissionApprovalStrategy::Interactive;
+                }
+                if hook_forced {
                     // A hook's explicit ask outranks any later configuration
-                    // re-read, so the commit point must keep this snapshot.
+                    // re-read, so the commit point must keep this snapshot. The
+                    // commit point derives this again from the hook facts;
+                    // stating it here keeps the group's own intent explicit.
                     options.approval_strategy_pinned = true;
                 }
                 match self
@@ -7640,17 +7690,23 @@ mod tests {
         )
     }
 
+    /// Every commit-point fixture is bounded so a regression fails instead of
+    /// waiting for a user reply that no fixture sends: an approval that silently
+    /// became interactive would otherwise block the tool execution forever.
+    const COMMIT_POINT_FIXTURE_TIMEOUT: Duration = Duration::from_secs(10);
+
     async fn execute_one_write(
         pipeline: &ToolPipeline,
         options: ToolExecutionOptions,
     ) -> Vec<ToolExecutionResult> {
-        pipeline
-            .execute_tools(
-                vec![test_tool_call("commit-point-tool", "Write")],
-                permission_test_context(),
-                options,
-            )
+        let execution = pipeline.execute_tools(
+            vec![test_tool_call("commit-point-tool", "Write")],
+            permission_test_context(),
+            options,
+        );
+        timeout(COMMIT_POINT_FIXTURE_TIMEOUT, execution)
             .await
+            .expect("the commit point must not wait for a user reply")
             .expect("the tool must still execute")
     }
 
@@ -7715,8 +7771,15 @@ mod tests {
         options.permission_approval_strategy = PermissionApprovalStrategy::Model;
         options.workspace_intelligence = Some(commit_context);
 
+        let anchor_reads_before = COMMIT_POINT_ANCHOR_READS.with(std::cell::Cell::get);
         let results = execute_one_write(&pipeline, options).await;
+        let anchor_reads =
+            COMMIT_POINT_ANCHOR_READS.with(std::cell::Cell::get) - anchor_reads_before;
 
+        assert_eq!(
+            anchor_reads, 1,
+            "the commit point must read this workspace's intelligence control record"
+        );
         assert_eq!(
             provider.calls.load(Ordering::SeqCst),
             1,
@@ -7731,12 +7794,16 @@ mod tests {
         );
     }
 
+    /// An invocation that selected the strategy itself (`--auto`) decided this
+    /// batch before the round began. The fresh facts would otherwise select
+    /// model approval, so this fixture fails if the pin is dropped.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     #[tokio::test]
     async fn an_invocation_pinned_strategy_is_never_reread() {
         let store = Arc::new(MemoryPermissionStore::default());
         let manager = permission_test_manager(Arc::clone(&store));
         let provider = Arc::new(RecordingPermissionDecisionProvider::default());
+        let fresh_provider = Arc::new(RecordingPermissionDecisionProvider::default());
         let pipeline = test_tool_pipeline()
             .with_permission_request_manager(Arc::clone(&manager))
             .with_permission_decision_provider(provider.clone());
@@ -7753,17 +7820,95 @@ mod tests {
 
         let (commit_context, _paths, _root) = off_tier_commit_context();
         let mut options = ToolExecutionOptions::default();
-        options.permission_approval_strategy = PermissionApprovalStrategy::Interactive;
-        // An invocation-scoped `--auto` run decided before the round began.
+        options.permission_approval_strategy = PermissionApprovalStrategy::ImmediateAllow;
+        // An invocation-scoped `--auto` run selected the strategy before the
+        // round began and wrote it to the execution context.
         options.auto_approve_ask = true;
+        options.approval_context_vars.insert(
+            openbitfun_agent_runtime::permission::PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY
+                .to_string(),
+            "immediate_allow".to_string(),
+        );
+        options.permission_approval_strategy_invocation_pinned = true;
         options.workspace_intelligence = Some(commit_context);
+        // The facts a commit-point read would report select model approval.
+        options.fresh_approval_facts = Some(FreshApprovalFacts {
+            strategy: PermissionApprovalStrategy::Model,
+            provider: Some(fresh_provider.clone()),
+        });
 
+        let anchor_reads_before = COMMIT_POINT_ANCHOR_READS.with(std::cell::Cell::get);
         let results = execute_one_write(&pipeline, options).await;
+        let anchor_reads =
+            COMMIT_POINT_ANCHOR_READS.with(std::cell::Cell::get) - anchor_reads_before;
 
+        assert_eq!(
+            fresh_provider.calls.load(Ordering::SeqCst),
+            0,
+            "an invocation-pinned batch must not adopt the fresh model decision"
+        );
         assert_eq!(
             provider.calls.load(Ordering::SeqCst),
             0,
             "an invocation-scoped strategy must not reach a model decision"
+        );
+        assert_eq!(
+            anchor_reads, 0,
+            "a pinned batch must not read the workspace control record"
+        );
+        assert!(manager.pending_requests().is_empty());
+        assert!(!results[0].result.is_error);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The positive control for the pin: the same fixture without an invocation
+    /// pin re-reads and adopts the fresh decision. A persisted
+    /// `ImmediateAllow` strategy is a user preference, not a pin, so a mid-round
+    /// strategy change must reach the commit point.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[tokio::test]
+    async fn a_persisted_immediate_allow_does_not_pin_the_commit_point() {
+        let store = Arc::new(MemoryPermissionStore::default());
+        let manager = permission_test_manager(Arc::clone(&store));
+        let provider = Arc::new(RecordingPermissionDecisionProvider::default());
+        let fresh_provider = Arc::new(RecordingPermissionDecisionProvider::default());
+        let pipeline = test_tool_pipeline()
+            .with_permission_request_manager(Arc::clone(&manager))
+            .with_permission_decision_provider(provider.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        register_v2_file_test_tool(
+            &pipeline,
+            vec![PermissionIntent::new(
+                "edit",
+                vec!["src/main.rs".to_string()],
+            )],
+            Arc::clone(&calls),
+        )
+        .await;
+
+        let (commit_context, _paths, _root) = off_tier_commit_context();
+        let mut options = ToolExecutionOptions::default();
+        // The same options as the invocation-pinned fixture: the round start
+        // resolved `ImmediateAllow` from the persisted strategy only.
+        options.permission_approval_strategy = PermissionApprovalStrategy::ImmediateAllow;
+        options.auto_approve_ask = true;
+        options.workspace_intelligence = Some(commit_context);
+        options.fresh_approval_facts = Some(FreshApprovalFacts {
+            strategy: PermissionApprovalStrategy::Model,
+            provider: Some(fresh_provider.clone()),
+        });
+
+        let results = execute_one_write(&pipeline, options).await;
+
+        assert_eq!(
+            fresh_provider.calls.load(Ordering::SeqCst),
+            1,
+            "a user's mid-round strategy change must reach the commit point"
+        );
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            0,
+            "the adopted decision must come from the re-read provider"
         );
         assert!(manager.pending_requests().is_empty());
         assert!(!results[0].result.is_error);
@@ -7827,9 +7972,155 @@ mod tests {
             .reply_to_tool(&request.request_id, PermissionReply::Once)
             .await
             .expect("the forced ask must accept a user reply");
-        let results = execution.await.expect("execution joins").expect("tool executes");
+        let results = timeout(COMMIT_POINT_FIXTURE_TIMEOUT, execution)
+            .await
+            .expect("the replied ask must not block tool execution")
+            .expect("execution joins")
+            .expect("tool executes");
         assert!(!results[0].result.is_error);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(manager.pending_requests().is_empty());
+    }
+
+    /// A hook's explicit ask pins its batch even when the round is not bypassing
+    /// permissions, so the commit point cannot replace the user confirmation
+    /// with the fresh model decision.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[tokio::test]
+    async fn a_hook_forced_ask_outside_bypass_mode_is_never_reread() {
+        let store = Arc::new(MemoryPermissionStore::default());
+        let manager = permission_test_manager(Arc::clone(&store));
+        let fresh_provider = Arc::new(RecordingPermissionDecisionProvider::default());
+        let pipeline = test_tool_pipeline().with_permission_request_manager(Arc::clone(&manager));
+        let calls = Arc::new(AtomicUsize::new(0));
+        register_v2_file_test_tool(
+            &pipeline,
+            vec![PermissionIntent::new(
+                "edit",
+                vec!["src/main.rs".to_string()],
+            )],
+            Arc::clone(&calls),
+        )
+        .await;
+        pipeline
+            .hook_asks
+            .lock()
+            .await
+            .insert("hook-forced".to_string(), "review this call".to_string());
+
+        let (commit_context, _paths, _root) = off_tier_commit_context();
+        let mut options = ToolExecutionOptions::default();
+        // This round does not bypass permissions; only the hook forced an ask.
+        options.permission_approval_strategy = PermissionApprovalStrategy::Interactive;
+        options.workspace_intelligence = Some(commit_context);
+        options.fresh_approval_facts = Some(FreshApprovalFacts {
+            strategy: PermissionApprovalStrategy::Model,
+            provider: Some(fresh_provider.clone()),
+        });
+
+        let running = pipeline.clone();
+        let execution = tokio::spawn(async move {
+            running
+                .execute_tools(
+                    vec![test_tool_call("hook-forced", "Write")],
+                    permission_test_context(),
+                    options,
+                )
+                .await
+        });
+
+        let request = wait_for_permission_request(&manager).await;
+        assert_eq!(
+            fresh_provider.calls.load(Ordering::SeqCst),
+            0,
+            "the hook's ask must reach the user, not the fresh model decision"
+        );
+        pipeline
+            .reply_to_tool(&request.request_id, PermissionReply::Once)
+            .await
+            .expect("the forced ask must accept a user reply");
+        let results = timeout(COMMIT_POINT_FIXTURE_TIMEOUT, execution)
+            .await
+            .expect("the replied ask must not block tool execution")
+            .expect("execution joins")
+            .expect("tool executes");
+        assert!(!results[0].result.is_error);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(manager.pending_requests().is_empty());
+    }
+
+    /// A hook pin covers its own approval batch only. An ordinary request of the
+    /// same round must still reach the re-read decision, so the two never share
+    /// a pending batch.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[tokio::test]
+    async fn an_ordinary_request_does_not_share_a_batch_with_a_hook_forced_ask() {
+        let store = Arc::new(MemoryPermissionStore::default());
+        let manager = permission_test_manager(Arc::clone(&store));
+        let fresh_provider = Arc::new(RecordingPermissionDecisionProvider::default());
+        let pipeline = test_tool_pipeline().with_permission_request_manager(Arc::clone(&manager));
+        let calls = Arc::new(AtomicUsize::new(0));
+        register_v2_file_test_tool(
+            &pipeline,
+            vec![PermissionIntent::new(
+                "edit",
+                vec!["src/main.rs".to_string()],
+            )],
+            Arc::clone(&calls),
+        )
+        .await;
+        pipeline
+            .hook_asks
+            .lock()
+            .await
+            .insert("hook-forced".to_string(), "review this call".to_string());
+
+        let (commit_context, _paths, _root) = off_tier_commit_context();
+        let mut options = ToolExecutionOptions::default();
+        options.permission_approval_strategy = PermissionApprovalStrategy::Interactive;
+        options.workspace_intelligence = Some(commit_context);
+        options.fresh_approval_facts = Some(FreshApprovalFacts {
+            strategy: PermissionApprovalStrategy::Model,
+            provider: Some(fresh_provider.clone()),
+        });
+
+        let running = pipeline.clone();
+        let execution = tokio::spawn(async move {
+            running
+                .execute_tools(
+                    vec![
+                        test_tool_call("hook-forced", "Write"),
+                        test_tool_call("ordinary-write", "Write"),
+                    ],
+                    permission_test_context(),
+                    options,
+                )
+                .await
+        });
+
+        // Only the hook-forced request waits for the user.
+        let request = wait_for_permission_request(&manager).await;
+        assert_eq!(
+            request.tool_call_id.as_deref(),
+            Some("hook-forced"),
+            "the ordinary request must not be forced into the user batch"
+        );
+        pipeline
+            .reply_to_tool(&request.request_id, PermissionReply::Once)
+            .await
+            .expect("the forced ask must accept a user reply");
+        let results = timeout(COMMIT_POINT_FIXTURE_TIMEOUT, execution)
+            .await
+            .expect("the ordinary request must not wait for a user reply")
+            .expect("execution joins")
+            .expect("tools execute");
+        assert!(results.iter().all(|result| !result.result.is_error));
+        assert_eq!(
+            fresh_provider.calls.load(Ordering::SeqCst),
+            1,
+            "the ordinary request must be decided by the re-read provider"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(manager.pending_requests().is_empty());
     }
 

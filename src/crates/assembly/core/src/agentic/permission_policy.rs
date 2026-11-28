@@ -91,10 +91,17 @@ pub(crate) fn resolve_approval_strategy(
 ///
 /// The round-start snapshot stays authoritative unless every condition holds:
 /// workspace intelligence is on for this workspace (`scoped_permits`), the fresh
-/// configuration was readable (`fresh`), and nothing pinned the strategy already
-/// (`pinned`, i.e. a CLI `--auto` run or a hook that explicitly asked for user
-/// confirmation). A failure at any of those layers keeps the snapshot; none of
-/// them rejects the request.
+/// configuration was readable (`fresh`), and nothing pinned the strategy already.
+/// A failure at any of those layers keeps the snapshot; none of them rejects the
+/// request.
+///
+/// Three facts pin it: an invocation that selected the strategy itself (a CLI
+/// `--auto` run, whose key arrives through turn metadata), a caller that already
+/// marked the batch (`approval_strategy_pinned`), and a hook that explicitly
+/// asked for user confirmation (the batch's hook ask). For the invocation case
+/// the answer would be the same without the pin, because the first resolution
+/// layer reads that same context key; the pin avoids the host read instead of
+/// changing the decision.
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 pub(crate) fn commit_point_approval_strategy(
     scoped_permits: bool,

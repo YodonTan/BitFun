@@ -36,7 +36,14 @@ pub struct ToolExecutionOptions {
     /// `auto_approve_ask` flag remains available for invocation-scoped callers
     /// such as CLI `--auto`.
     pub permission_approval_strategy: PermissionApprovalStrategy,
-    pub permission_approval_timeout_ms: u64,
+    /// Set when the submitting invocation itself selected the approval strategy
+    /// (for example a CLI `--auto` run that wrote the strategy context key).
+    /// The permission commit point keeps that decision and never re-reads it.
+    ///
+    /// This is a submission fact, not a resolved strategy value: a persisted
+    /// `ImmediateAllow` preference does not set it, so a strategy the user
+    /// changes during the round still reaches the commit point.
+    pub permission_approval_strategy_invocation_pinned: bool,
     pub permission_approval_on_ask: PermissionApprovalOnAsk,
     pub permission_approval_on_error: PermissionApprovalOnError,
     /// The latest user-authored message for the current model turn, supplied
@@ -109,7 +116,7 @@ impl Default for ToolExecutionOptions {
             permission_policy: ResolvedPermissionPolicy::default(),
             auto_approve_ask: false,
             permission_approval_strategy: PermissionApprovalStrategy::Interactive,
-            permission_approval_timeout_ms: 30_000,
+            permission_approval_strategy_invocation_pinned: false,
             permission_approval_on_ask: PermissionApprovalOnAsk::User,
             permission_approval_on_error: PermissionApprovalOnError::Ask,
             current_user_message: None,

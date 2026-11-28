@@ -160,6 +160,21 @@ impl ModelRoundLifecycle {
     }
 }
 
+/// Whether the submitting invocation selected the approval strategy itself.
+///
+/// The submission writes its strategy into the execution context (a CLI
+/// `--auto` run is one such invocation). The permission commit point keeps that
+/// decision instead of re-reading the host, so this fact decides pinning.
+///
+/// It reads the same parsed value the layered resolution uses, not the mere
+/// presence of the key: a value the resolver ignores must not pin a decision the
+/// resolver took from a lower layer.
+fn commit_point_invocation_pinned(
+    context_vars: &std::collections::HashMap<String, String>,
+) -> bool {
+    context_approval_strategy(context_vars).is_some()
+}
+
 impl RoundExecutor {
     async fn candidate_after_failure(
         failure: FailedModelAttempt<'_>,
@@ -2099,6 +2114,15 @@ impl RoundExecutor {
             let permission_mode =
                 Self::resolve_permission_mode(&global_config, &context.context_vars);
             let context_override = context_approval_strategy(&context.context_vars);
+            // An invocation that selected the approval strategy itself, for
+            // example a CLI `--auto` run, decided this turn's approval before
+            // the round began. That is the only approval decision the commit
+            // point pins. The resolved strategy is deliberately not used here:
+            // it folds in the persisted configuration, and a user who changes
+            // that configuration during the round must still reach the commit
+            // point.
+            let approval_strategy_invocation_pinned =
+                commit_point_invocation_pinned(&context.context_vars);
             let legacy_auto_approval = global_config.tool_permissions.interaction.auto_approve_ask;
             let permission_approval_strategy =
                 resolve_approval_strategy(&global_config, &context.context_vars);
@@ -2180,7 +2204,7 @@ impl RoundExecutor {
                 permission_policy,
                 auto_approve_ask,
                 permission_approval_strategy,
-                permission_approval_timeout_ms: global_config.tool_permissions.approval.timeout_ms,
+                permission_approval_strategy_invocation_pinned: approval_strategy_invocation_pinned,
                 permission_approval_on_ask: global_config.tool_permissions.approval.on_ask,
                 permission_approval_on_error: global_config.tool_permissions.approval.on_error,
                 current_user_message,
@@ -2200,15 +2224,44 @@ impl RoundExecutor {
                     .as_ref()
                     .filter(|workspace| !workspace.is_remote())
                     .and_then(|workspace| workspace.workspace_id.clone());
-                if let (Some(workspace_id), Ok(paths)) = (
+                match (
                     local_workspace_id,
                     crate::infrastructure::try_get_path_manager_arc(),
                 ) {
-                    tool_options.workspace_intelligence =
-                        Some(crate::agentic::tools::pipeline::WorkspaceIntelligenceCommitContext {
-                            workspace_id,
-                            paths,
-                        });
+                    (Some(workspace_id), Ok(paths)) => {
+                        tool_options.workspace_intelligence = Some(
+                            crate::agentic::tools::pipeline::WorkspaceIntelligenceCommitContext {
+                                workspace_id,
+                                paths,
+                            },
+                        );
+                    }
+                    // Without a commit context the permission commit point keeps
+                    // the round-start decision. A remote workspace has no
+                    // cognition partition on this host, so its snapshot is the
+                    // designed behavior; a local workspace without an identity
+                    // degrades the same way and must say so separately.
+                    (None, _) => {
+                        let remote_workspace = context
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|workspace| workspace.is_remote());
+                        let reason = if remote_workspace {
+                            "remote_workspace_snapshot"
+                        } else {
+                            "workspace_id_absent"
+                        };
+                        debug!(
+                            "Permission commit point keeps the round-start decision: round_id={}, reason={}, remote_workspace={}",
+                            round_id, reason, remote_workspace
+                        );
+                    }
+                    (Some(_), Err(_)) => {
+                        debug!(
+                            "Permission commit point keeps the round-start decision: round_id={}, reason=path_manager_unavailable",
+                            round_id
+                        );
+                    }
                 }
                 tool_options
             };
@@ -2738,8 +2791,8 @@ fn token_details_from_usage(
 #[cfg(test)]
 pub(super) mod tests {
     use super::{
-        normalize_deferred_tool_calls_for_replay, ModelRoundLifecycle, RoundExecutor,
-        StreamProcessor,
+        commit_point_invocation_pinned, normalize_deferred_tool_calls_for_replay,
+        ModelRoundLifecycle, RoundExecutor, StreamProcessor,
     };
     use crate::agentic::core::ToolCall;
     use crate::agentic::events::{AgenticEvent, EventQueue, EventQueueConfig};
@@ -2773,6 +2826,28 @@ pub(super) mod tests {
             cancellation_tokens: DialogTurnCancellationTokenStore::new(),
             usage_service: None,
         }
+    }
+
+    /// Only a resolvable submission strategy pins the commit point.
+    #[test]
+    fn only_a_resolvable_submission_strategy_pins_the_commit_point() {
+        let strategy_key =
+            openbitfun_agent_runtime::permission::PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY;
+
+        let mut context_vars = HashMap::new();
+        assert!(!commit_point_invocation_pinned(&context_vars));
+
+        for value in ["immediate_allow", "model", "interactive", "Model"] {
+            context_vars.insert(strategy_key.to_string(), value.to_string());
+            assert!(
+                commit_point_invocation_pinned(&context_vars),
+                "a resolvable strategy must pin the invocation: {value}"
+            );
+        }
+
+        // The resolver ignores this value, so the pin must ignore it too.
+        context_vars.insert(strategy_key.to_string(), "unreadable".to_string());
+        assert!(!commit_point_invocation_pinned(&context_vars));
     }
 
     #[test]
