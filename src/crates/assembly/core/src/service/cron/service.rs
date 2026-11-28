@@ -1352,13 +1352,25 @@ fn submit_target_session_id(enqueue_input: &EnqueueInput) -> &str {
     }
 }
 
+/// The dialog turn a settled-turn refusal names.
+///
+/// The trigger's turn ID is derived from its scheduled timestamp, so every retry
+/// for the same trigger is rejected for the same id. Resolving that id is what
+/// attributes a refusal to the occurrence it duplicates, so a refusal that names
+/// no turn stays unattributed to this trigger.
+fn cron_enqueue_settled_turn_id(error: &str) -> Option<&str> {
+    let (_, details) = error.split_once(DIALOG_TURN_ID_ALREADY_SETTLED_MESSAGE)?;
+    let (_, turn_id) = details.split_once("turn_id=")?;
+    let turn_id = turn_id.split([',', ' ']).next().unwrap_or_default();
+    (!turn_id.is_empty()).then_some(turn_id)
+}
+
 /// The trigger's dialog turn already exists, so this trigger was delivered by
 /// another owner instead of failing.
 ///
-/// The trigger's turn ID is derived from its scheduled timestamp, so every retry
-/// for the same trigger is rejected the same way; retrying can never succeed.
+/// Retrying cannot succeed: the refusal names the same occurrence id every time.
 fn cron_enqueue_error_is_turn_already_settled(error: &str) -> bool {
-    error.contains(DIALOG_TURN_ID_ALREADY_SETTLED_MESSAGE)
+    cron_enqueue_settled_turn_id(error).is_some()
 }
 
 /// Permanent failure: coordinator cannot load session metadata (session deleted from disk).
@@ -1404,15 +1416,6 @@ mod tests {
         // One scheduled instant of one job has exactly one pinned identity.
         assert_eq!(cron_turn_id("cron_test", 1000), "cronjob_cron_test_1000");
 
-        // That identity is the one the settled-turn classifier matches, which is
-        // how a second delivery of the same occurrence is rejected instead of
-        // opening another run.
-        assert!(cron_enqueue_error_is_turn_already_settled(&format!(
-            "{}: session_id=session_1, turn_id={}",
-            DIALOG_TURN_ID_ALREADY_SETTLED_MESSAGE,
-            cron_turn_id("cron_test", 1000)
-        )));
-
         // A different instant is a different occurrence.
         assert_ne!(cron_turn_id("cron_test", 1000), cron_turn_id("cron_test", 2000));
         // A different job is a different occurrence even at the same instant.
@@ -1421,6 +1424,43 @@ mod tests {
         // The boundary timestamp stays representable and distinct.
         assert_eq!(cron_turn_id("cron_test", -1), "cronjob_cron_test_-1");
         assert_ne!(cron_turn_id("cron_test", -1), cron_turn_id("cron_test", 1));
+    }
+
+    #[test]
+    fn a_settled_refusal_resolves_the_occurrence_identity_it_names() {
+        // The duplicate is rejected by the coordinator's settlement registry
+        // (`try_register_turn_settlement` in `agentic::coordination`), so the
+        // cron service can only be pinned on the refusal it receives:
+        // `agentic::coordination::scheduler` formats
+        // DIALOG_TURN_ID_ALREADY_SETTLED_MESSAGE together with the turn id the
+        // cron layer submitted. Registry idempotency is covered where it is
+        // implemented, by
+        // agentic::coordination::turn_settlement::tests
+        // ::pending_registration_rejects_active_and_completed_turn_ids.
+        let refusal = |turn_id: &str| {
+            format!(
+                "{DIALOG_TURN_ID_ALREADY_SETTLED_MESSAGE}: session_id=session_1, turn_id={turn_id}"
+            )
+        };
+        let occurrence = cron_turn_id("cron_test", 1_000);
+
+        // The refused occurrence is named by the identity this job derives for
+        // its scheduled instant, not by the message wording alone.
+        assert_eq!(
+            cron_enqueue_settled_turn_id(&refusal("cronjob_cron_test_1000")),
+            Some(occurrence.as_str())
+        );
+        // Another instant of the same job is a different occurrence, so the
+        // resolution must not collapse it onto this one.
+        assert_ne!(
+            cron_enqueue_settled_turn_id(&refusal("cronjob_cron_test_2000")),
+            Some(occurrence.as_str())
+        );
+        // A refusal that names no turn is not this trigger delivered elsewhere.
+        assert!(!cron_enqueue_error_is_turn_already_settled(&refusal("")));
+        assert!(!cron_enqueue_error_is_turn_already_settled(
+            DIALOG_TURN_ID_ALREADY_SETTLED_MESSAGE
+        ));
     }
 
     #[test]

@@ -70,7 +70,7 @@ fn due_scheduled_trigger_creates_pending_run_when_idle() {
 }
 
 #[test]
-fn the_same_scheduled_instant_never_enqueues_twice() {
+fn a_pending_trigger_coalesces_any_instant() {
     let mut state = ScheduledJobRuntimeState {
         next_run_at_ms: Some(1_000),
         ..Default::default()
@@ -83,8 +83,9 @@ fn the_same_scheduled_instant_never_enqueues_twice() {
     assert_eq!(state.pending_trigger_at_ms, Some(1_000));
     assert_eq!(state.coalesced_run_count, 0);
 
-    // The same occurrence delivered a second time must coalesce into the run
-    // that is already pending instead of queueing another one.
+    // Coalescing depends on the pending or active state, not on the delivered
+    // instant, so a repeated trigger folds into the run that is already
+    // pending instead of queueing another one.
     assert_eq!(
         state.apply_due_scheduled_trigger(1_000, Some(2_000)),
         ScheduledJobTriggerAction::Coalesced
@@ -92,6 +93,22 @@ fn the_same_scheduled_instant_never_enqueues_twice() {
     assert_eq!(state.pending_trigger_at_ms, Some(1_000));
     assert_eq!(state.coalesced_run_count, 1);
     assert_eq!(state.last_trigger_at_ms, Some(1_000));
+
+    // A different instant delivered while the run is still pending coalesces
+    // as well and keeps the original pending instant untouched.
+    assert_eq!(
+        state.apply_due_scheduled_trigger(2_000, Some(3_000)),
+        ScheduledJobTriggerAction::Coalesced
+    );
+    assert_eq!(state.pending_trigger_at_ms, Some(1_000));
+    assert_eq!(state.coalesced_run_count, 2);
+    assert_eq!(state.last_trigger_at_ms, Some(2_000));
+    assert_eq!(state.next_run_at_ms, Some(3_000));
+
+    // Occurrence idempotency is not enforced by this state machine; it is
+    // guaranteed by turn settlement registration in openbitfun-core, see
+    // agentic::coordination::turn_settlement::tests
+    // ::pending_registration_rejects_active_and_completed_turn_ids.
 }
 
 #[test]
