@@ -766,3 +766,88 @@ async fn an_unreadable_record_is_reported_as_unknown_and_not_as_off() {
         "projecting an unreadable record must not rewrite it"
     );
 }
+
+/// Manual performance measurement, not a CI gate: what one `status()` projection costs
+/// against the number of enumerated scopes.
+///
+/// `status()` reads the catalogue, the anchor and the control record once per scope, and
+/// the catalogue read parses the whole registry, so the call repeats an O(scope count)
+/// document once per scope. These are the numbers the "batch the reads once scopes reach
+/// the hundreds" question has to be judged against. Every fixture scope is OFF, which
+/// still reads the catalogue, the anchor and a record per scope while keeping a standby
+/// worker from running passes during the timed calls. For each count it prints
+/// `N=<n> median_ms=<x>` from five timed calls, their individual times and the fixture's
+/// registry size. Run it by hand with:
+///
+/// ```text
+/// cargo test --locked -p openbitfun-core --no-default-features \
+///     --features workspace-intelligence-host,agent-runtime,test-support \
+///     --lib -- measure_app_status_cost_by_scope_count --ignored --nocapture
+/// ```
+#[ignore = "manual performance measurement; seeds up to 500 workspace records"]
+#[tokio::test]
+async fn measure_app_status_cost_by_scope_count() {
+    use std::time::{Duration, Instant};
+
+    fn median_of(mut times: Vec<Duration>) -> Duration {
+        times.sort();
+        times[times.len() / 2]
+    }
+
+    for count in [10usize, 100, 500] {
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        let fixture_start = Instant::now();
+        for index in 0..count {
+            let workspace_id = format!("workspace-{index:04}");
+            let root = temp.path().join("workspaces").join(&workspace_id);
+            seed_local_workspace(&paths, &workspace_id, &root)
+                .await
+                .expect("seed one local workspace");
+        }
+        // The anchor is minted through its owner, so every scope can be named, and no scope
+        // is enabled, so no standby worker is spawned and nothing but this measurement
+        // reads while the calls below are timed.
+        HostAnchorStore::new(paths.workspace_intelligence_dir())
+            .ensure()
+            .await
+            .expect("the fixture anchor is mintable");
+        let fixture_ms = fixture_start.elapsed().as_secs_f64() * 1_000.0;
+        let catalog_bytes = std::fs::metadata(paths.user_data_dir().join("workspace_data.json"))
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        // Bootstrap already runs one pass; this second one makes the book rows independent
+        // of that detail.
+        host.evaluate_for_tests().await;
+        let app = host.app();
+        let warm = app.status().await;
+        assert_eq!(warm.scopes.len(), count, "every seeded scope is projected");
+
+        let mut times = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            let status = app.status().await;
+            times.push(start.elapsed());
+            assert_eq!(status.scopes.len(), count);
+        }
+        let median_ms = median_of(times.clone()).as_secs_f64() * 1_000.0;
+        let runs_ms: Vec<f64> = times
+            .iter()
+            .map(|time| (time.as_secs_f64() * 1_000.0 * 10.0).round() / 10.0)
+            .collect();
+        eprintln!("N={count} median_ms={median_ms:.1}");
+        eprintln!("N={count} runs_ms={runs_ms:?}");
+        eprintln!("N={count} fixture_ms={fixture_ms:.1} catalog_bytes={catalog_bytes}");
+        drop(app);
+        drop(host);
+        drop(temp);
+    }
+}

@@ -1455,6 +1455,79 @@ mod tests {
         );
     }
 
+    /// Manual performance measurement, not a CI gate: what one
+    /// `observe_sessions_snapshot` costs against the Session count, in the shape the cursor
+    /// stage pays it once per published scope per pass.
+    ///
+    /// The standby pass repeats this observation for every published scope on its own
+    /// floor, and `MAX_SESSIONS` is the largest root one observation admits, so these are
+    /// the numbers that floor has to be judged against. The fixture builds up to
+    /// `MAX_SESSIONS` Session directories with two documents each, times three observations
+    /// per count, and prints one `N=<n> median_ms=<x> first_ms=<y>` line per count plus a
+    /// `repeat_ms` line for the largest root. It never runs in an ordinary test run; run it
+    /// by hand with:
+    ///
+    /// ```text
+    /// cargo test --locked -p openbitfun-core --no-default-features \
+    ///     --features workspace-intelligence-host,agent-runtime,test-support \
+    ///     --lib -- measure_observe_sessions_snapshot_cost_by_session_count --ignored --nocapture
+    /// ```
+    #[ignore = "manual performance measurement; writes up to MAX_SESSIONS Session directories"]
+    #[test]
+    fn measure_observe_sessions_snapshot_cost_by_session_count() {
+        use std::time::{Duration, Instant};
+
+        fn median_of(mut times: Vec<Duration>) -> Duration {
+            times.sort();
+            times[times.len() / 2]
+        }
+
+        let temp = temp_root();
+        let root = root_path(&temp);
+        let counts = [100usize, 1_000, 5_000, 10_000];
+        let largest = *counts.last().expect("the count list is not empty");
+        // Every identifier is validated on the indexed path, so the fixture uses names the
+        // production rule accepts and zero-pads them so the set is stable while it grows.
+        let ids: Vec<String> = (0..largest)
+            .map(|index| format!("session-{index:05}"))
+            .collect();
+        let mut written = 0usize;
+        for count in counts {
+            let fixture_start = Instant::now();
+            for id in &ids[written..count] {
+                write_session(&root, id, count as u64);
+                write_catalog(&root, id, "revision-1");
+            }
+            let listed: Vec<&str> = ids[..count].iter().map(String::as_str).collect();
+            write_index(&root, &listed, count);
+            written = count;
+            let fixture_ms = fixture_start.elapsed().as_secs_f64() * 1_000.0;
+
+            let mut times = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let start = Instant::now();
+                let observed = observation(&root);
+                times.push(start.elapsed());
+                assert_eq!(observed.index_state(), SessionIndexState::Usable);
+                assert_eq!(observed.sessions(), count, "the whole fixture is observed");
+                assert_eq!(observed.incomplete(), None);
+            }
+            let first_ms = times[0].as_secs_f64() * 1_000.0;
+            let median_ms = median_of(times).as_secs_f64() * 1_000.0;
+            eprintln!("N={count} median_ms={median_ms:.1} first_ms={first_ms:.1}");
+            eprintln!("N={count} fixture_ms={fixture_ms:.1}");
+            if count == largest {
+                // The standby pass re-observes a root whose filesystem cache is already
+                // warm, which is what this extra observation measures.
+                let start = Instant::now();
+                let observed = observation(&root);
+                let repeat_ms = start.elapsed().as_secs_f64() * 1_000.0;
+                assert_eq!(observed.sessions(), largest);
+                eprintln!("N={count} repeat_ms={repeat_ms:.1}");
+            }
+        }
+    }
+
     #[test]
     fn a_file_root_is_refused() {
         let temp = temp_root();
