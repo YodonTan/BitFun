@@ -1,12 +1,11 @@
 //! Test-only fixture that publishes one real, on-disk enabled scope.
 //!
 //! Workspace intelligence tests that must exercise a host with an enabled
-//! workspace need a persisted shape that no production writer produces yet: an
+//! workspace need a persisted shape without walking the enable flow: an
 //! `enabled == true` control record whose policy carries an execution binding of
-//! the current schema version. A real enable is a product decision that must pass
-//! the P2.4/P3 gate, and this crate deliberately has no enable path, so no
-//! production entry point reaches that shape and a test must not re-derive the
-//! anchor, the scope encoding and the merge rules by hand. This module is the
+//! the current schema version. The confirmed initial enable publishes exactly that
+//! shape, but a test that starts from an already enabled scope must not re-derive
+//! the anchor, the scope encoding and the merge rules by hand. This module is the
 //! explicit, test-only writer for it. It adds no production enable: it is
 //! compiled only when both `test-support` and `workspace-intelligence-host` are
 //! selected, `test-support` is the feature this crate's manifest documents for

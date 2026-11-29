@@ -2,11 +2,15 @@
 //! concrete execution shape of one workspace.
 //!
 //! The binding lives INSIDE the authoritative control record's opaque `policy`
-//! value under `execution_binding`. This module only parses, classifies and
-//! compares it:
+//! value under `execution_binding`. This module parses, classifies, compares and
+//! encodes it:
 //!
-//! - it never writes a binding, never repairs one, never back-fills an absent one
-//!   and never rewrites the control record;
+//! - it writes no control record of its own. No writer other than the confirmed
+//!   first enable encodes a binding, and that one transition is the only writer
+//!   shape: a binding an older build left absent is never back-filled into a record
+//!   that is already on, and a stored binding that already equals the observation is
+//!   only re-encoded over its known fields, so unknown sub-keys of that equal body
+//!   are dropped while the rest of the policy payload is kept verbatim;
 //! - only known fields participate in a comparison. Unknown sub-keys, unknown
 //!   nesting and unknown sibling policy content are tolerated on read, never
 //!   echoed and never rewritten, so a host never interprets or damages policy
@@ -69,8 +73,8 @@ pub(crate) struct ExecutionBinding {
 impl ExecutionBinding {
     /// Builds the binding this host observes for one persisted workspace.
     ///
-    /// This is the comparison side, not storage: the produced value is never
-    /// written into a control record by this slice.
+    /// This is the comparison side, not storage: the stored shape of it is
+    /// [`encode_observed_policy`], and nothing in this module writes a record.
     pub(crate) fn observed(host_id: &str, workspace: &PersistedWorkspace) -> Self {
         Self {
             schema_version: EXECUTION_BINDING_SCHEMA_VERSION,
@@ -260,6 +264,88 @@ fn text<'a>(binding: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
+}
+
+/// Encodes the observed binding as the `policy` value of one confirmed first
+/// enable.
+///
+/// The body is the exact inverse of [`classify`]: every key that function reads is
+/// written explicitly, and an absent optional worktree fact is written as a JSON
+/// null rather than omitted, so the value produced here reads back as
+/// [`BindingState::Present`] of exactly the observed binding. No caller may
+/// hand-write these keys instead, because a body that omits them claims a shape it
+/// does not carry and is refused instead of compared.
+///
+/// `stored_policy` decides only what SURROUNDS the binding. A stored object is
+/// cloned first, so every sibling key this build does not model survives verbatim
+/// and only `execution_binding` is replaced; an absent or non-object payload
+/// contributes nothing, because a value that is not an object cannot carry a
+/// sibling key worth keeping. The whole `execution_binding` value is replaced
+/// rather than merged into its sub-keys: the binding is one host-owned identity
+/// fact, so a body an older schema version or another host wrote is not a set of
+/// facts to preserve, and merging into it would leave keys of that body next to
+/// the observed ones.
+///
+/// The only stored binding this encoder is reached for is one that already equals
+/// the observation: the admission refuses a stored `Present` binding that does not
+/// match, so a disabled record with a body of another host or another root never
+/// gets here. For that equal body the replacement is canonical, which means unknown
+/// sub-keys of it are dropped — the comparison never read them, so they are not facts
+/// this transition can carry forward. This is the one way a stored binding changes,
+/// and it changes only inside the confirmed first enable, never as a repair of a
+/// record that is already on.
+///
+/// The caller is the confirmed first enable: it stores the switch, the decision and
+/// the observed binding in one record change, so a scope never reads enabled while
+/// its policy carries no binding.
+pub(super) fn encode_observed_policy(
+    observed: &ExecutionBinding,
+    stored_policy: Option<&Value>,
+) -> Value {
+    let mut policy = match stored_policy {
+        Some(Value::Object(policy)) => policy.clone(),
+        Some(_) | None => Map::new(),
+    };
+    let mut binding = Map::new();
+    binding.insert(
+        "schema_version".to_owned(),
+        Value::from(observed.schema_version()),
+    );
+    binding.insert("host_id".to_owned(), Value::from(observed.host_id()));
+    binding.insert(
+        "execution_domain".to_owned(),
+        Value::from(observed.execution_domain()),
+    );
+    binding.insert(
+        "workspace_id".to_owned(),
+        Value::from(observed.workspace_id()),
+    );
+    binding.insert(
+        "workspace_root".to_owned(),
+        Value::from(observed.workspace_root()),
+    );
+    binding.insert(
+        "workspace_kind".to_owned(),
+        Value::from(observed.workspace_kind()),
+    );
+    binding.insert(
+        "is_worktree_child".to_owned(),
+        Value::from(observed.is_worktree_child()),
+    );
+    binding.insert(
+        "worktree_parent_id".to_owned(),
+        observed.worktree_parent_id().map_or(Value::Null, Value::from),
+    );
+    binding.insert(
+        "worktree_is_main".to_owned(),
+        observed.worktree_is_main().map_or(Value::Null, Value::from),
+    );
+    binding.insert(
+        "main_repo_path".to_owned(),
+        observed.main_repo_path().map_or(Value::Null, Value::from),
+    );
+    policy.insert(EXECUTION_BINDING_KEY.to_owned(), Value::Object(binding));
+    Value::Object(policy)
 }
 
 #[cfg(test)]
@@ -618,6 +704,111 @@ mod tests {
 
     fn host() -> HostExecutionDomainKey {
         HostExecutionDomainKey::new(HOST_ID, LOCAL_EXECUTION_DOMAIN).unwrap()
+    }
+
+    #[test]
+    fn encoding_over_an_absent_policy_writes_the_observed_binding_only() {
+        let observed = ExecutionBinding::observed(HOST_ID, &workspace("workspace-a"));
+        let encoded = encode_observed_policy(&observed, None);
+        assert_eq!(
+            encoded
+                .as_object()
+                .expect("an encoded policy is an object")
+                .len(),
+            1,
+            "an absent stored policy contributes no sibling key: {encoded}"
+        );
+        assert_eq!(
+            classify(Some(&encoded)),
+            BindingState::Present(observed.clone()),
+            "the encoder must produce a body its own resolver reads back"
+        );
+        // An absent worktree fact is written as an explicit null, never omitted: an
+        // omitted key is refused as malformed instead of being compared.
+        assert_eq!(encoded[EXECUTION_BINDING_KEY]["worktree_parent_id"], Value::Null);
+        assert_eq!(encoded[EXECUTION_BINDING_KEY]["worktree_is_main"], Value::Null);
+        assert_eq!(encoded[EXECUTION_BINDING_KEY]["main_repo_path"], Value::Null);
+
+        // The same holds for a binding that does carry those facts.
+        let child = ExecutionBinding::observed(HOST_ID, &child_workspace("child", "main"));
+        let encoded_child = encode_observed_policy(&child, None);
+        assert_eq!(
+            encoded_child[EXECUTION_BINDING_KEY]["worktree_parent_id"],
+            Value::from("main")
+        );
+        assert_eq!(
+            encoded_child[EXECUTION_BINDING_KEY]["worktree_is_main"],
+            Value::from(false)
+        );
+        assert_eq!(
+            classify(Some(&encoded_child)),
+            BindingState::Present(child),
+            "a worktree child body must read back with its worktree facts"
+        );
+    }
+
+    #[test]
+    fn encoding_over_a_non_object_policy_replaces_it_instead_of_merging_into_it() {
+        let observed = ExecutionBinding::observed(HOST_ID, &workspace("workspace-a"));
+        for stored in [serde_json::json!("not-an-object"), serde_json::json!([1, 2])] {
+            let encoded = encode_observed_policy(&observed, Some(&stored));
+            assert_eq!(
+                encoded
+                    .as_object()
+                    .expect("an encoded policy is an object")
+                    .len(),
+                1,
+                "a payload that is not an object contributes no key: {encoded}"
+            );
+            assert_eq!(
+                classify(Some(&encoded)),
+                BindingState::Present(observed.clone()),
+                "stored: {stored}"
+            );
+        }
+    }
+
+    #[test]
+    fn encoding_over_a_stored_object_keeps_every_sibling_key_and_replaces_the_binding() {
+        let observed = ExecutionBinding::observed(HOST_ID, &workspace("workspace-a"));
+        // A stored payload with unknown siblings and a binding of an older schema: the
+        // siblings survive verbatim, the whole binding value is replaced.
+        let stored = serde_json::json!({
+            EXECUTION_BINDING_KEY: {
+                "schema_version": 1,
+                "host_id": HOST_ID,
+                "previous_only_key": "drop me",
+            },
+            "other": 1,
+            "domains": {"memory": {"enabled": true, "unknown_domain_key": "keep"}},
+            "future_root_key": ["a", "b"],
+        });
+        let encoded = encode_observed_policy(&observed, Some(&stored));
+        assert_eq!(encoded["other"], serde_json::json!(1));
+        assert_eq!(encoded["future_root_key"], stored["future_root_key"]);
+        assert_eq!(
+            encoded["domains"], stored["domains"],
+            "an unknown nested sibling key survives verbatim"
+        );
+        assert_eq!(
+            encoded[EXECUTION_BINDING_KEY]["schema_version"],
+            serde_json::json!(EXECUTION_BINDING_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            encoded[EXECUTION_BINDING_KEY]["previous_only_key"],
+            Value::Null,
+            "the replacement body carries no key of the previous one"
+        );
+        assert_eq!(
+            classify(Some(&encoded)),
+            BindingState::Present(observed),
+            "the merged value must resolve to the observed binding"
+        );
+        // The supplied payload is never mutated: the caller's clone is what is stored.
+        assert_eq!(
+            stored[EXECUTION_BINDING_KEY]["schema_version"],
+            serde_json::json!(1)
+        );
     }
 
     #[tokio::test]

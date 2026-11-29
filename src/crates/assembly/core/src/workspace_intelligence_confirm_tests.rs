@@ -11,8 +11,8 @@
 //! one temporary user-data root, one real SQLite control store and one real SQLite
 //! legacy database:
 //!
-//! - one confirmation stores the switch plus the decision, advances the generation
-//!   once, and leaves the partition initialized;
+//! - one confirmation stores the switch, the decision and the observed execution
+//!   binding, advances the generation once, and leaves the partition initialized;
 //! - a moved, unreadable, already-enabled, conflicting or unprepared target is
 //!   refused with a typed code and writes nothing;
 //! - a cancelled confirmation releases the tenure it had already taken;
@@ -37,9 +37,12 @@ use openbitfun_services_core::workspace_intelligence_store::{
 };
 
 use crate::infrastructure::PathManager;
+use crate::service::workspace_intelligence::catalog_readonly;
 use crate::service::workspace_intelligence::confirm::{ConfirmOutcome, ConfirmRefusal};
 use crate::service::workspace_intelligence::host::WorkspaceIntelligenceHost;
-use crate::service::workspace_intelligence::host_binding::LOCAL_EXECUTION_DOMAIN;
+use crate::service::workspace_intelligence::host_binding::{
+    EXECUTION_BINDING_KEY, LOCAL_EXECUTION_DOMAIN,
+};
 use crate::service::workspace_intelligence::host_fixture::{
     disable_workspace, enable_workspace, seed_legacy_memory_rows, seed_local_workspace,
     test_path_manager,
@@ -52,7 +55,10 @@ use crate::service::workspace_intelligence::policy::CONTROL_SCHEMA_VERSION;
 use crate::service::workspace_intelligence::scope::{
     HostExecutionDomainKey, WorkspaceControlScope,
 };
-use crate::service::workspace_intelligence::WorkspaceIntelligenceHostSurface;
+use crate::service::workspace_intelligence::{
+    WorkspaceIntelligenceHostBlock, WorkspaceIntelligenceHostReason,
+    WorkspaceIntelligenceHostScopeState, WorkspaceIntelligenceHostSurface,
+};
 
 const WORKSPACE_ID: &str = "workspace-confirm";
 const MODEL_REF: &str = "model-x";
@@ -97,6 +103,19 @@ fn decision_for(paths: &PathManager, key: &str) -> MigrationDecision {
         source: MigrationSourceFingerprint::from_preview(&preview.source),
         assignments: Vec::new(),
     }
+}
+
+/// The workspace root this fixture seeded, as the persisted catalog reports the
+/// binding fact the enable must store.
+async fn fixture_workspace_root(fixture: &Fixture) -> String {
+    let catalog = catalog_readonly::read_persisted_catalog(&fixture.paths)
+        .await
+        .expect("the seeded catalog must be readable");
+    catalog
+        .workspace(WORKSPACE_ID)
+        .expect("the fixture seeds one eligible workspace")
+        .root()
+        .to_owned()
 }
 
 async fn scope_key(paths: &PathManager) -> String {
@@ -187,10 +206,93 @@ async fn a_confirmed_initial_enable_turns_the_scope_on_and_initializes_the_parti
     assert_eq!(record.enabled, Some(true));
     assert_eq!(record.control_generation, 1);
     assert_eq!(record.migration, Some(encode_migration(&decision)));
+    // The enable stores the observed execution binding in the same record change as
+    // the switch, so the scope is never enabled with a policy that carries no
+    // binding: the very next pass can adopt it instead of reporting it unverified.
+    let policy = record.policy.expect("the enable must store a policy");
+    assert_eq!(
+        policy[EXECUTION_BINDING_KEY]["workspace_root"],
+        serde_json::json!(fixture_workspace_root(&fixture).await),
+        "the stored binding must describe the seeded workspace root: {policy}"
+    );
     // The confirmation drops the claim it promoted, so no queued tenure is left and
     // the ordinary pass initialized the partition.
     assert_eq!(host.live_initial_enable_pendings_for_tests().await, 0);
     assert_eq!(partitions(&fixture.paths), 1);
+    host.evaluate_for_tests().await;
+    let status = host.status().await;
+    assert_eq!(
+        status.scope_state(WORKSPACE_ID),
+        Some(WorkspaceIntelligenceHostScopeState::Active),
+        "the pass adopts the confirmed enable: {status:?}"
+    );
+    let report = status
+        .scopes()
+        .iter()
+        .find(|report| report.workspace_id() == WORKSPACE_ID)
+        .expect("the enabled scope is enumerated");
+    assert_eq!(report.block(), None, "an adopted scope is not latched");
+    drop(permit);
+}
+
+#[tokio::test]
+async fn a_confirmed_initial_enable_merges_the_binding_into_a_stored_policy() {
+    // An OFF record that already carries policy content the enable must not destroy:
+    // the stored policy survives, only the observed binding is added to it.
+    let fixture = fixture(1).await;
+    let seeded = disable_workspace(&fixture.paths, WORKSPACE_ID, None)
+        .await
+        .expect("seed one disabled record");
+    let scope = scope_key(&fixture.paths).await;
+    write_record(
+        &fixture.paths,
+        &scope,
+        ControlGenerationExpectation::Exactly(seeded.generation()),
+        WorkspaceIntelligenceControlPatch {
+            policy: ControlFieldUpdate::Set(serde_json::json!({"other": 1})),
+            ..Default::default()
+        },
+    )
+    .await;
+    let host = host_of(&fixture).await;
+    let permit = host
+        .prepare_initial_enable_for_tests(WORKSPACE_ID)
+        .await
+        .expect("the preparation must succeed");
+    let outcome = host
+        .confirm_initial_enable_for_tests(WORKSPACE_ID, decision_for(&fixture.paths, "decision-1"))
+        .await
+        .expect("the confirmation must succeed");
+    assert_eq!(
+        outcome,
+        ConfirmOutcome::Enabled {
+            generation: 3,
+            intelligent: false
+        },
+        "the policy write and the enable each advanced the stored generation"
+    );
+    let record = control_store(&fixture.paths)
+        .read(&scope)
+        .await
+        .expect("readable")
+        .expect("stored");
+    let policy = record.policy.expect("the enable must store a policy");
+    assert_eq!(
+        policy["other"],
+        serde_json::json!(1),
+        "the stored sibling key survives the enable: {policy}"
+    );
+    assert_eq!(
+        policy[EXECUTION_BINDING_KEY]["workspace_root"],
+        serde_json::json!(fixture_workspace_root(&fixture).await),
+        "the binding is merged over the stored payload: {policy}"
+    );
+    host.evaluate_for_tests().await;
+    assert_eq!(
+        host.status().await.scope_state(WORKSPACE_ID),
+        Some(WorkspaceIntelligenceHostScopeState::Active),
+        "the merged policy is adopted by the pass"
+    );
     drop(permit);
 }
 
@@ -409,6 +511,68 @@ async fn an_already_stored_identical_decision_only_replays_the_enable() {
         .expect("stored");
     assert_eq!(record.enabled, Some(true));
     assert_eq!(record.migration, Some(encode_migration(&decision)));
+}
+
+#[tokio::test]
+async fn a_legacy_enabled_record_without_a_binding_stays_unverified() {
+    // The legacy shape this whole transition exists for: a record an older build
+    // left on with no `policy.execution_binding`. The pass reports it as unverified
+    // and latches it instead of adopting it, rewrites nothing and claims nothing. A
+    // binding is only ever written by a confirmed first enable, never back-filled
+    // into a record that is already on.
+    let fixture = fixture(1).await;
+    let seeded = disable_workspace(&fixture.paths, WORKSPACE_ID, None)
+        .await
+        .expect("seed one disabled record");
+    let scope = scope_key(&fixture.paths).await;
+    // Flipping the switch without naming a policy is exactly the legacy shape.
+    write_record(
+        &fixture.paths,
+        &scope,
+        ControlGenerationExpectation::Exactly(seeded.generation()),
+        WorkspaceIntelligenceControlPatch {
+            enabled: ControlFieldUpdate::Set(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    let host = host_of(&fixture).await;
+    host.evaluate_for_tests().await;
+    let status = host.status().await;
+    assert_eq!(
+        status.scope_state(WORKSPACE_ID),
+        Some(WorkspaceIntelligenceHostScopeState::Blocked(
+            WorkspaceIntelligenceHostReason::Unverified
+        )),
+        "an enabled record with no binding is never adopted: {status:?}"
+    );
+    let report = status
+        .scopes()
+        .iter()
+        .find(|report| report.workspace_id() == WORKSPACE_ID)
+        .expect("the seeded scope is enumerated");
+    assert_eq!(
+        report.block(),
+        Some(WorkspaceIntelligenceHostBlock::AwaitingNewAuthority),
+        "the unverified scope is latched at its generation"
+    );
+    assert_eq!(
+        partitions(&fixture.paths),
+        0,
+        "an unverified scope claims nothing and creates no partition"
+    );
+    let record = control_store(&fixture.paths)
+        .read(&scope)
+        .await
+        .expect("readable")
+        .expect("stored");
+    assert_eq!(record.enabled, Some(true), "the legacy switch stays as stored");
+    assert_eq!(record.policy, None, "no binding is back-filled");
+    assert_eq!(
+        record.control_generation,
+        seeded.generation() + 1,
+        "the blocking pass writes nothing"
+    );
 }
 
 #[tokio::test]

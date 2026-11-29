@@ -1106,6 +1106,17 @@ mod compiled {
         pub(super) fn is_live_for_tests(&self) -> bool {
             self.slot.upgrade().is_some_and(|slot| slot.is_live())
         }
+
+        /// Hands the queued tenure over to the book and makes this handle inert.
+        ///
+        /// After this call the handle no longer refers to the slot, so its `Drop`
+        /// releases nothing; the book owns the reservation from here on and releases
+        /// it through the confirmation, the cancellation or the drain. This replaces
+        /// a `mem::forget`, which kept the whole handle allocation alive for the
+        /// process lifetime once per queued preparation.
+        pub(super) fn disarm(mut self) {
+            self.slot = std::sync::Weak::new();
+        }
     }
 
     impl Drop for InitialEnablePending {
@@ -3232,28 +3243,65 @@ mod compiled {
         }
     }
 
+    /// Outcome of reading this host's persisted storage anchor.
+    ///
+    /// This is a read result, not an identity: only `Present` carries a host id, and a
+    /// caller that receives anything else keeps the safe path it would take without an
+    /// anchor instead of deriving an identity from another fact.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum PersistedHostId {
+        /// The anchor document is present and this build can read it.
+        Present(String),
+        /// No anchor document exists: this host never minted one here.
+        Absent,
+        /// The anchor document exists but could not be read or decoded.
+        Unreadable,
+    }
+
     /// Reads the host id of the persisted storage anchor, if there is one.
     ///
-    /// This is the one read-only entry a caller outside this module needs in order
-    /// to compose a host-and-domain key and a workspace scope of its own. The
-    /// anchor document is read through its owner
-    /// ([`HostAnchorStore::read_strict`]), which never creates, repairs or deletes
-    /// it: this function creates no directory, writes no file and takes no lock.
+    /// This is the read-only entry a caller outside this module needs in order to
+    /// compose a host-and-domain key and a workspace scope of its own. The anchor
+    /// document is read through its owner ([`HostAnchorStore::read_strict`]),
+    /// which never creates, repairs or deletes it: this function creates no
+    /// directory, writes no file and takes no lock.
     ///
     /// `None` means the anchor is absent or unreadable. A caller must then skip the
     /// work that needed a host id rather than inventing, defaulting or deriving one
-    /// from a path, a device, an account or a process fact.
+    /// from a path, a device, an account or a process fact. A caller that has to
+    /// report *why* it skipped asks [`read_persisted_host_id_state`] instead, which
+    /// keeps those two facts apart.
     #[allow(dead_code)] // Used only by `scoped_read_io`, which also requires `agent-runtime`.
     pub(crate) async fn read_persisted_host_id(paths: &PathManager) -> Option<String> {
+        match read_persisted_host_id_state(paths).await {
+            PersistedHostId::Present(host_id) => Some(host_id),
+            PersistedHostId::Absent | PersistedHostId::Unreadable => None,
+        }
+    }
+
+    /// Three-state read of the persisted storage anchor.
+    ///
+    /// Same read-only contract as [`read_persisted_host_id`]: nothing is created,
+    /// repaired or deleted. The states are kept apart because they mean different
+    /// things to an operator — no anchor was ever minted, versus an anchor document
+    /// this build cannot read — and collapsing them would report a damaged anchor as
+    /// a host that never had one.
+    ///
+    /// `Unreadable` is never resolved into a host id: a caller keeps its safe path
+    /// and reports this state instead of deriving an identity from anything else.
+    #[allow(dead_code)] // Used only by `scoped_read_io` and the permission gate, which also require `agent-runtime`.
+    pub(crate) async fn read_persisted_host_id_state(paths: &PathManager) -> PersistedHostId {
         match HostAnchorStore::new(anchor_root(paths)).read_strict().await {
-            Ok(HostAnchorState::Present(anchor)) => Some(anchor.host_id().to_owned()),
-            Ok(HostAnchorState::Absent) => None,
+            Ok(HostAnchorState::Present(anchor)) => {
+                PersistedHostId::Present(anchor.host_id().to_owned())
+            }
+            Ok(HostAnchorState::Absent) => PersistedHostId::Absent,
             Err(error) => {
                 debug!(
                     "Workspace intelligence host could not read its storage anchor: code={}",
                     anchor_error_code(&error)
                 );
-                None
+                PersistedHostId::Unreadable
             }
         }
     }
@@ -3826,8 +3874,8 @@ mod compiled {
         /// Queues one preparation and leaves its permit with this host's book.
         ///
         /// The permit is deliberately not handed back: the book already holds the
-        /// slot, and forgetting the handle here is what keeps dropping this call from
-        /// revoking the reservation it just queued. The queued tenure is therefore
+        /// slot, and the handle is disarmed here (its weak reference is taken out) so
+        /// dropping this call cannot revoke the reservation it just queued. The queued tenure is therefore
         /// released by the matching confirmation, which consumes it, by
         /// [`Self::cancel_initial_enable`], or by the drain, and a released slot is
         /// swept when the next preparation of the same scope starts. Nothing here
@@ -3838,7 +3886,7 @@ mod compiled {
             workspace_id: &str,
         ) -> Result<(), InitialEnableRefusal> {
             let pending = self.prepare_initial_enable(workspace_id).await?;
-            std::mem::forget(pending);
+            pending.disarm();
             Ok(())
         }
 
@@ -4023,7 +4071,9 @@ mod compiled {
         ///    cannot read;
         /// 7. the control record, so a stored decision with the same idempotency key
         ///    but a different payload refuses, while an identical decision replays;
-        /// 8. the promotion, which is the only write.
+        /// 8. the promotion, which is the only write. It stores the switch, the
+        ///    decision and the policy of this transition, which is the stored policy
+        ///    with this host's observed execution binding merged over it.
         ///
         /// The tenure is deliberately not kept: a successful promotion drops the
         /// claim it returns, so the next evaluation pass claims the scope through the
@@ -4058,7 +4108,12 @@ mod compiled {
                 .initial_enable_admission(workspace_id)
                 .await
                 .map_err(|refusal| confirm_refusal_of(&refusal))?;
-            let Admission::Anchored { scope, control, .. } = &admitted else {
+            let Admission::Anchored {
+                scope,
+                binding,
+                control,
+            } = &admitted
+            else {
                 return Err(ConfirmRefusal::NotPrepared);
             };
             let scope_key = scope.as_str();
@@ -4161,8 +4216,9 @@ mod compiled {
                 }
                 confirm::Reconcile::Write | confirm::Reconcile::Replay => {}
             }
-            // `EnableWithMigration` keeps the reference and the policy, so the tier
-            // the enable lands in is decided by the reference that is already stored.
+            // The enable keeps the model reference and replaces the policy with the
+            // observed binding merged over the stored one, so the tier it lands in is
+            // decided by the reference that is already stored.
             let intelligent = record
                 .as_ref()
                 .is_some_and(|record| record.model_ref.is_some());
@@ -4181,8 +4237,24 @@ mod compiled {
                 .reservation
                 .take()
                 .expect("the guard holds the reservation until it is consumed");
+            // The observed execution binding is part of this enable, never a later
+            // repair: the switch, the decision and the binding have to become durable
+            // together, because an enabled record whose policy carries no binding is
+            // exactly the legacy shape the pass reports as unverified instead of
+            // adopting it. The merge base is the stored policy the step 3b comparison
+            // closed against, which is the one the reservation verified under its own
+            // guard; the promotion refuses an authority change before it writes, so the
+            // new policy is only ever this binding layered over that verified baseline.
+            let enabled_policy = host_binding::encode_observed_policy(
+                binding,
+                match control {
+                    InitialEnableControl::Absent => None,
+                    InitialEnableControl::Disabled { record } => record.policy.as_ref(),
+                },
+            );
             let patch = WorkspaceIntelligenceControlPatch {
                 enabled: ControlFieldUpdate::Set(true),
+                policy: ControlFieldUpdate::Set(enabled_policy),
                 migration: ControlFieldUpdate::Set(encode_migration(&decision)),
                 ..Default::default()
             };
@@ -4746,6 +4818,11 @@ pub use compiled::WorkspaceIntelligenceHost;
 #[allow(unused_imports)] // The only consumer, `scoped_read_io`, also requires `agent-runtime`.
 #[cfg(feature = "workspace-intelligence-host")]
 pub(crate) use compiled::read_persisted_host_id;
+/// The same read, keeping "no anchor" and "an anchor this build cannot read" apart
+/// for a caller that has to report which one it saw.
+#[allow(unused_imports)] // Consumed by `scoped_read_io` and the permission gate.
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) use compiled::{read_persisted_host_id_state, PersistedHostId};
 /// One app-facing OFF mutation's outcome. It carries stable codes and generations
 /// only, so a caller can render or log it without any path, scope or payload.
 #[cfg(feature = "workspace-intelligence-host")]

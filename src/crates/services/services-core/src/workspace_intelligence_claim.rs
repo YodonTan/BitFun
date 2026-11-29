@@ -139,10 +139,11 @@
 //! reachable only from a handle [`InitialEnableReservation::reserve`] returned, so
 //! no caller can reach the enabling write without the pre-held tenure and the
 //! verified snapshot that reservation took. It writes the switch and the caller's
-//! opaque decision payload in ONE compare-and-swap against the generation this
-//! handle itself verified, then advances the incarnation under the same lease
-//! through the normal governed fence. It has no other entry point, takes no
-//! `allow_off`-style switch, and never stores a tenure marker of its own.
+//! opaque decision payload — plus, when the same patch names it, the caller's whole
+//! policy value — in ONE compare-and-swap against the generation this handle itself
+//! verified, then advances the incarnation under the same lease through the normal
+//! governed fence. It has no other entry point, takes no `allow_off`-style switch,
+//! and never stores a tenure marker of its own.
 
 use crate::exclusive_file_lease::{ExclusiveFileLease, ExclusiveFileLeaseError};
 use crate::workspace_intelligence_cognition::scope_digest;
@@ -652,8 +653,8 @@ pub(crate) enum VerifiedInitialAuthority {
 /// like dropping a [`GovernedClaim`]. The manual `Debug` withholds it: a log line
 /// must not turn a promotion result into a path or scope handle.
 pub enum PromotionOutcome {
-    /// The switch and the decision are stored and the incarnation advanced under
-    /// the same lease this reservation held.
+    /// The switch, the decision and, when the patch named it, the policy are stored
+    /// and the incarnation advanced under the same lease this reservation held.
     Promoted(GovernedClaim),
     /// Typed refusal. The lease is released when this value is returned, so a
     /// refused promotion leaves no tenure behind.
@@ -673,9 +674,10 @@ impl std::fmt::Debug for PromotionOutcome {
 /// a scope or a stored value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromotionRefusal {
-    /// The patch is not exactly `Set(true)` on the switch with the reference and the
-    /// policy kept, or the caller's generation belief is not the one this handle
-    /// verified. Decided with no IO.
+    /// The patch is not exactly `Set(true)` on the switch, with the reference kept
+    /// and the policy either kept or replaced by a JSON object together with a
+    /// migration decision, or the caller's generation belief is not the one this
+    /// handle verified. Decided with no IO.
     NotAnEnable,
     /// The record already reads enabled, so this promotion is a stale replay.
     AlreadyEnabled,
@@ -907,9 +909,12 @@ impl InitialEnableReservation {
     ///
     /// Fixed order, in this sequence and no other:
     ///
-    /// 1. `patch.enabled` must be exactly `Set(true)`. Anything else is
-    ///    [`PromotionRefusal::NotAnEnable`], decided with no IO at all; the handle
-    ///    is then simply dropped, which releases the lease.
+    /// 1. The patch must be the shape of this one transition: `patch.enabled`
+    ///    exactly `Set(true)`, `patch.model_ref` exactly `Keep`, and `patch.policy`
+    ///    either `Keep` or a `Set` of a JSON object that accompanies a `Set`
+    ///    migration decision. Anything else is [`PromotionRefusal::NotAnEnable`],
+    ///    decided with no IO at all; the handle is then simply dropped, which
+    ///    releases the lease.
     /// 2. The caller's `expectation` must describe what this handle itself
     ///    verified: `Absent` only against an absent observation, `Exactly(g)` only
     ///    against the generation `g` this handle observed and re-checked. A caller
@@ -939,6 +944,23 @@ impl InitialEnableReservation {
     /// own task, so holding that guard across it would wait on the very lock the
     /// promotion needs. Nothing in this function holds the guard.
     ///
+    /// A `Set` policy is accepted only together with a `Set` migration decision and
+    /// only as a JSON object, because that pair is exactly the confirmed first
+    /// enable: the switch, the decision and the observed execution binding have to
+    /// become durable in one record change, since an enabled record whose policy
+    /// carries no binding is the legacy shape a host reports as unverified instead
+    /// of adopting it. Accepting it widens no authority: step 2 still requires the
+    /// caller's expectation to be the one this handle verified, and steps 4 and 5
+    /// still refuse with [`PromotionRefusal::AuthorityChanged`] when the record's
+    /// five-field projection — generation, schema version, switch, reference and
+    /// whole raw policy — is no longer that projection. A promoted policy is
+    /// therefore a value the caller derived from the baseline this handle verified;
+    /// the handle guarantees the baseline was unchanged at write time, not the shape
+    /// of the replacement. The one shape it does guarantee is that the replacement is
+    /// an object, because a non-object payload would be published as a control record
+    /// no reader can interpret. The reference is deliberately not part of that
+    /// licence: no shape of this transition replaces it.
+    ///
     /// The roots are passed in because this handle deliberately stores no lease
     /// root and no cognition root. Steps 1 to 3 are pure, which is what makes
     /// "nothing is written unless this tenure belongs to these roots" true rather
@@ -954,11 +976,30 @@ impl InitialEnableReservation {
         if patch.enabled != ControlFieldUpdate::Set(true) {
             return Ok(PromotionOutcome::Refused(PromotionRefusal::NotAnEnable));
         }
-        // `EnableWithMigration` is exactly "open the switch, keep the rest": a caller
-        // that also replaces the reference or the policy is not asking for this
-        // transition at all, and is refused before the roots are even inspected.
-        if patch.model_ref != ControlFieldUpdate::Keep || patch.policy != ControlFieldUpdate::Keep {
+        // The reference is kept by every shape of this transition, and a policy
+        // write is only ever the second half of a first enable: it accompanies the
+        // migration decision, which is the pair this one record change stores. A
+        // caller that also replaces the reference, or that names a policy without a
+        // decision, is not asking for this transition at all, and is refused before
+        // the roots are even inspected.
+        if patch.model_ref != ControlFieldUpdate::Keep {
             return Ok(PromotionOutcome::Refused(PromotionRefusal::NotAnEnable));
+        }
+        match (&patch.policy, &patch.migration) {
+            (ControlFieldUpdate::Keep, _) => {}
+            (ControlFieldUpdate::Set(policy), ControlFieldUpdate::Set(_)) => {
+                // A policy value is a document the host reads back as a whole, so a
+                // payload that is not a JSON object is not a policy this transition can
+                // store: the record would carry a value every reader has to classify as
+                // malformed. This is the same structural rule the store applies to a
+                // decision payload, and it is decided here so the refusal is this
+                // handle's typed answer instead of a write that publishes an unreadable
+                // record.
+                if !policy.is_object() {
+                    return Ok(PromotionOutcome::Refused(PromotionRefusal::NotAnEnable));
+                }
+            }
+            _ => return Ok(PromotionOutcome::Refused(PromotionRefusal::NotAnEnable)),
         }
         if !self.expectation_is_the_verified_one(&expectation) {
             return Ok(PromotionOutcome::Refused(PromotionRefusal::NotAnEnable));
@@ -2870,6 +2911,199 @@ mod tests {
         assert_eq!(record.control_generation, 2);
         assert!(record.migration.is_some());
         drop(claim);
+        assert_lease_free(tmp.path()).await;
+    }
+
+    #[tokio::test]
+    async fn promote_writes_the_policy_that_accompanies_a_migration_decision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reservation = reserved_absent(tmp.path()).await;
+        // The policy of one confirmed first enable: the whole value the caller
+        // observed and merged, stored in the same record change as the switch and the
+        // decision.
+        let policy = serde_json::json!({
+            "execution_binding": {"schema_version": 2, "workspace_root": "/fixtures/repo"},
+            "other": 1,
+        });
+        let claim = promoted(
+            promote(
+                tmp.path(),
+                reservation,
+                ControlGenerationExpectation::Absent,
+                WorkspaceIntelligenceControlPatch {
+                    enabled: ControlFieldUpdate::Set(true),
+                    policy: ControlFieldUpdate::Set(policy.clone()),
+                    migration: ControlFieldUpdate::Set(promote_decision()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let record = control(tmp.path()).read(SCOPE).await.unwrap().expect("record");
+        assert_eq!(record.enabled, Some(true));
+        assert_eq!(record.control_generation, 1);
+        assert_eq!(
+            record.policy,
+            Some(policy),
+            "the supplied policy is stored verbatim, alongside the decision"
+        );
+        assert_eq!(record.migration, Some(promote_decision()));
+        drop(claim);
+        assert_lease_free(tmp.path()).await;
+    }
+
+    #[tokio::test]
+    async fn promote_refuses_a_policy_without_a_migration_decision() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_disabled(tmp.path(), SCOPE, None).await;
+        let before = control_bytes(tmp.path());
+        let reservation = reserved(reserve(tmp.path(), SCOPE, present(1, None)).await);
+        // A policy that does not accompany a decision is not this transition.
+        refused_promotion(
+            promote(
+                tmp.path(),
+                reservation,
+                ControlGenerationExpectation::Exactly(1),
+                WorkspaceIntelligenceControlPatch {
+                    enabled: ControlFieldUpdate::Set(true),
+                    policy: ControlFieldUpdate::Set(serde_json::json!({"other": 1})),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+            PromotionRefusal::NotAnEnable,
+        );
+        assert_eq!(control_bytes(tmp.path()), before, "a refused promotion writes nothing");
+        assert_no_partition(tmp.path());
+        assert_lease_free(tmp.path()).await;
+    }
+
+    #[tokio::test]
+    async fn promote_refuses_a_policy_that_is_not_an_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_disabled(tmp.path(), SCOPE, None).await;
+        let before = control_bytes(tmp.path());
+        let reservation = reserved(reserve(tmp.path(), SCOPE, present(1, None)).await);
+        // A policy value the host reads back as a whole has to be a document. A
+        // string, an array or a number would be stored as a payload every reader has
+        // to classify as malformed, so the pair with the decision is not enough.
+        refused_promotion(
+            promote(
+                tmp.path(),
+                reservation,
+                ControlGenerationExpectation::Exactly(1),
+                WorkspaceIntelligenceControlPatch {
+                    enabled: ControlFieldUpdate::Set(true),
+                    policy: ControlFieldUpdate::Set(serde_json::json!("not-an-object")),
+                    migration: ControlFieldUpdate::Set(promote_decision()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+            PromotionRefusal::NotAnEnable,
+        );
+        assert_eq!(control_bytes(tmp.path()), before, "a refused promotion writes nothing");
+        assert_no_partition(tmp.path());
+        assert_lease_free(tmp.path()).await;
+    }
+
+    #[tokio::test]
+    async fn promote_stores_a_policy_layered_over_the_verified_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A disabled record that already carries a policy this build does not model
+        // entirely: the enable layers the observed binding over that baseline and
+        // keeps every sibling key.
+        let baseline = serde_json::json!({
+            "execution_binding": {"schema_version": 1, "host_id": HOST_ID},
+            "other": 1,
+        });
+        seed_disabled(tmp.path(), SCOPE, Some(baseline.clone())).await;
+        let reservation = reserved(
+            reserve(tmp.path(), SCOPE, present(1, Some(baseline.clone()))).await,
+        );
+        let promoted_policy = serde_json::json!({
+            "execution_binding": {"schema_version": 2, "host_id": HOST_ID, "workspace_root": "/fixtures/repo"},
+            "other": 1,
+        });
+        let claim = promoted(
+            promote(
+                tmp.path(),
+                reservation,
+                ControlGenerationExpectation::Exactly(1),
+                WorkspaceIntelligenceControlPatch {
+                    enabled: ControlFieldUpdate::Set(true),
+                    policy: ControlFieldUpdate::Set(promoted_policy.clone()),
+                    migration: ControlFieldUpdate::Set(promote_decision()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let record = control(tmp.path()).read(SCOPE).await.unwrap().expect("record");
+        assert_eq!(record.enabled, Some(true));
+        assert_eq!(record.control_generation, 2);
+        assert_eq!(
+            record.policy,
+            Some(promoted_policy),
+            "the layered policy is stored as the caller derived it"
+        );
+        assert_eq!(record.migration, Some(promote_decision()));
+        drop(claim);
+        assert_lease_free(tmp.path()).await;
+    }
+
+    #[tokio::test]
+    async fn promote_refuses_a_policy_write_over_a_changed_stored_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_disabled(tmp.path(), SCOPE, Some(bound_policy(HOST_ID))).await;
+        let reservation = reserved(
+            reserve(tmp.path(), SCOPE, present(1, Some(bound_policy(HOST_ID)))).await,
+        );
+        // Another writer replaces the stored policy after the reservation decided:
+        // the expectation still pins the policy this handle verified, so the
+        // promotion refuses instead of merging over a baseline it never read.
+        control(tmp.path())
+            .update(
+                SCOPE,
+                ControlGenerationExpectation::Exactly(1),
+                WorkspaceIntelligenceControlPatch {
+                    policy: ControlFieldUpdate::Set(bound_policy(OTHER_HOST_ID)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let changed = control_bytes(tmp.path());
+        refused_promotion(
+            promote(
+                tmp.path(),
+                reservation,
+                ControlGenerationExpectation::Exactly(1),
+                WorkspaceIntelligenceControlPatch {
+                    enabled: ControlFieldUpdate::Set(true),
+                    policy: ControlFieldUpdate::Set(bound_policy(OTHER_HOST_ID)),
+                    migration: ControlFieldUpdate::Set(promote_decision()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+            PromotionRefusal::AuthorityChanged,
+        );
+        assert_eq!(
+            control_bytes(tmp.path()),
+            changed,
+            "the promotion must not rewrite the changed policy"
+        );
+        let record = control(tmp.path()).read(SCOPE).await.unwrap().unwrap();
+        assert_eq!(record.enabled, Some(false), "the refused promotion must not open the switch");
+        assert_eq!(record.policy, Some(bound_policy(OTHER_HOST_ID)));
+        assert_eq!(record.control_generation, 2);
+        assert_no_partition(tmp.path());
         assert_lease_free(tmp.path()).await;
     }
 

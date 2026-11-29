@@ -608,7 +608,10 @@ pub(crate) enum ControlMutation {
     /// rejects a payload that is not a decision before anything is written, so the
     /// call fails with [`ControlError::MigrationShapeInvalid`] instead of storing an
     /// unreadable value. The model reference and the policy are deliberately
-    /// untouched.
+    /// untouched: the confirmed first enable, which also has to store the observed
+    /// execution binding, does not go through this module — its single write is the
+    /// reservation's own promotion, which stores the switch, the decision and the
+    /// policy in one compare-and-swap.
     EnableWithMigration {
         /// Encoded migration decision, stored as the record's `migration` value.
         migration: Value,

@@ -113,7 +113,8 @@ impl ConfirmRefusal {
 /// What the control record says a confirmation should do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reconcile {
-    /// Store the incoming decision and open the switch.
+    /// Store the incoming decision, store the observed execution binding and open
+    /// the switch.
     Write,
     /// The same decision is already stored but the switch still reads OFF, so the
     /// enable itself is replayed.
