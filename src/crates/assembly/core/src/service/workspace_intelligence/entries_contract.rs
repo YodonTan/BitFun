@@ -40,6 +40,11 @@ use super::scoped_read::ScopedMemoryEntry;
 /// Longest accepted statement, counted in characters, not bytes.
 pub(crate) const MAX_STATEMENT_CHARS: usize = 2000;
 
+/// Longest accepted idempotency key, counted in characters, not bytes.
+///
+/// The accepted character set is ASCII only, so the bound is the same in bytes.
+pub(crate) const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
+
 /// Most entries one injected section may carry.
 pub(crate) const MAX_INJECTED_ENTRIES: usize = 32;
 
@@ -64,6 +69,15 @@ pub(crate) struct NewHumanEntry {
     pub(crate) statement: String,
     /// Optional source resource the statement refers to.
     pub(crate) source_resource: Option<String>,
+    /// Optional caller-supplied key that names this submission.
+    ///
+    /// A keyed submission is identified by the key, not by the call: delivering the
+    /// same key twice is one entry, so a double click, a retried command or a
+    /// replayed request cannot store the same statement twice. An unkeyed
+    /// submission keeps the caller-chooses-nothing behaviour and stores a new record
+    /// per accepted call. The key is trimmed and validated by
+    /// [`validate_human_entry`]; it is never stored.
+    pub(crate) idempotency_key: Option<String>,
 }
 
 /// One accepted entry, ready to store.
@@ -78,6 +92,10 @@ pub(crate) struct ValidatedHumanEntry {
     /// Lowercase-hex SHA-256 of [`Self::statement`], matching the digest the store
     /// derives from the same bytes.
     pub(crate) content_digest: String,
+    /// The accepted idempotency key, trimmed, or `None` when the caller supplied
+    /// none. This is the identity the entry id is derived from, never a stored
+    /// field.
+    pub(crate) idempotency_key: Option<String>,
 }
 
 /// Why a human-supplied entry is not acceptable.
@@ -89,6 +107,12 @@ pub(crate) enum EntryValidationError {
     WhitespaceOnlyStatement,
     /// The statement is longer than [`MAX_STATEMENT_CHARS`] characters.
     StatementTooLong,
+    /// The idempotency key is empty or whitespace only.
+    BlankIdempotencyKey,
+    /// The idempotency key is longer than [`MAX_IDEMPOTENCY_KEY_CHARS`] characters.
+    IdempotencyKeyTooLong,
+    /// The idempotency key holds a character outside the accepted set.
+    IdempotencyKeyInvalidCharacter,
 }
 
 impl EntryValidationError {
@@ -98,6 +122,9 @@ impl EntryValidationError {
             Self::EmptyStatement => "empty_statement",
             Self::WhitespaceOnlyStatement => "whitespace_only_statement",
             Self::StatementTooLong => "statement_too_long",
+            Self::BlankIdempotencyKey => "blank_idempotency_key",
+            Self::IdempotencyKeyTooLong => "idempotency_key_too_long",
+            Self::IdempotencyKeyInvalidCharacter => "idempotency_key_invalid_character",
         }
     }
 }
@@ -108,6 +135,17 @@ impl EntryValidationError {
 /// whitespace is part of what they said, and the same bytes feed the content
 /// digest the store keeps. Only the emptiness check trims, because a statement of
 /// invisible characters carries nothing a reader could act on.
+///
+/// The checks run in a fixed order — statement, then idempotency key — so the same
+/// invalid entry always reports the same reason.
+///
+/// An idempotency key is trimmed and must then be non-empty, at most
+/// [`MAX_IDEMPOTENCY_KEY_CHARS`] characters long, and built only from ASCII
+/// letters, ASCII digits and `-`, `_`, `.`, `:`. The accepted set keeps the key a
+/// printable identity a log line, a header or a JSON field can carry unchanged; a
+/// value outside it is refused instead of normalized, so two different submissions
+/// can never be silently merged by cleanup. The trimmed form is what the storage
+/// half derives the entry id from, so ` a ` and `a` are the same submission.
 pub(crate) fn validate_human_entry(
     input: &NewHumanEntry,
 ) -> Result<ValidatedHumanEntry, EntryValidationError> {
@@ -122,12 +160,40 @@ pub(crate) fn validate_human_entry(
         return Err(EntryValidationError::StatementTooLong);
     }
 
+    let idempotency_key = match input.idempotency_key.as_deref() {
+        Some(key) => Some(validate_idempotency_key(key)?.to_string()),
+        None => None,
+    };
+
     Ok(ValidatedHumanEntry {
         kind: input.kind,
         statement: input.statement.clone(),
         source_resource: input.source_resource.clone(),
         content_digest: content_digest(&input.statement),
+        idempotency_key,
     })
+}
+
+/// Trims and checks one idempotency key, answering the trimmed form.
+fn validate_idempotency_key(key: &str) -> Result<&str, EntryValidationError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(EntryValidationError::BlankIdempotencyKey);
+    }
+    if trimmed.chars().count() > MAX_IDEMPOTENCY_KEY_CHARS {
+        return Err(EntryValidationError::IdempotencyKeyTooLong);
+    }
+    if !trimmed.chars().all(is_idempotency_key_character) {
+        return Err(EntryValidationError::IdempotencyKeyInvalidCharacter);
+    }
+    Ok(trimmed)
+}
+
+/// True when one character may appear in an idempotency key.
+///
+/// The accepted set is ASCII letters, ASCII digits and `-`, `_`, `.`, `:`.
+fn is_idempotency_key_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | ':')
 }
 
 /// Lowercase-hex SHA-256 of the statement bytes.
@@ -366,6 +432,16 @@ mod tests {
             kind,
             statement: statement.to_string(),
             source_resource: None,
+            idempotency_key: None,
+        }
+    }
+
+    fn keyed(kind: CognitionKind, statement: &str, key: &str) -> NewHumanEntry {
+        NewHumanEntry {
+            kind,
+            statement: statement.to_string(),
+            source_resource: None,
+            idempotency_key: Some(key.to_string()),
         }
     }
 
@@ -424,6 +500,7 @@ mod tests {
             kind: CognitionKind::Goal,
             statement: "  keep my spaces  ".to_string(),
             source_resource: Some("session:1".to_string()),
+            idempotency_key: None,
         })
         .expect("the statement is acceptable");
 
@@ -438,6 +515,68 @@ mod tests {
             ),
             "the digest covers the stored bytes, not a trimmed copy"
         );
+        assert_eq!(
+            validated.idempotency_key, None,
+            "an unkeyed submission carries no key forward"
+        );
+    }
+
+    #[test]
+    fn an_idempotency_key_is_trimmed_and_kept_beside_the_statement() {
+        let validated = validate_human_entry(&keyed(CognitionKind::Goal, "text", "  sub-1.2:x  "))
+            .expect("the key is acceptable");
+
+        assert_eq!(validated.idempotency_key.as_deref(), Some("sub-1.2:x"));
+        assert_eq!(validated.statement, "text", "the key never edits the statement");
+
+        // The whole accepted set: ASCII letters, digits and `-_.:`.
+        for accepted in ["a", "A9", "0-1_2.3:4", &"k".repeat(MAX_IDEMPOTENCY_KEY_CHARS)] {
+            assert!(
+                validate_human_entry(&keyed(CognitionKind::Goal, "text", accepted)).is_ok(),
+                "{accepted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_over_long_or_illegal_key_is_refused() {
+        for key in ["", "   ", "\t\n "] {
+            assert_eq!(
+                validate_human_entry(&keyed(CognitionKind::Goal, "text", key)).unwrap_err(),
+                EntryValidationError::BlankIdempotencyKey,
+                "{key:?}"
+            );
+        }
+
+        let too_long = "k".repeat(MAX_IDEMPOTENCY_KEY_CHARS + 1);
+        assert_eq!(
+            validate_human_entry(&keyed(CognitionKind::Goal, "text", &too_long)).unwrap_err(),
+            EntryValidationError::IdempotencyKeyTooLong
+        );
+
+        for key in ["a b", "a/b", "ключ", "key+1", "key#1"] {
+            assert_eq!(
+                validate_human_entry(&keyed(CognitionKind::Goal, "text", key)).unwrap_err(),
+                EntryValidationError::IdempotencyKeyInvalidCharacter,
+                "{key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_statement_reason_wins_over_the_key_reason() {
+        let mut entry = keyed(CognitionKind::Goal, "   ", "   ");
+        assert_eq!(
+            validate_human_entry(&entry).unwrap_err(),
+            EntryValidationError::WhitespaceOnlyStatement,
+            "the fixed check order reports the statement first"
+        );
+
+        entry.statement = "text".to_string();
+        assert_eq!(
+            validate_human_entry(&entry).unwrap_err(),
+            EntryValidationError::BlankIdempotencyKey
+        );
     }
 
     #[test]
@@ -449,6 +588,18 @@ mod tests {
                 "whitespace_only_statement",
             ),
             (EntryValidationError::StatementTooLong, "statement_too_long"),
+            (
+                EntryValidationError::BlankIdempotencyKey,
+                "blank_idempotency_key",
+            ),
+            (
+                EntryValidationError::IdempotencyKeyTooLong,
+                "idempotency_key_too_long",
+            ),
+            (
+                EntryValidationError::IdempotencyKeyInvalidCharacter,
+                "idempotency_key_invalid_character",
+            ),
         ] {
             assert_eq!(error.as_str(), code);
         }

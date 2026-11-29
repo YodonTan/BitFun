@@ -106,9 +106,10 @@
 //! accepts or refuses one statement, owns the stable kind/state code table and decides
 //! which stored rows may be injected. The gated `entries` module is its IO half and the
 //! only content writer here: it writes one human entry through the services merged
-//! entries-plus-cursor transaction and withdraws one entry under an exact revision
-//! expectation. Neither module creates a partition, upgrades a v1 record, derives a
-//! scope from a path, shares a record across workspaces or reaches a model.
+//! entries-plus-cursor transaction, answers a repeated keyed submission with the entry
+//! it already stored instead of a second row, and withdraws one entry under an exact
+//! revision expectation. Neither module creates a partition, upgrades a v1 record,
+//! derives a scope from a path, shares a record across workspaces or reaches a model.
 //!
 //! The gated `legacy_preview` module is the read-only WP2.3 preview of the legacy
 //! Memory rows and files. It attributes a row only through the row's own

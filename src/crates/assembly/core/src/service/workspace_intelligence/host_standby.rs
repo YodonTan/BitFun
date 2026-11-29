@@ -180,6 +180,11 @@ impl StandbyWorker {
     }
 
     /// Waits for the worker to observe the stop signal and finish.
+    ///
+    /// The wait is unbounded: the worker stops at the next loop boundary, which is one
+    /// evaluation pass away at most, so `join` returns when that pass does. A caller
+    /// that must bound the wait drops this handle instead; `Drop` then aborts the
+    /// task, and an aborted pass releases its tenure through the ordinary drop path.
     pub(crate) async fn join(mut self) {
         if let Some(task) = self.task.take() {
             let _ = task.await;

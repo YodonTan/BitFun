@@ -795,25 +795,21 @@ fn native_hook_session_facts<'a>(
     }
 }
 
-// Test-only count of commit-point anchor reads.
-//
-// A workspace whose tier is OFF and a deleted re-read make the same decision,
-// so the focused fixtures count the host read itself instead of inferring it
-// from the outcome. The count is per test thread, so concurrently running
-// fixtures cannot pollute each other. Compiled out of production builds.
-#[cfg(all(test, feature = "workspace-intelligence-host", feature = "agent-runtime"))]
-thread_local! {
-    static COMMIT_POINT_ANCHOR_READS: std::cell::Cell<usize> = std::cell::Cell::new(0);
-}
-
 /// Resolves the approval strategy the permission commit point must use.
 ///
-/// The round-start snapshot stays authoritative unless workspace intelligence is
-/// on for this workspace, the fresh configuration is readable, and nothing
-/// pinned the strategy already. A failure at any layer keeps the snapshot: it
-/// never rejects the request and never falls back to another workspace's
-/// decision. A freshly bound model provider replaces `provider` in place; a
-/// failed binding leaves the round-start provider untouched.
+/// The round-start snapshot stays authoritative unless the round-start tier gate
+/// permits a re-read for this workspace, the fresh configuration is readable, and
+/// nothing pinned the strategy already. A failure at any layer keeps the
+/// snapshot: it never rejects the request and never falls back to another
+/// workspace's decision. A freshly bound model provider replaces `provider` in
+/// place; a failed binding leaves the round-start provider untouched.
+///
+/// The gate arrives with the commit context as the one boolean the permission
+/// domain resolved at round start. This function therefore reads no
+/// workspace-intelligence fact of its own: an approval batch performs no anchor or
+/// control-record read, and a memory-domain tightening cannot silently disable a
+/// strategy re-read. A tier change made during a round takes effect at the next
+/// round start.
 ///
 /// Three facts pin the strategy: an invocation that selected one itself (`--auto`
 /// writes the strategy context key and reaches that key from turn metadata), a
@@ -821,8 +817,8 @@ thread_local! {
 /// marked this batch. Pinning does not change the answer for the invocation case:
 /// the first resolution layer reads the same context key, so an unpinned batch
 /// would resolve to the same strategy whenever the configuration is unchanged. It
-/// avoids the host read, and it keeps a hook's ask from being answered by a
-/// configuration read that speaks for a different layer. A persisted
+/// avoids the configuration read, and it keeps a hook's ask from being answered by
+/// a configuration read that speaks for a different layer. A persisted
 /// `ImmediateAllow` strategy is a user preference rather than a pin: when the
 /// user changes the strategy during the round, this commit point must read the
 /// new value.
@@ -836,10 +832,10 @@ thread_local! {
 /// for. `timeout_ms` follows the freshly built provider, because the provider is
 /// constructed from the configuration current at the commit point.
 ///
-/// Cost: every local workspace that carries a commit context performs one anchor
-/// and control-record read per approval batch, including a batch whose tier is
-/// OFF, because answering the tier question is what that read does. The read is
-/// the price of observing a mid-round change and is paid per batch.
+/// Cost: a permitted batch loads the global configuration once. The tier fact that
+/// decides whether the configuration may be consulted at all is resolved once per
+/// round, at round start, so a round whose tier does not permit a re-read pays
+/// nothing here.
 async fn reread_commit_point_strategy(
     options: &ToolExecutionOptions,
     dialog_turn_id: &str,
@@ -855,8 +851,13 @@ async fn reread_commit_point_strategy(
         || batch_hook_forced;
     #[cfg(test)]
     {
-        // Injected facts skip the host reads; a pinned batch still wins.
-        if let Some(fresh) = options.fresh_approval_facts.as_ref().filter(|_| !pinned) {
+        // Injected facts skip the configuration read; the tier gate and a pinned
+        // batch still decide whether they apply.
+        if let Some(fresh) = options
+            .fresh_approval_facts
+            .as_ref()
+            .filter(|_| !pinned && commit.commit_point_reread_permitted)
+        {
             if matches!(fresh.strategy, PermissionApprovalStrategy::Model) {
                 if let Some(fresh_provider) = fresh.provider.clone() {
                     *provider = Some(fresh_provider);
@@ -867,30 +868,13 @@ async fn reread_commit_point_strategy(
     }
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     {
-        // A pinned batch never reads the host: its decision is already final.
-        let scoped_permits = if pinned {
-            false
-        } else {
-            #[cfg(test)]
-            COMMIT_POINT_ANCHOR_READS.with(|reads| reads.set(reads.get() + 1));
-            let scoped =
-                crate::service::workspace_intelligence::scoped_read_io::resolve_scoped_memory_context(
-                    &commit.paths,
-                    &commit.workspace_id,
-                )
-                .await;
-            let permits = scoped
-                .as_ref()
-                .is_some_and(|context| context.permits_scoped_read());
-            if !permits {
-                debug!(
-                    "Permission commit point keeps the round-start decision: workspace_id={} reason=scoped_read_not_permitted",
-                    commit.workspace_id
-                );
-            }
-            permits
-        };
-        let fresh = if scoped_permits {
+        if !commit.commit_point_reread_permitted {
+            debug!(
+                "Permission commit point keeps the round-start decision: workspace_id={} reason=tier_does_not_permit_reread",
+                commit.workspace_id
+            );
+        }
+        let fresh = if commit.commit_point_reread_permitted && !pinned {
             match crate::agentic::permission_policy::load_global_config().await {
                 Ok(config) => Some(config),
                 Err(error) => {
@@ -905,7 +889,7 @@ async fn reread_commit_point_strategy(
             None
         };
         let fresh_strategy = crate::agentic::permission_policy::commit_point_approval_strategy(
-            scoped_permits,
+            commit.commit_point_reread_permitted,
             pinned,
             fresh.as_ref(),
             &options.approval_context_vars,
@@ -928,8 +912,8 @@ async fn reread_commit_point_strategy(
     }
     #[cfg(not(all(feature = "workspace-intelligence-host", feature = "agent-runtime")))]
     {
-        // Without the host feature there is nothing to re-read: the snapshot,
-        // pinned or not, is the whole answer.
+        // Without the host feature the tier gate cannot be resolved, so the commit
+        // context never permits a re-read: the snapshot is the whole answer.
         let _ = (commit, dialog_turn_id, provider, pinned);
         round_start_strategy
     }
@@ -7668,8 +7652,8 @@ mod tests {
         }
     }
 
-    /// A commit context whose workspace has no workspace-intelligence control
-    /// record at all, so the scoped read does not permit re-reading.
+    /// A commit context whose round start did not permit a re-read, which is the
+    /// decision an OFF workspace and every failed tier observation produce.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     fn off_tier_commit_context() -> (
         WorkspaceIntelligenceCommitContext,
@@ -7684,10 +7668,21 @@ mod tests {
             WorkspaceIntelligenceCommitContext {
                 workspace_id: "workspace-commit-point".to_string(),
                 paths: Arc::clone(&paths),
+                commit_point_reread_permitted: false,
             },
             paths,
             root,
         )
+    }
+
+    /// The same context with the round-start tier gate permitting a re-read, so a
+    /// fixture can prove what the commit point does with a permitted decision.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    fn permitting_reread(
+        mut context: WorkspaceIntelligenceCommitContext,
+    ) -> WorkspaceIntelligenceCommitContext {
+        context.commit_point_reread_permitted = true;
+        context
     }
 
     /// Every commit-point fixture is bounded so a regression fails instead of
@@ -7746,12 +7741,18 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    /// A round whose tier does not permit a re-read keeps the snapshot even when
+    /// the facts a re-read would have used select model approval. Its companion
+    /// `a_persisted_immediate_allow_does_not_pin_the_commit_point` carries the same
+    /// facts under a permitting gate, so dropping the re-read fails that fixture and
+    /// ignoring the gate fails this one.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     #[tokio::test]
     async fn an_on_round_without_an_enabled_tier_keeps_the_snapshot() {
         let store = Arc::new(MemoryPermissionStore::default());
         let manager = permission_test_manager(Arc::clone(&store));
         let provider = Arc::new(RecordingPermissionDecisionProvider::default());
+        let fresh_provider = Arc::new(RecordingPermissionDecisionProvider::default());
         let pipeline = test_tool_pipeline()
             .with_permission_request_manager(Arc::clone(&manager))
             .with_permission_decision_provider(provider.clone());
@@ -7769,16 +7770,22 @@ mod tests {
         let (commit_context, paths, _root) = off_tier_commit_context();
         let mut options = ToolExecutionOptions::default();
         options.permission_approval_strategy = PermissionApprovalStrategy::Model;
+        assert!(
+            !commit_context.commit_point_reread_permitted,
+            "this fixture carries the round-start decision of a workspace whose tier is OFF"
+        );
         options.workspace_intelligence = Some(commit_context);
+        options.fresh_approval_facts = Some(FreshApprovalFacts {
+            strategy: PermissionApprovalStrategy::Model,
+            provider: Some(fresh_provider.clone()),
+        });
 
-        let anchor_reads_before = COMMIT_POINT_ANCHOR_READS.with(std::cell::Cell::get);
         let results = execute_one_write(&pipeline, options).await;
-        let anchor_reads =
-            COMMIT_POINT_ANCHOR_READS.with(std::cell::Cell::get) - anchor_reads_before;
 
         assert_eq!(
-            anchor_reads, 1,
-            "the commit point must read this workspace's intelligence control record"
+            fresh_provider.calls.load(Ordering::SeqCst),
+            0,
+            "a round whose tier does not permit a re-read must not adopt the fresh decision"
         );
         assert_eq!(
             provider.calls.load(Ordering::SeqCst),
@@ -7796,7 +7803,8 @@ mod tests {
 
     /// An invocation that selected the strategy itself (`--auto`) decided this
     /// batch before the round began. The fresh facts would otherwise select
-    /// model approval, so this fixture fails if the pin is dropped.
+    /// model approval and the gate permits a re-read, so this fixture fails if the
+    /// pin is dropped.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     #[tokio::test]
     async fn an_invocation_pinned_strategy_is_never_reread() {
@@ -7830,17 +7838,14 @@ mod tests {
             "immediate_allow".to_string(),
         );
         options.permission_approval_strategy_invocation_pinned = true;
-        options.workspace_intelligence = Some(commit_context);
+        options.workspace_intelligence = Some(permitting_reread(commit_context));
         // The facts a commit-point read would report select model approval.
         options.fresh_approval_facts = Some(FreshApprovalFacts {
             strategy: PermissionApprovalStrategy::Model,
             provider: Some(fresh_provider.clone()),
         });
 
-        let anchor_reads_before = COMMIT_POINT_ANCHOR_READS.with(std::cell::Cell::get);
         let results = execute_one_write(&pipeline, options).await;
-        let anchor_reads =
-            COMMIT_POINT_ANCHOR_READS.with(std::cell::Cell::get) - anchor_reads_before;
 
         assert_eq!(
             fresh_provider.calls.load(Ordering::SeqCst),
@@ -7852,19 +7857,16 @@ mod tests {
             0,
             "an invocation-scoped strategy must not reach a model decision"
         );
-        assert_eq!(
-            anchor_reads, 0,
-            "a pinned batch must not read the workspace control record"
-        );
         assert!(manager.pending_requests().is_empty());
         assert!(!results[0].result.is_error);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    /// The positive control for the pin: the same fixture without an invocation
-    /// pin re-reads and adopts the fresh decision. A persisted
-    /// `ImmediateAllow` strategy is a user preference, not a pin, so a mid-round
-    /// strategy change must reach the commit point.
+    /// The positive control for the pin and for the tier gate: the same fixture
+    /// without an invocation pin, under a gate that permits a re-read, re-reads and
+    /// adopts the fresh decision. A persisted `ImmediateAllow` strategy is a user
+    /// preference, not a pin, so a mid-round strategy change must reach the commit
+    /// point.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     #[tokio::test]
     async fn a_persisted_immediate_allow_does_not_pin_the_commit_point() {
@@ -7892,7 +7894,7 @@ mod tests {
         // resolved `ImmediateAllow` from the persisted strategy only.
         options.permission_approval_strategy = PermissionApprovalStrategy::ImmediateAllow;
         options.auto_approve_ask = true;
-        options.workspace_intelligence = Some(commit_context);
+        options.workspace_intelligence = Some(permitting_reread(commit_context));
         options.fresh_approval_facts = Some(FreshApprovalFacts {
             strategy: PermissionApprovalStrategy::Model,
             provider: Some(fresh_provider.clone()),
@@ -7948,7 +7950,7 @@ mod tests {
         // override that, and the commit point must not undo the override.
         options.auto_approve_ask = true;
         options.permission_approval_strategy = PermissionApprovalStrategy::Interactive;
-        options.workspace_intelligence = Some(commit_context);
+        options.workspace_intelligence = Some(permitting_reread(commit_context));
         options.fresh_approval_facts = Some(FreshApprovalFacts {
             strategy: PermissionApprovalStrategy::Model,
             provider: Some(fresh_provider.clone()),
@@ -8012,7 +8014,7 @@ mod tests {
         let mut options = ToolExecutionOptions::default();
         // This round does not bypass permissions; only the hook forced an ask.
         options.permission_approval_strategy = PermissionApprovalStrategy::Interactive;
-        options.workspace_intelligence = Some(commit_context);
+        options.workspace_intelligence = Some(permitting_reread(commit_context));
         options.fresh_approval_facts = Some(FreshApprovalFacts {
             strategy: PermissionApprovalStrategy::Model,
             provider: Some(fresh_provider.clone()),
@@ -8078,7 +8080,7 @@ mod tests {
         let (commit_context, _paths, _root) = off_tier_commit_context();
         let mut options = ToolExecutionOptions::default();
         options.permission_approval_strategy = PermissionApprovalStrategy::Interactive;
-        options.workspace_intelligence = Some(commit_context);
+        options.workspace_intelligence = Some(permitting_reread(commit_context));
         options.fresh_approval_facts = Some(FreshApprovalFacts {
             strategy: PermissionApprovalStrategy::Model,
             provider: Some(fresh_provider.clone()),
@@ -8143,14 +8145,17 @@ mod tests {
         )
         .await;
 
-        // The host read cannot succeed in this fixture, so the round start would
-        // ask a human; only the injected fresh facts can select model approval.
+        // The fixture carries the round-start gate decision that a workspace which
+        // enables workspace intelligence produces; the injected fresh facts stand in
+        // for the configuration read, so the round itself selects a human reply and
+        // only the commit point can select model approval.
         let root = tempfile::tempdir().expect("temporary root");
         let commit_context = WorkspaceIntelligenceCommitContext {
             workspace_id: "workspace-commit-point".to_string(),
             paths: Arc::new(crate::infrastructure::PathManager::with_user_root_for_tests(
                 root.path().join("user"),
             )),
+            commit_point_reread_permitted: true,
         };
         let mut options = ToolExecutionOptions::default();
         options.permission_approval_strategy = PermissionApprovalStrategy::Interactive;

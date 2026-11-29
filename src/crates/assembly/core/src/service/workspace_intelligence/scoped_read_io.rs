@@ -433,6 +433,7 @@ mod tests {
             kind,
             statement: statement.to_string(),
             source_resource: None,
+            idempotency_key: None,
         }
     }
 

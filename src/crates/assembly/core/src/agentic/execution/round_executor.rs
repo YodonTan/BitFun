@@ -18,6 +18,8 @@ use crate::agentic::permission_policy::{
     context_approval_strategy, permission_mode_from_context, resolve_approval_strategy,
     resolve_effective_permission_policy,
 };
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+use crate::agentic::permission_policy::observe_commit_point_reread_permission;
 use crate::agentic::session::SessionManager;
 use crate::agentic::tools::computer_use_host::ComputerUseHostRef;
 use crate::agentic::tools::pipeline::{
@@ -2211,9 +2213,14 @@ impl RoundExecutor {
                 permission_user_input_available,
                 ..ToolExecutionOptions::default()
             };
-            // Workspace intelligence re-reads the permission decision at the
-            // commit point for this workspace instead of the round start. A
-            // remote workspace keeps the round-start snapshot: its cognition
+            // Workspace intelligence may let the permission commit point re-read
+            // the approval decision, but only when this workspace's tier permits
+            // it. The tier is a round-start fact owned by the permission domain, so
+            // it is resolved here once and carried: every approval batch of this
+            // round reads the carried decision instead of observing the control
+            // record for itself.
+            //
+            // A remote workspace keeps the round-start snapshot: its cognition
             // partition does not live on this host.
             #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
             let tool_options = {
@@ -2229,10 +2236,13 @@ impl RoundExecutor {
                     crate::infrastructure::try_get_path_manager_arc(),
                 ) {
                     (Some(workspace_id), Ok(paths)) => {
+                        let commit_point_reread_permitted =
+                            observe_commit_point_reread_permission(&paths, &workspace_id).await;
                         tool_options.workspace_intelligence = Some(
                             crate::agentic::tools::pipeline::WorkspaceIntelligenceCommitContext {
                                 workspace_id,
                                 paths,
+                                commit_point_reread_permitted,
                             },
                         );
                     }

@@ -56,7 +56,7 @@ pub struct ToolExecutionOptions {
     /// Optional owner-provided token that latches cancellation before tool
     /// validation and permission preflight have registered pipeline state.
     pub parent_cancellation_token: Option<CancellationToken>,
-    /// When `Some`, the permission commit point re-reads the approval strategy
+    /// When `Some`, the permission commit point may re-read the approval strategy
     /// and provider for this workspace instead of trusting the round-start
     /// snapshot. `None` (the default) keeps the snapshot, which is the OFF path.
     pub workspace_intelligence: Option<WorkspaceIntelligenceCommitContext>,
@@ -68,8 +68,9 @@ pub struct ToolExecutionOptions {
     /// round-start snapshot.
     pub approval_strategy_pinned: bool,
     /// Test-only: the fresh approval facts the commit point would otherwise read
-    /// from the host. `Some` bypasses the control record and configuration reads
-    /// so a test can prove which strategy and provider the commit point uses.
+    /// from the host. `Some` bypasses the configuration read so a test can prove
+    /// which strategy and provider the commit point uses. The round-start tier
+    /// gate and the pins still decide whether the commit point consults them.
     #[cfg(test)]
     pub fresh_approval_facts: Option<FreshApprovalFacts>,
 }
@@ -92,18 +93,27 @@ impl std::fmt::Debug for FreshApprovalFacts {
     }
 }
 
-/// The host facts a permission commit point needs to decide whether workspace
-/// intelligence is on for one workspace.
+/// The host facts a permission commit point needs to decide whether it may
+/// re-read the approval strategy for one workspace.
 ///
-/// The decision itself stays with the workspace-intelligence owner; this struct
-/// only carries the stable workspace id and the executing host's paths so the
-/// commit point can ask that owner. It never carries a path-derived identity.
+/// The decision itself stays with the permission domain; this struct carries its
+/// round-start answer together with the workspace identity the commit point logs.
+/// It never carries a path-derived identity.
 #[derive(Debug, Clone)]
 pub struct WorkspaceIntelligenceCommitContext {
     /// Stable workspace id, never a filesystem path.
     pub workspace_id: String,
     /// The executing host's path manager.
     pub paths: Arc<PathManager>,
+    /// Whether this round's workspace-intelligence tier permits the permission
+    /// commit point to re-read the approval strategy.
+    ///
+    /// The round start resolves this once through the permission domain's own tier
+    /// gate, so an approval batch reads one carried decision instead of observing
+    /// this workspace's control record again. `false` keeps the round-start
+    /// snapshot, which is both the OFF workspace's answer and the fail-closed
+    /// answer of every observation that could not complete.
+    pub commit_point_reread_permitted: bool,
 }
 
 impl Default for ToolExecutionOptions {

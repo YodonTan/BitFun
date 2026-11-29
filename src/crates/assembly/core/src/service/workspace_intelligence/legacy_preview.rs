@@ -515,7 +515,9 @@ fn collect_files(
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if metadata.file_type().is_symlink() {
+        // The same link test the Session snapshot walk uses: a Windows junction is a
+        // reparse point but not a symlink, and the walk never follows either.
+        if super::session_source::entry_is_linked(&metadata) {
             continue;
         }
         if metadata.is_dir() {

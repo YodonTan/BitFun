@@ -695,7 +695,10 @@ fn read_capped(path: &Path, max_file_bytes: u64) -> FileRead {
 ///
 /// A Windows junction is a reparse point but not a symlink, so the attribute is checked too
 /// instead of trusting the file type alone.
-fn entry_is_linked(metadata: &std::fs::Metadata) -> bool {
+///
+/// Shared with the legacy preview walk so both readers of the Memory root agree on
+/// what counts as a link.
+pub(super) fn entry_is_linked(metadata: &std::fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }

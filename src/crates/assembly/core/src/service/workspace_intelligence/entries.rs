@@ -6,6 +6,15 @@
 //! services store already owns. A retirement withdraws one entry under an exact
 //! revision expectation.
 //!
+//! # One submission, one entry
+//!
+//! A keyed submission is identified by its key, so the ways one user action gets
+//! delivered twice — a double click, a retried command, a replayed request — reach
+//! one record: the entry id is derived from the storage scope and the trimmed key,
+//! and a repeat delivery answers the stored row instead of storing it again. A key
+//! reused for another statement or another kind is refused, never overwritten. An
+//! unkeyed submission keeps the earlier per-call behavior.
+//!
 //! # One scope encoder, one partition key
 //!
 //! The store names a record and filters stored rows by the lowercase-hex SHA-256 of
@@ -38,6 +47,7 @@ use openbitfun_services_core::workspace_intelligence_cognition::{
     EntryRetirement, NewCognitionEntry, StoredCognitionEntry,
     WorkspaceIntelligenceCognitionError, WorkspaceIntelligenceCognitionStore,
 };
+use sha2::{Digest, Sha256};
 
 use crate::infrastructure::PathManager;
 
@@ -48,13 +58,24 @@ use super::entries_contract::{
 };
 use super::scope::{HostExecutionDomainKey, WorkspaceControlScope};
 
+/// Fixed UUID namespace of the human entry id derivation.
+///
+/// This is the human entry idempotency namespace: a fixed, arbitrary UUID with no
+/// other meaning and no key material. It only separates this derivation from every
+/// other digest taken over the same bytes, so an id derived from an idempotency key
+/// can never collide with an id derived for another purpose.
+const HUMAN_ENTRY_IDEMPOTENCY_NAMESPACE: &str = "0d7f1a52-6b93-8c41-a7e5-2f4b9c1d6e83";
+
 /// What one accepted creation stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HumanEntryReceipt {
     /// Stable identity of the stored record.
     pub(crate) entry_id: String,
-    /// Revision the record was stored with.
+    /// Revision the record is stored with.
     pub(crate) revision: i64,
+    /// True when this call stored nothing because this exact entry was already
+    /// stored, so the receipt describes the earlier record.
+    pub(crate) duplicate: bool,
 }
 
 /// Why a human entry write was refused.
@@ -73,6 +94,8 @@ pub(crate) enum EntryWriteError {
     CursorConflict,
     /// The entry id already exists in this partition.
     DuplicateEntry { entry_id: String },
+    /// The idempotency key names a stored entry with another kind or statement.
+    IdempotencyConflict { entry_id: String },
     /// The stored revision is not the one the caller observed.
     RevisionConflict { entry_id: String },
     /// This partition holds no entry with that id.
@@ -94,6 +117,7 @@ impl EntryWriteError {
             Self::PartitionUnavailable => "partition_unavailable",
             Self::CursorConflict => "cursor_conflict",
             Self::DuplicateEntry { .. } => "duplicate_entry",
+            Self::IdempotencyConflict { .. } => "idempotency_conflict",
             Self::RevisionConflict { .. } => "revision_conflict",
             Self::NotFound { .. } => "not_found",
             Self::NotHumanEntry { .. } => "not_human_entry",
@@ -118,9 +142,29 @@ impl EntryWriteError {
 /// statement and active, with revision `1` and epoch baseline `1`. The statement is
 /// stored verbatim and its digest is derived by the store from those exact bytes.
 ///
-/// `expected_cursor` is compared with the stored cursor exactly, with the same
-/// semantics as the store's own cursor advance: a mismatch writes nothing and
-/// answers [`EntryWriteError::CursorConflict`].
+/// # Idempotency
+///
+/// A keyed submission ([`NewHumanEntry::idempotency_key`]) is identified by its
+/// key, not by the call. Its entry id is derived deterministically from the storage
+/// scope and the trimmed key ([`derive_idempotent_entry_id`]), so delivering the
+/// same submission twice — a double click, a retried command, a replayed request —
+/// targets one record. The second delivery stores nothing: it reads the row the
+/// first delivery wrote and answers a receipt for it with
+/// [`HumanEntryReceipt::duplicate`] set. A key that names a stored entry carrying
+/// another kind or another statement is [`EntryWriteError::IdempotencyConflict`],
+/// so one key can never silently mean two different entries.
+///
+/// The duplicate recognition runs before the cursor expectation: a retry may carry
+/// the cursor it held before the first delivery or the one it holds after, and both
+/// get the same deterministic answer instead of a `cursor_conflict` that only
+/// describes the retry's own clock. A retry that is not a duplicate — a fresh
+/// submission, or the key's first delivery — is compared with `expected_cursor`
+/// exactly, with the same semantics as the store's own cursor advance: a mismatch
+/// writes nothing and answers [`EntryWriteError::CursorConflict`].
+///
+/// An unkeyed submission keeps the earlier behaviour: every accepted call derives a
+/// fresh random entry id and stores another record, so two identical unkeyed
+/// statements are two entries.
 pub(crate) async fn create_human_entry(
     paths: &PathManager,
     host: &HostExecutionDomainKey,
@@ -129,7 +173,6 @@ pub(crate) async fn create_human_entry(
     expected_cursor: Option<&str>,
     now_unix_ms: i64,
 ) -> Result<HumanEntryReceipt, EntryWriteError> {
-    let entry_id = uuid::Uuid::new_v4().to_string();
     create_human_entry_with_id(
         paths,
         host,
@@ -137,15 +180,18 @@ pub(crate) async fn create_human_entry(
         input,
         expected_cursor,
         now_unix_ms,
-        entry_id,
+        None,
     )
     .await
 }
 
-/// Creates one human-entered record with a caller-supplied entry id.
+/// Creates one human-entered record, optionally with a caller-supplied entry id.
 ///
-/// This is the shared body of [`create_human_entry`] and the only way a test can
-/// name a record before it exists. Production callers never choose an id.
+/// This is the shared body of [`create_human_entry`]. A supplied id names the
+/// record before it exists, which is the only way a test can pin an id; production
+/// callers never choose one. Without a supplied id the id is derived from the
+/// accepted idempotency key when there is one, and freshly random otherwise. The
+/// duplicate recognition below applies to whichever id names the record.
 async fn create_human_entry_with_id(
     paths: &PathManager,
     host: &HostExecutionDomainKey,
@@ -153,25 +199,119 @@ async fn create_human_entry_with_id(
     input: NewHumanEntry,
     expected_cursor: Option<&str>,
     now_unix_ms: i64,
-    entry_id: String,
+    entry_id: Option<String>,
 ) -> Result<HumanEntryReceipt, EntryWriteError> {
     let validated = validate_human_entry(&input).map_err(EntryWriteError::Validation)?;
     let scope = WorkspaceControlScope::new(host, workspace_id)
         .ok_or(EntryWriteError::ScopeUnavailable)?;
-    let entry = new_cognition_entry(&validated, now_unix_ms, entry_id);
-    let receipt = write_entry(
+    let store_scope = scope.as_str();
+    let keyed = validated.idempotency_key.is_some();
+    let entry_id = match (entry_id, validated.idempotency_key.as_deref()) {
+        (Some(entry_id), _) => entry_id,
+        (None, Some(key)) => derive_idempotent_entry_id(&store_scope, key),
+        (None, None) => uuid::Uuid::new_v4().to_string(),
+    };
+
+    // A keyed submission recognizes its own earlier delivery before the store's
+    // cursor comparison runs, so a retry answers the same entry whatever cursor it
+    // carries.
+    let already_stored = if keyed {
+        read_entry(paths, &store_scope, &entry_id).await?
+    } else {
+        None
+    };
+    if let Some(stored) = already_stored {
+        return replay_duplicate(workspace_id, &stored, &validated);
+    }
+
+    let entry = new_cognition_entry(&validated, now_unix_ms, entry_id.clone());
+    let receipt = match write_entry(
         paths,
-        scope.as_str(),
+        store_scope.clone(),
         expected_cursor.map(str::to_owned),
         entry,
     )
-    .await?;
+    .await
+    {
+        Ok(receipt) => receipt,
+        // The read above and this commit are separate transactions, so a concurrent
+        // delivery of the same key can win the insert between them. That is the same
+        // duplicate, observed one moment later: resolve it by the stored row instead
+        // of reporting the id it happens to collide with.
+        Err(EntryWriteError::DuplicateEntry { .. }) if keyed => {
+            let Some(stored) = read_entry(paths, &store_scope, &entry_id).await? else {
+                return Err(EntryWriteError::DuplicateEntry {
+                    entry_id: entry_id.clone(),
+                });
+            };
+            return replay_duplicate(workspace_id, &stored, &validated);
+        }
+        Err(other) => return Err(other),
+    };
 
     debug!(
         "Workspace intelligence human entry created: workspace_id={} entry_id={} revision={}",
         workspace_id, receipt.entry_id, receipt.revision
     );
     Ok(receipt)
+}
+
+/// Answers the receipt of an entry a keyed submission already stored.
+///
+/// One keyed submission is one entry, so a stored row carrying the same kind and the
+/// same statement bytes is that entry: the receipt describes the stored row, marks
+/// itself as the duplicate delivery and writes nothing. A stored row under the same
+/// id with another kind or another statement is a key reused for a different entry,
+/// which is refused instead of overwriting the first one.
+fn replay_duplicate(
+    workspace_id: &str,
+    stored: &StoredCognitionEntry,
+    validated: &ValidatedHumanEntry,
+) -> Result<HumanEntryReceipt, EntryWriteError> {
+    if stored.kind != kind_code(validated.kind) || stored.statement != validated.statement {
+        return Err(EntryWriteError::IdempotencyConflict {
+            entry_id: stored.entry_id.clone(),
+        });
+    }
+
+    debug!(
+        "Workspace intelligence human entry replayed: workspace_id={} entry_id={} revision={}",
+        workspace_id, stored.entry_id, stored.revision
+    );
+    Ok(HumanEntryReceipt {
+        entry_id: stored.entry_id.clone(),
+        revision: stored.revision,
+        duplicate: true,
+    })
+}
+
+/// Derives the entry id of one keyed submission.
+///
+/// The id is a UUID-shaped digest over the fixed
+/// [`HUMAN_ENTRY_IDEMPOTENCY_NAMESPACE`], the storage scope and the trimmed key, so
+/// the same submission in the same scope names the same record and two workspaces —
+/// or two hosts — never derive the same id from the same key.
+///
+/// The derivation is SHA-256 with UUID version 8 and RFC 4122 variant bits instead
+/// of a name-based UUID v5 for a dependency reason: the workspace's `uuid` feature
+/// set is `v4` plus `serde`, and this slice must not widen a shared dependency's
+/// feature boundary. `sha2` is already a direct dependency of this crate, so the
+/// same namespace-plus-name digest is taken with the hasher the crate already uses.
+/// The id is a storage identity only and is never authority-bearing.
+fn derive_idempotent_entry_id(store_scope: &str, idempotency_key: &str) -> String {
+    let name = format!("{store_scope}\n{idempotency_key}");
+    let namespace = uuid::Uuid::parse_str(HUMAN_ENTRY_IDEMPOTENCY_NAMESPACE)
+        .expect("the idempotency namespace is a UUID literal");
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update(name.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hasher.finalize()[..16]);
+    // Version 8 (custom, name-derived) and the RFC 4122 variant, so the id stays a
+    // well-formed UUID for every reader even though no UUID version function built it.
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
 }
 
 /// Withdraws one human-entered record under an exact revision expectation.
@@ -307,6 +447,7 @@ async fn write_entry(
     Ok(HumanEntryReceipt {
         entry_id,
         revision: 1,
+        duplicate: false,
     })
 }
 
@@ -351,6 +492,23 @@ async fn read_entries(
             }
             other => EntryWriteError::Storage(other.code()),
         })
+}
+
+/// Reads one stored entry of one scope, or `None` when that id is absent.
+///
+/// It reuses [`read_entries`], so it inherits the same "never create, never upgrade"
+/// read: a scope without a readable v2 partition is
+/// [`EntryWriteError::PartitionUnavailable`], exactly what a commit to the same scope
+/// answers, and the duplicate check therefore never invents a partition.
+async fn read_entry(
+    paths: &PathManager,
+    store_scope: &str,
+    entry_id: &str,
+) -> Result<Option<StoredCognitionEntry>, EntryWriteError> {
+    let stored = read_entries(paths, store_scope.to_string())
+        .await?
+        .ok_or(EntryWriteError::PartitionUnavailable)?;
+    Ok(stored.into_iter().find(|entry| entry.entry_id == entry_id))
 }
 
 /// The cognition store over this host's cognition root.
@@ -415,6 +573,16 @@ mod tests {
             kind: CognitionKind::Goal,
             statement: statement.to_string(),
             source_resource: None,
+            idempotency_key: None,
+        }
+    }
+
+    fn keyed(statement: &str, idempotency_key: &str) -> NewHumanEntry {
+        NewHumanEntry {
+            kind: CognitionKind::Goal,
+            statement: statement.to_string(),
+            source_resource: None,
+            idempotency_key: Some(idempotency_key.to_string()),
         }
     }
 
@@ -465,9 +633,19 @@ mod tests {
             human(statement),
             expected_cursor,
             NOW,
-            entry_id.to_string(),
+            Some(entry_id.to_string()),
         )
         .await
+    }
+
+    /// Submits one keyed entry the way a production surface does: no caller id, so
+    /// the id comes from the key.
+    async fn submit(
+        paths: &PathManager,
+        input: NewHumanEntry,
+        expected_cursor: Option<&str>,
+    ) -> Result<HumanEntryReceipt, EntryWriteError> {
+        create_human_entry(paths, &host(), WORKSPACE_ID, input, expected_cursor, NOW).await
     }
 
     #[tokio::test]
@@ -482,6 +660,10 @@ mod tests {
 
         assert_eq!(receipt.entry_id, "entry-1");
         assert_eq!(receipt.revision, 1);
+        assert!(
+            !receipt.duplicate,
+            "a first delivery of an entry is not a duplicate"
+        );
         let stored = stored_entries(&paths, WORKSPACE_ID);
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].entry_id, "entry-1");
@@ -530,6 +712,182 @@ mod tests {
         let stored = stored_entries(&paths, WORKSPACE_ID);
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].statement, "first", "the first row is untouched");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_keyed_submission_answers_the_stored_entry_once() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = paths(root.path());
+        partition(&paths, WORKSPACE_ID);
+
+        let first = submit(&paths, keyed("ship it", "submit-1"), None)
+            .await
+            .expect("the first delivery is stored");
+        assert!(!first.duplicate, "the first delivery stored the entry");
+        assert_eq!(first.revision, 1);
+
+        let second = submit(&paths, keyed("ship it", "submit-1"), None)
+            .await
+            .expect("the second delivery is answered, not stored");
+        assert!(second.duplicate, "the second delivery reports a duplicate");
+        assert_eq!(second.entry_id, first.entry_id);
+        assert_eq!(second.revision, first.revision);
+
+        // The key is trimmed, so the same submission written with surrounding
+        // whitespace is the same entry.
+        let padded = submit(&paths, keyed("ship it", "  submit-1  "), None)
+            .await
+            .expect("a padded key is the same key");
+        assert!(padded.duplicate);
+        assert_eq!(padded.entry_id, first.entry_id);
+
+        // A retry that still carries the cursor it held before the first delivery gets
+        // the same answer: the duplicate is recognized before the cursor expectation.
+        let retried = submit(
+            &paths,
+            keyed("ship it", "submit-1"),
+            Some("cursor-held-before-the-first-delivery"),
+        )
+        .await
+        .expect("a retry answers the entry, not a cursor conflict");
+        assert!(retried.duplicate);
+        assert_eq!(retried.entry_id, first.entry_id);
+
+        let stored = stored_entries(&paths, WORKSPACE_ID);
+        assert_eq!(stored.len(), 1, "three deliveries stored one entry");
+        assert_eq!(stored[0].entry_id, first.entry_id);
+        assert_eq!(stored[0].statement, "ship it");
+        assert_eq!(stored[0].revision, 1);
+    }
+
+    #[tokio::test]
+    async fn the_same_key_with_another_entry_is_refused_and_keeps_the_first() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = paths(root.path());
+        partition(&paths, WORKSPACE_ID);
+        let first = submit(&paths, keyed("first", "submit-2"), None)
+            .await
+            .expect("the first delivery is stored");
+
+        for (conflicting, why) in [
+            (keyed("second", "submit-2"), "another statement"),
+            (keyed("first ", "submit-2"), "another statement byte for byte"),
+        ] {
+            let error = submit(&paths, conflicting, None)
+                .await
+                .expect_err("one key cannot name two entries");
+            assert_eq!(error.code(), "idempotency_conflict", "{why}");
+            assert_eq!(
+                error,
+                EntryWriteError::IdempotencyConflict {
+                    entry_id: first.entry_id.clone()
+                },
+                "{why}"
+            );
+        }
+
+        let mut another_kind = keyed("first", "submit-2");
+        another_kind.kind = CognitionKind::Knowledge;
+        let error = submit(&paths, another_kind, None)
+            .await
+            .expect_err("the kind is part of the key's identity");
+        assert_eq!(error.code(), "idempotency_conflict");
+
+        let stored = stored_entries(&paths, WORKSPACE_ID);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].entry_id, first.entry_id);
+        assert_eq!(stored[0].statement, "first", "the first row is untouched");
+        assert_eq!(stored[0].kind, "goal");
+        assert_eq!(stored[0].revision, 1, "a refused retry bumps no revision");
+    }
+
+    #[tokio::test]
+    async fn the_same_statement_under_another_key_is_another_entry() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = paths(root.path());
+        partition(&paths, WORKSPACE_ID);
+
+        let first = submit(&paths, keyed("the same words", "submit-3a"), None)
+            .await
+            .expect("the first key stores an entry");
+        let second = submit(&paths, keyed("the same words", "submit-3b"), None)
+            .await
+            .expect("another key stores another entry");
+
+        assert_ne!(first.entry_id, second.entry_id);
+        assert!(!first.duplicate && !second.duplicate);
+        assert_eq!(stored_entries(&paths, WORKSPACE_ID).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unkeyed_submission_stores_a_new_entry_each_time() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = paths(root.path());
+        partition(&paths, WORKSPACE_ID);
+
+        let first = submit(&paths, human("the same words"), None)
+            .await
+            .expect("the first call stores an entry");
+        let second = submit(&paths, human("the same words"), None)
+            .await
+            .expect("the second call stores another entry");
+
+        assert_ne!(first.entry_id, second.entry_id);
+        assert!(!first.duplicate && !second.duplicate);
+        assert_eq!(stored_entries(&paths, WORKSPACE_ID).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unacceptable_key_never_reaches_storage() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = paths(root.path());
+        partition(&paths, WORKSPACE_ID);
+        let too_long = "k".repeat(129);
+
+        for (key, code) in [
+            ("", "blank_idempotency_key"),
+            ("   ", "blank_idempotency_key"),
+            (too_long.as_str(), "idempotency_key_too_long"),
+            ("has a space", "idempotency_key_invalid_character"),
+            ("slash/key", "idempotency_key_invalid_character"),
+        ] {
+            let error = submit(&paths, keyed("text", key), None)
+                .await
+                .expect_err("an unacceptable key is refused");
+            assert_eq!(error.code(), code, "{key:?}");
+            assert!(matches!(error, EntryWriteError::Validation(_)), "{key:?}");
+        }
+
+        assert!(stored_entries(&paths, WORKSPACE_ID).is_empty());
+    }
+
+    #[test]
+    fn a_derived_entry_id_is_uuid_shaped_and_scope_bound() {
+        let scope = scope_str(WORKSPACE_ID);
+        let derived = derive_idempotent_entry_id(&scope, "submit-1");
+
+        assert_eq!(
+            derived,
+            derive_idempotent_entry_id(&scope, "submit-1"),
+            "the same key in the same scope names the same entry"
+        );
+        assert_ne!(
+            derived,
+            derive_idempotent_entry_id(&scope, "submit-2"),
+            "another key names another entry"
+        );
+        assert_ne!(
+            derived,
+            derive_idempotent_entry_id(&scope_str("workspace-entries-b"), "submit-1"),
+            "the scope is part of the key's identity, so two workspaces never collide"
+        );
+
+        assert_eq!(derived.len(), 36);
+        assert_eq!(derived, derived.to_lowercase(), "the id is lowercase hex");
+        let parsed = uuid::Uuid::parse_str(&derived).expect("the derived id is a UUID");
+        let bytes = *parsed.as_bytes();
+        assert_eq!(bytes[6] >> 4, 8, "the id carries UUID version 8");
+        assert_eq!(bytes[8] >> 6, 0b10, "the id carries the RFC 4122 variant");
     }
 
     #[tokio::test]
