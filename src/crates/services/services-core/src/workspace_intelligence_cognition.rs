@@ -53,9 +53,11 @@
 //! envelope belongs to the caller, so this module compares and stores raw text
 //! only. `verify_incarnation` is read-only, never creates a root, database, table
 //! or row, and refuses on any disagreement between the stored, live-claim and
-//! request markers. All three accept the v1 and the v2 shape and never upgrade a
-//! record themselves; extra columns/tables remain unchanged. This is not an
-//! enabling path, a WP1.4 exit or a P1 exit.
+//! request markers. `advance_cursor` and `verify_incarnation` accept a v1 record
+//! without upgrading it, so the explicit degraded v1 shape survives every path but
+//! one: `advance_incarnation` is the governed write that upgrades it, inside the
+//! same transaction that writes the tenure marker. Extra columns/tables remain
+//! unchanged. This is not an enabling path, a WP1.4 exit or a P1 exit.
 //!
 //! An empty v0 database (no user objects) is a valid starting point that
 //! `advance_incarnation` initializes as v2. A v0 database carrying user objects
@@ -114,16 +116,28 @@
 //! # v1 to v2 upgrade
 //!
 //! A `user_version == 1` record is the v1 shape: `partition_state` only. The
-//! explicit [`WorkspaceIntelligenceCognitionStore::initialize`] validates that v1
-//! shape first, then creates the two v2 tables and the two indexes and stamps
-//! `user_version = 2`, all inside the same IMMEDIATE transaction, and reports
-//! [`CognitionInitialization::Upgraded`]. No other field of the partition row
-//! changes, and an upgrade never turns a v1 record into a content-bearing one.
+//! upgrade validates that v1 shape first, then creates the two v2 tables and the
+//! two indexes and stamps `user_version = 2`, all inside one IMMEDIATE
+//! transaction. No other field of the partition row changes, and an upgrade never
+//! turns a v1 record into a content-bearing one.
+//!
+//! Exactly two writers trigger it, and both upgrade inside the transaction that
+//! carries their own write, so a failure rolls back the tables, the version stamp
+//! and that write together:
+//!
+//! - the governed tenure write `advance_incarnation`, which upgrades the record and
+//!   advances `incarnation_token` in the same IMMEDIATE transaction. This is the
+//!   production trigger: a partition a claim advances never stays permanently
+//!   contentless;
+//! - the explicit [`WorkspaceIntelligenceCognitionStore::initialize`], which
+//!   reports [`CognitionInitialization::Upgraded`] and remains the tooling and
+//!   test entry point for the same upgrade.
 //!
 //! Read-only paths never upgrade: [`WorkspaceIntelligenceCognitionStore::read`]
 //! and [`WorkspaceIntelligenceCognitionStore::read_entries`] observe a v1 record
-//! as v1 and write nothing. A v1 record with an unusable shape stays v1 and is
-//! reported as an explicit error, never repaired.
+//! as v1 and write nothing, and `advance_cursor` and `verify_incarnation` accept a
+//! v1 record without upgrading it. A v1 record with an unusable shape stays v1 and
+//! is reported as an explicit error, never repaired.
 //!
 //! A v2 record whose content-table shape is not exactly this module's own is
 //! fail-closed on every path: `advance_cursor`, `advance_incarnation` and
@@ -144,8 +158,8 @@
 //! Mixed versions stay explicit. An older build that knows only v1 opens a v2
 //! record as `UnsupportedSchemaVersion` and leaves it byte-identical: it never
 //! downgrades, repairs or deletes it. A build that knows v2 opens a v1 record as
-//! v1 and upgrades it only through an explicit `initialize`; no read path upgrades
-//! anything.
+//! v1 and upgrades it only through `initialize` or the governed
+//! `advance_incarnation`; no read path upgrades anything.
 //!
 //! # Durability
 //!
@@ -184,8 +198,9 @@ use std::time::Duration;
 
 /// Physical schema version this module writes and accepts.
 ///
-/// v2 adds the two content tables to the v1 `partition_state` shape. Only an
-/// explicit `initialize` upgrades a v1 record; every read path observes v1 as v1.
+/// v2 adds the two content tables to the v1 `partition_state` shape. Only
+/// `initialize` and the governed `advance_incarnation` upgrade a v1 record; every
+/// read path observes v1 as v1.
 pub const COGNITION_SCHEMA_VERSION: i64 = 2;
 
 /// Physical schema version of the `partition_state`-only shape a v2 upgrade reads.
@@ -693,6 +708,15 @@ impl WorkspaceIntelligenceCognitionStore {
     /// Advance only incarnation_token in one IMMEDIATE transaction through COMMIT.
     /// Precondition: called only by the governed fence under a live lease, never
     /// as a general-purpose writer.
+    ///
+    /// This is the production trigger of the v1 to v2 upgrade. A `user_version == 1`
+    /// record is validated as v1, upgraded with the two v2 content tables and the
+    /// version stamp, then validated again as v2, and only then gets the new tenure
+    /// marker, all inside this one transaction: a failure anywhere rolls the whole
+    /// upgrade back, so the record stays at v1 with no content table and with its
+    /// previous token unchanged. Read paths and the other two claim operations
+    /// accept a v1 record without upgrading it, so this governed write is what makes
+    /// the content of an older partition reachable.
     pub(crate) fn advance_incarnation(
         &self, scope: &str,
     ) -> Result<IncarnationAdvance, WorkspaceIntelligenceCognitionError> {
@@ -706,7 +730,26 @@ impl WorkspaceIntelligenceCognitionStore {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| sqlite_error(&path, e))?;
         match schema_version(&transaction, &path)? {
-            V1_SCHEMA_VERSION => { observe_v1_partition(&transaction, &path, &key)?; }
+            V1_SCHEMA_VERSION => {
+                // The v1 shape must be usable before any v2 object is created, so a
+                // broken v1 record is reported and stays exactly as it was.
+                observe_v1_partition(&transaction, &path, &key)?;
+                create_v2_content_tables(&transaction, &path)?;
+                set_v2_version(&transaction, &path)?;
+                // Test-only failpoint: fail after the tables and the version were
+                // written, so the rollback proof covers the upgrade itself.
+                #[cfg(test)]
+                {
+                    if self.inject_initialize_failure {
+                        return Err(WorkspaceIntelligenceCognitionError::Io(
+                            std::io::Error::other(
+                                "injected cognition v1 upgrade failure (test-only failpoint)",
+                            ),
+                        ));
+                    }
+                }
+                observe_v2_partition(&transaction, &path, &key)?;
+            }
             COGNITION_SCHEMA_VERSION => { observe_v2_partition(&transaction, &path, &key)?; }
             0 => {
                 if user_object_count(&transaction, &path)? > 0 {
@@ -1186,7 +1229,8 @@ impl WorkspaceIntelligenceCognitionStore {
     }
 
     /// Test-only constructor that makes the partition-creation transaction fail
-    /// after it has written the table, the row and the version.
+    /// after it has written the table, the row and the version, and the governed
+    /// v1 upgrade fail after it has written the content tables and the version.
     ///
     /// This exists to prove rollback and is not part of the public API.
     #[cfg(test)]
@@ -1229,6 +1273,11 @@ impl WorkspaceIntelligenceCognitionStore {
     /// An invalid v1 or v2 shape is an explicit error: this call never repairs,
     /// resets or replaces what it did not write, and a failed upgrade leaves the
     /// record at v1 with no content table.
+    ///
+    /// The production trigger of the same upgrade is the governed
+    /// `advance_incarnation` write, which upgrades a v1 record inside the
+    /// transaction that advances the tenure marker. This explicit initializer
+    /// remains the tooling and test entry point for it.
     pub fn initialize(
         &self,
         scope: &str,
@@ -3915,7 +3964,7 @@ mod tests {
         }
 
         #[test]
-        fn claim_operations_still_accept_a_v1_record_without_upgrading_it() {
+        fn claim_operations_accept_a_v1_record_and_only_the_token_advance_upgrades_it() {
             let temp = TempDir::new().unwrap();
             let root = store_root(&temp);
             fs::create_dir_all(&root).unwrap();
@@ -3927,20 +3976,184 @@ mod tests {
                 store.advance_cursor(SCOPE, Some("abc"), "xyz").unwrap().written,
                 "xyz"
             );
+            let verified = store.verify_incarnation(SCOPE, "tok", "tok").unwrap();
+            assert!(matches!(verified, CognitionInitialization::Existing(_)));
+            {
+                let connection = raw_read_connection(&path);
+                assert_eq!(
+                    user_version_of(&connection),
+                    1,
+                    "a cursor advance and a verification never upgrade a v1 record"
+                );
+                assert!(!table_names(&connection).contains(&COGNITION_ENTRIES_TABLE.to_string()));
+            }
+
+            // The governed tenure write is the one claim operation that upgrades it.
             let advance = store.advance_incarnation(SCOPE).unwrap();
             assert_eq!(advance.previous_token.as_deref(), Some("tok"));
+            let connection = raw_read_connection(&path);
+            assert_eq!(
+                user_version_of(&connection),
+                COGNITION_SCHEMA_VERSION,
+                "the token advance upgrades the v1 record"
+            );
+            assert!(table_names(&connection).contains(&COGNITION_ENTRIES_TABLE.to_string()));
             let verified = store
                 .verify_incarnation(SCOPE, &advance.token, &advance.token)
                 .unwrap();
             assert!(matches!(verified, CognitionInitialization::Existing(_)));
+        }
 
+        #[test]
+        fn advance_incarnation_upgrades_a_v1_partition_in_the_same_transaction() {
+            let temp = TempDir::new().unwrap();
+            let root = store_root(&temp);
+            fs::create_dir_all(&root).unwrap();
+            let store = WorkspaceIntelligenceCognitionStore::new(root);
+            let path = record_path_for(&store, SCOPE);
+            write_v1_record(&path, &scope_digest(SCOPE).unwrap(), "abc", "tok");
+            assert_eq!(user_version_of(&raw_read_connection(&path)), V1_SCHEMA_VERSION);
+
+            let advance = store.advance_incarnation(SCOPE).unwrap();
+
+            assert_eq!(advance.previous_token.as_deref(), Some("tok"));
+            assert_ne!(advance.token, "tok");
+            {
+                let connection = raw_read_connection(&path);
+                assert_eq!(user_version_of(&connection), COGNITION_SCHEMA_VERSION);
+                let tables = table_names(&connection);
+                for table in [
+                    PARTITION_STATE_TABLE,
+                    COGNITION_ENTRIES_TABLE,
+                    COGNITION_DEPENDENCIES_TABLE,
+                ] {
+                    assert!(
+                        tables.contains(&table.to_string()),
+                        "missing table {table} in {tables:?}"
+                    );
+                }
+                assert_eq!(
+                    column_names(&connection, PARTITION_STATE_TABLE),
+                    expected_columns(&PARTITION_STATE_REQUIRED_COLUMNS),
+                    "the upgrade leaves the partition table in the v1 shape"
+                );
+                assert_eq!(
+                    partition_row_count(&connection),
+                    1,
+                    "the upgrade keeps the single partition row"
+                );
+                assert_eq!(
+                    content_row_count(&connection, COGNITION_ENTRIES_TABLE),
+                    0,
+                    "an upgrade adds no content row"
+                );
+            }
+            let state = store.read(SCOPE).unwrap().unwrap();
+            assert_eq!(
+                state,
+                CognitionPartitionState {
+                    cursor: Some("abc".to_string()),
+                    incarnation_token: Some(advance.token),
+                },
+                "the cursor and partition key survive and only the token moves"
+            );
+            // The upgraded record answers as v2 on every path from here on.
+            assert_eq!(
+                store.read_entries(SCOPE).unwrap(),
+                Some(Vec::new()),
+                "the content read now sees the empty v2 partition instead of `content_table_absent`"
+            );
+        }
+
+        #[test]
+        fn a_failed_v1_upgrade_leaves_no_partial_shape() {
+            let temp = TempDir::new().unwrap();
+            let root = store_root(&temp);
+            fs::create_dir_all(&root).unwrap();
+            let failing =
+                WorkspaceIntelligenceCognitionStore::with_injected_initialize_failure(root.clone());
+            let path = record_path_for(&failing, SCOPE);
+            write_v1_record(&path, &scope_digest(SCOPE).unwrap(), "abc", "tok");
+
+            let error = failing
+                .advance_incarnation(SCOPE)
+                .expect_err("the injected failure aborts the governed upgrade");
+            assert!(matches!(error, WorkspaceIntelligenceCognitionError::Io(_)), "{error}");
+
+            {
+                let connection = raw_read_connection(&path);
+                assert_eq!(
+                    user_version_of(&connection),
+                    V1_SCHEMA_VERSION,
+                    "the version stamp rolls back with the upgrade"
+                );
+                assert_eq!(
+                    table_names(&connection),
+                    vec![PARTITION_STATE_TABLE.to_string()],
+                    "no content table survives the rollback"
+                );
+                let (cursor, token): (Option<String>, Option<String>) = connection
+                    .query_row(
+                        "SELECT cursor, incarnation_token FROM partition_state WHERE state_id = 1;",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("the fixture partition row is readable");
+                assert_eq!(cursor.as_deref(), Some("abc"), "the cursor is unchanged");
+                assert_eq!(
+                    token.as_deref(),
+                    Some("tok"),
+                    "a failed upgrade writes no token"
+                );
+            }
+
+            // The same record still upgrades through a healthy store, so the fixture
+            // proves the rollback rather than a broken record.
+            let healthy = WorkspaceIntelligenceCognitionStore::new(root);
+            let advance = healthy.advance_incarnation(SCOPE).unwrap();
+            assert_eq!(advance.previous_token.as_deref(), Some("tok"));
+            let connection = raw_read_connection(&path);
+            assert_eq!(user_version_of(&connection), COGNITION_SCHEMA_VERSION);
+            assert!(table_names(&connection).contains(&COGNITION_ENTRIES_TABLE.to_string()));
+        }
+
+        #[test]
+        fn reading_a_v1_partition_never_upgrades_it() {
+            let temp = TempDir::new().unwrap();
+            let root = store_root(&temp);
+            fs::create_dir_all(&root).unwrap();
+            let store = WorkspaceIntelligenceCognitionStore::new(root);
+            let path = record_path_for(&store, SCOPE);
+            write_v1_record(&path, &scope_digest(SCOPE).unwrap(), "abc", "tok");
+            let bytes = file_bytes(&path);
+
+            // Reading the cursor is an observation of the v1 shape.
+            assert_eq!(
+                store.read(SCOPE).unwrap(),
+                Some(CognitionPartitionState {
+                    cursor: Some("abc".to_string()),
+                    incarnation_token: Some("tok".to_string()),
+                })
+            );
+            let verified = store.verify_incarnation(SCOPE, "tok", "tok").unwrap();
+            assert!(matches!(verified, CognitionInitialization::Existing(_)));
+            let error = store
+                .read_entries(SCOPE)
+                .expect_err("a v1 record has no content table");
+            assert_eq!(error.code(), "content_table_absent");
+
+            assert_eq!(file_bytes(&path), bytes, "no read path writes to a v1 record");
             let connection = raw_read_connection(&path);
             assert_eq!(
                 user_version_of(&connection),
                 1,
-                "a claim operation never upgrades a v1 record"
+                "a v1 record stays v1 after every read"
             );
-            assert!(!table_names(&connection).contains(&COGNITION_ENTRIES_TABLE.to_string()));
+            assert_eq!(
+                table_names(&connection),
+                vec![PARTITION_STATE_TABLE.to_string()],
+                "no read path creates a content table"
+            );
         }
     }
 

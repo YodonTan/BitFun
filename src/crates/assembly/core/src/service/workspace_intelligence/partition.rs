@@ -106,6 +106,10 @@ impl WorkspaceIntelligenceCognition {
     /// [`CognitionInitialization::Existing`] when the record was already v2 and was
     /// read without writing a user field. It assigns no cursor and no incarnation
     /// token: cursor consumption is WP1.5 and incarnation advancement is WP1.4.
+    ///
+    /// The production trigger of the v1 to v2 upgrade happens in the governed
+    /// `advance_incarnation` path of the claim fence, not here; this explicit
+    /// initializer remains for tests and tooling.
     pub(crate) fn initialize(
         &self,
         scope: &WorkspaceControlScope,
