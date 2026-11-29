@@ -2097,6 +2097,14 @@ pub async fn run() {
             api::debug_api::debug_element_picked,
             api::debug_api::debug_open_devtools,
             api::debug_api::debug_close_devtools,
+            // Workspace intelligence API (the app facade over the installed host)
+            api::workspace_intelligence_api::workspace_intelligence_get_status,
+            api::workspace_intelligence_api::workspace_intelligence_get_scope_status,
+            api::workspace_intelligence_api::workspace_intelligence_preview_legacy,
+            api::workspace_intelligence_api::workspace_intelligence_prepare_enable,
+            api::workspace_intelligence_api::workspace_intelligence_cancel_enable,
+            api::workspace_intelligence_api::workspace_intelligence_confirm_enable,
+            api::workspace_intelligence_api::workspace_intelligence_disable,
         ])
         .build(desktop_context());
 

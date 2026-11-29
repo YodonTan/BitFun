@@ -62,6 +62,7 @@ pub mod token_usage_api;
 pub mod tool_api;
 pub mod update_api;
 pub mod workspace_activation;
+pub mod workspace_intelligence_api;
 pub mod worktree_api;
 
 pub use app_state::{AppState, AppStatistics, HealthStatus, RemoteWorkspace};

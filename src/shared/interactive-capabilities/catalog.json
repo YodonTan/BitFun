@@ -346,6 +346,15 @@
       "refresh_subscription_account_instance",
       "set_subscription_account_enabled",
       "start_subscription_account_login"
+    ],
+    "workspaceIntelligenceHostSurface": [
+      "workspace_intelligence_cancel_enable",
+      "workspace_intelligence_confirm_enable",
+      "workspace_intelligence_disable",
+      "workspace_intelligence_get_scope_status",
+      "workspace_intelligence_get_status",
+      "workspace_intelligence_prepare_enable",
+      "workspace_intelligence_preview_legacy"
     ]
   },
   "capabilities": [
@@ -10193,6 +10202,9 @@
     },
     "model_pool": {
       "capabilityId": "setting.ai.models"
+    },
+    "workspace_intelligence": {
+      "capabilityId": null
     }
   }
 }

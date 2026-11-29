@@ -32,9 +32,21 @@
 //! never outlive the exit path that reports completion. A drain answers the same
 //! code on every later call instead of stopping the host twice.
 //!
-//! An install that must not bootstrap is decided before the slot is touched, and a
-//! drain keeps the handle in place while it stops the host, so a cancelled drain
-//! leaves an installed host to be drained again rather than a half-stopped one.
+//! An install that must not bootstrap reads the slot first and is decided by it, so a
+//! skip can never overwrite the answer of a slot that already holds a host or that the
+//! exit path already closed; the skip itself is decided before `bootstrap` is called and
+//! performs no IO. A drain keeps the handle in place while it stops the host, so a
+//! cancelled drain leaves an installed host to be drained again rather than a
+//! half-stopped one.
+//!
+//! ## Reading the installed host
+//!
+//! [`installed_app`] is the only way a command reaches the host this process installed.
+//! It answers the app facade or one typed refusal: `NotInstalled` before any install,
+//! `Closed` carrying the code the closing drain reported, `Skipped` carrying the reason an
+//! install refused this deployment without touching the slot, and `NotCompiled` in a build
+//! that compiles no host body. The slot lock is held only long enough to clone the handle,
+//! so a command never holds the lock a drain needs while a host operation runs.
 //!
 //! ## What the drain budget does not cover
 //!
@@ -55,6 +67,7 @@ use std::sync::Arc;
 
 use openbitfun_core::infrastructure::PathManager;
 use openbitfun_core::runtime_ownership::RuntimeDeployment;
+use openbitfun_core::service::workspace_intelligence::WorkspaceIntelligenceApp;
 use tokio::sync::watch;
 
 /// Stable code of an install that left this process holding one host.
@@ -102,6 +115,10 @@ pub(crate) enum DesktopHostSkip {
     )]
     SharedRuntime,
     /// This build does not compile the host feature.
+    ///
+    /// It answers the same code [`HostUnavailable::NotCompiled`] answers, so one build
+    /// reports one "this build has no host" code whether it is read from an install, a
+    /// drain or a command.
     #[cfg_attr(
         feature = "workspace-intelligence-host",
         allow(dead_code, reason = "this build never answers the not-compiled code")
@@ -114,7 +131,7 @@ impl DesktopHostSkip {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::SharedRuntime => "host_skip_shared_runtime",
-            Self::NotCompiled => "not_compiled",
+            Self::NotCompiled => "host_not_compiled",
         }
     }
 }
@@ -141,15 +158,44 @@ enum HostSlot {
 #[cfg(feature = "workspace-intelligence-host")]
 static SLOT: tokio::sync::Mutex<HostSlot> = tokio::sync::Mutex::const_new(HostSlot::Empty);
 
+/// The code of a skip that refused an install before it touched the slot.
+///
+/// A `Shared` deployment installs nothing, so it leaves the slot `Empty` exactly like a
+/// process that has not installed yet, and the slot alone cannot tell those two apart.
+/// The skip is recorded here so the accessor answers the reason instead of `NotInstalled`.
+#[cfg(feature = "workspace-intelligence-host")]
+static INSTALL_SKIP: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// Records what the last install skipped for, or clears the record on a real install.
+///
+/// The record is advisory, so a poisoned lock drops it rather than propagating a panic: a
+/// wrong or missing skip code changes one refusal's code, never a lease or a stored fact.
+#[cfg(feature = "workspace-intelligence-host")]
+fn remember_install_skip(code: Option<&'static str>) {
+    if let Ok(mut slot) = INSTALL_SKIP.lock() {
+        *slot = code;
+    }
+}
+
+/// The skip code of the last install, when it refused without touching the slot.
+#[cfg(feature = "workspace-intelligence-host")]
+fn recorded_install_skip() -> Option<&'static str> {
+    match INSTALL_SKIP.lock() {
+        Ok(slot) => *slot,
+        Err(_) => None,
+    }
+}
+
 /// Installs the process-wide host once and returns its stable code.
 ///
 /// `install` is returned both for the call that bootstrapped the host and for a
 /// repeat call that found it already installed, because either way this process
 /// now holds exactly one host. A slot the exit path already closed answers
 /// `host_closed` and bootstraps nothing, so no lease is taken after that point. A
-/// skip returns its own code and initializes nothing: a `Shared` deployment reads
+/// skip answers its own code and initializes nothing: a `Shared` deployment reads
 /// and creates nothing at all, and a build without the host feature performs no IO
-/// of any kind.
+/// of any kind. The slot state is read before the skip is decided, so those two
+/// answers are never replaced by a skip.
 pub(crate) async fn install_once(
     paths: Arc<PathManager>,
     catalog_revision: Option<watch::Receiver<u64>>,
@@ -189,13 +235,6 @@ async fn install_compiled(
     catalog_revision: Option<watch::Receiver<u64>>,
     deployment: RuntimeDeployment,
 ) -> &'static str {
-    // Decided before the slot is touched and before bootstrap is called: a Shared
-    // deployment installs nothing, so this refusal must not rely on the host to
-    // reject it after it has already read or created something.
-    if deployment == RuntimeDeployment::Shared {
-        return DesktopHostSkip::SharedRuntime.code();
-    }
-
     let mut slot = SLOT.lock().await;
     match &*slot {
         // One host per process: a repeat install answers the first one's code
@@ -206,6 +245,21 @@ async fn install_compiled(
         HostSlot::Closed { .. } => return CLOSED_CODE,
         HostSlot::Empty => {}
     }
+    // The slot decides first, and only an empty slot reaches the skip decision. A
+    // Shared deployment installs nothing, so this refusal must not rely on the host to
+    // reject it after it has already read or created something: it is taken here, before
+    // bootstrap is called, and it performs no IO of its own.
+    //
+    // The reason is recorded because this branch leaves the slot `Empty` and an accessor
+    // that read only the slot could not tell it from an install that has not happened
+    // yet. Recording it here rather than before the slot was read is what keeps a skip
+    // from overwriting the answer of a slot that is already `Running` or `Closed`: those
+    // two states win, and they leave the record alone.
+    if deployment == RuntimeDeployment::Shared {
+        remember_install_skip(Some(DesktopHostSkip::SharedRuntime.code()));
+        return DesktopHostSkip::SharedRuntime.code();
+    }
+
     #[cfg(test)]
     hold_install_window().await;
     let host = openbitfun_core::service::workspace_intelligence::WorkspaceIntelligenceHost::bootstrap(
@@ -216,6 +270,9 @@ async fn install_compiled(
     )
     .await;
     *slot = HostSlot::Running(host);
+    // One host is installed now, so any recorded skip is history rather than a fact
+    // about this process's slot.
+    remember_install_skip(None);
     INSTALL_CODE
 }
 
@@ -276,6 +333,114 @@ async fn drain_compiled() -> &'static str {
     *slot = HostSlot::Closed { reported: code };
     drop(host);
     code
+}
+
+/// Why a command could not reach the installed host.
+///
+/// Every variant is decided from this process's own slot and skip record: none of them
+/// costs a storage read, a catalogue read or a lease, so a command in a build, a
+/// deployment or a lifecycle state without a host answers without side effects.
+#[cfg_attr(
+    not(feature = "workspace-intelligence-host"),
+    allow(
+        dead_code,
+        reason = "this build answers the not-compiled code before it reads a slot"
+    )
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostUnavailable {
+    /// No install has landed, and none was refused either.
+    NotInstalled,
+    /// The exit path closed the slot; the payload is the code that drain answered.
+    Closed(&'static str),
+    /// An install refused this deployment without touching the slot; the payload is
+    /// that skip's own code.
+    Skipped(&'static str),
+    /// This build compiles no host body.
+    #[cfg_attr(
+        feature = "workspace-intelligence-host",
+        allow(
+            dead_code,
+            reason = "this build resolves a host before it answers the not-compiled code"
+        )
+    )]
+    NotCompiled,
+}
+
+impl HostUnavailable {
+    /// Stable machine-readable code for a command answer, a log or a test.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "host_not_installed",
+            Self::Closed(_) => CLOSED_CODE,
+            Self::Skipped(_) => "host_skipped",
+            Self::NotCompiled => "host_not_compiled",
+        }
+    }
+
+    /// The stable code of whatever decided this answer, when the variant names a class.
+    ///
+    /// A closed slot reports one class of answer whatever its drain concluded, and a
+    /// skipped install reports one class whatever the skip reason was, so the payload is
+    /// the second code a surface or a support session needs.
+    pub(crate) fn detail(self) -> Option<&'static str> {
+        match self {
+            Self::Closed(reported) | Self::Skipped(reported) => Some(reported),
+            Self::NotInstalled | Self::NotCompiled => None,
+        }
+    }
+}
+
+/// The app facade of the host this process installed, or why there is none.
+///
+/// The slot lock is taken only to clone the one handle: `app()` is synchronous and awaits
+/// nothing, so no host operation runs under the lock a drain also needs.
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) async fn installed_app() -> Result<WorkspaceIntelligenceApp, HostUnavailable> {
+    /// What the accessor found when it looked at the slot.
+    enum Looked {
+        Installed(WorkspaceIntelligenceApp),
+        Unavailable(HostUnavailable),
+        Empty,
+    }
+
+    let looked = {
+        let slot = SLOT.lock().await;
+        match &*slot {
+            HostSlot::Running(host) => Looked::Installed(host.app()),
+            HostSlot::Closed { reported } => {
+                Looked::Unavailable(HostUnavailable::Closed(*reported))
+            }
+            HostSlot::Empty => Looked::Empty,
+        }
+    };
+    match looked {
+        Looked::Installed(app) => Ok(app),
+        Looked::Unavailable(unavailable) => Err(unavailable),
+        // An empty slot is either a process that has not installed yet or one whose
+        // install skipped before it touched the slot, and only the recorded skip tells
+        // those two apart. Neither case is closed, so a later install may still land.
+        Looked::Empty => match recorded_install_skip() {
+            Some(code) => Err(HostUnavailable::Skipped(code)),
+            None => Err(HostUnavailable::NotInstalled),
+        },
+    }
+}
+
+/// The app facade of the host this process installed, or why there is none.
+///
+/// This build compiles no host body, so it cannot install one and answers the typed
+/// refusal without reading the slot, the filesystem or the catalogue.
+#[cfg(not(feature = "workspace-intelligence-host"))]
+#[cfg_attr(
+    not(feature = "workspace-intelligence-host"),
+    allow(
+        dead_code,
+        reason = "the command layer resolves a host only in a build that compiles one"
+    )
+)]
+pub(crate) async fn installed_app() -> Result<WorkspaceIntelligenceApp, HostUnavailable> {
+    Err(HostUnavailable::NotCompiled)
 }
 
 /// Test-only gate that parks one install inside the shared critical section.
@@ -361,6 +526,8 @@ async fn installed_status_for_tests(
 #[cfg(all(test, feature = "workspace-intelligence-host"))]
 async fn reset_slot_for_tests() {
     *SLOT.lock().await = HostSlot::Empty;
+    // The skip record is process-wide as well, so one slot test cannot inherit another's.
+    remember_install_skip(None);
 }
 
 #[cfg(test)]
@@ -1111,14 +1278,19 @@ mod tests {
 
         let install = install_once(paths.clone(), None, RuntimeDeployment::Embedded).await;
         assert_eq!(install, DesktopHostSkip::NotCompiled.code());
-        assert_eq!(install, "not_compiled");
+        assert_eq!(install, "host_not_compiled");
         assert!(
             namespace_entries(&paths).iter().all(|root| !root.exists()),
             "this build writes no anchor, control, lease or cognition entry"
         );
 
         let drain = drain_once().await;
-        assert_eq!(drain, "not_compiled");
+        assert_eq!(drain, "host_not_compiled");
+        assert_eq!(
+            drain,
+            HostUnavailable::NotCompiled.code(),
+            "the install, the drain and a command answer one not-compiled code"
+        );
         assert!(
             namespace_entries(&paths).iter().all(|root| !root.exists()),
             "draining a build without the host feature writes nothing either"
@@ -1210,5 +1382,190 @@ mod tests {
             NOT_INSTALLED_CODE,
             "the closed answer is the state, not a single-shot reply"
         );
+    }
+
+    /// A build without the host feature answers the accessor's own refusal, before any slot
+    /// or configuration is read.
+    #[cfg(not(feature = "workspace-intelligence-host"))]
+    #[tokio::test]
+    async fn the_accessor_answers_not_compiled_in_a_build_without_the_host() {
+        let answer = installed_app().await;
+        match answer {
+            Err(unavailable) => {
+                assert_eq!(unavailable.code(), "host_not_compiled");
+                assert_eq!(unavailable.detail(), None);
+            }
+            Ok(_) => panic!("a build without the host feature installs no facade"),
+        }
+    }
+
+    /// The accessor reads the slot's three states, and the closed answer it reports is the
+    /// code the closing drain answered rather than a code of its own.
+    #[cfg(feature = "workspace-intelligence-host")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_accessor_answers_not_installed_then_the_installed_host_then_the_closed_code() {
+        use openbitfun_core::service::workspace::WorkspaceService;
+        use openbitfun_core::service::workspace_intelligence::WorkspaceIntelligenceHostState;
+
+        let _serial = SLOT_TESTS.lock().await;
+        reset_slot_for_tests().await;
+
+        let temp = tempfile::tempdir().expect("an isolated root");
+        let service = WorkspaceService::new_isolated_for_tests(temp.path().join("user")).await;
+        let paths = service.path_manager().clone();
+
+        // Nothing installed and nothing refused: the "not yet" code, not the closed one.
+        assert!(
+            matches!(installed_app().await, Err(HostUnavailable::NotInstalled)),
+            "an empty slot with no recorded skip answers the not-installed code"
+        );
+
+        assert_eq!(
+            install_once(
+                paths.clone(),
+                Some(WorkspaceService::subscribe_catalog_changes()),
+                RuntimeDeployment::Embedded,
+            )
+            .await,
+            INSTALL_CODE
+        );
+        let app = installed_app()
+            .await
+            .expect("the installed host answers its facade");
+        assert_eq!(
+            app.status().await.host_state,
+            WorkspaceIntelligenceHostState::Inactive.code(),
+            "the facade is the installed host's own projection"
+        );
+
+        assert_eq!(drain_once().await, DRAINED_CODE);
+        let closed = installed_app().await;
+        match closed {
+            Err(unavailable) => {
+                assert_eq!(
+                    unavailable.code(),
+                    "host_closed",
+                    "a closed slot answers its own class code"
+                );
+                assert_eq!(
+                    unavailable.detail(),
+                    Some(DRAINED_CODE),
+                    "the code the closing drain reported travels as the detail"
+                );
+            }
+            Ok(_) => panic!("a drained slot holds no host to answer"),
+        }
+    }
+
+    /// A skipped install leaves the slot empty, so the accessor must not answer
+    /// "not installed" for it, and the skip must not close the slot either.
+    #[cfg(feature = "workspace-intelligence-host")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shared_skip_is_reported_as_a_skip_and_not_as_an_uninstalled_slot() {
+        use openbitfun_core::service::workspace::WorkspaceService;
+
+        let _serial = SLOT_TESTS.lock().await;
+        reset_slot_for_tests().await;
+
+        let temp = tempfile::tempdir().expect("an isolated root");
+        let service = WorkspaceService::new_isolated_for_tests(temp.path().join("user")).await;
+        let paths = service.path_manager().clone();
+
+        assert_eq!(
+            install_once(paths.clone(), None, RuntimeDeployment::Shared).await,
+            DesktopHostSkip::SharedRuntime.code()
+        );
+        match installed_app().await {
+            Err(unavailable) => {
+                assert_eq!(
+                    unavailable.code(),
+                    "host_skipped",
+                    "a skip is its own class of answer"
+                );
+                assert_eq!(
+                    unavailable.detail(),
+                    Some("host_skip_shared_runtime"),
+                    "the skip's own code travels as the detail"
+                );
+            }
+            Ok(_) => panic!("a Shared install installs no host to answer"),
+        }
+        assert!(
+            matches!(&*super::SLOT.lock().await, super::HostSlot::Empty),
+            "a skip leaves the slot empty instead of closing it"
+        );
+
+        // The skip did not close the slot, so an install that can bootstrap still lands and
+        // the recorded skip stops deciding the answer.
+        assert_eq!(
+            install_once(paths.clone(), None, RuntimeDeployment::Embedded).await,
+            INSTALL_CODE
+        );
+        assert!(
+            installed_app().await.is_ok(),
+            "the later install answers a facade instead of the recorded skip"
+        );
+        assert_eq!(drain_once().await, DRAINED_CODE);
+    }
+
+    /// The slot decides before a skip is recorded.
+    ///
+    /// A `Shared` install that arrives after this process already installed a host, or
+    /// after the exit path closed the slot, answers the slot's own code and records no
+    /// skip. The record is what an accessor reads for an empty slot, so a skip written
+    /// here would replace a later `install` or `host_closed` answer with a refusal that
+    /// never decided anything.
+    #[cfg(feature = "workspace-intelligence-host")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shared_install_answers_the_slot_state_and_records_no_skip() {
+        use openbitfun_core::service::workspace::WorkspaceService;
+
+        let _serial = SLOT_TESTS.lock().await;
+        reset_slot_for_tests().await;
+
+        let temp = tempfile::tempdir().expect("an isolated root");
+        let service = WorkspaceService::new_isolated_for_tests(temp.path().join("user")).await;
+        let paths = service.path_manager().clone();
+
+        assert_eq!(
+            install_once(paths.clone(), None, RuntimeDeployment::Embedded).await,
+            INSTALL_CODE
+        );
+        // The slot already holds a host, so this install decides nothing at all.
+        assert_eq!(
+            install_once(paths.clone(), None, RuntimeDeployment::Shared).await,
+            INSTALL_CODE,
+            "an installed slot answers install, not the Shared skip"
+        );
+        assert_eq!(
+            recorded_install_skip(),
+            None,
+            "the slot state won, so the Shared install recorded no skip"
+        );
+        assert!(
+            installed_app().await.is_ok(),
+            "the installed facade still answers the slot's host"
+        );
+
+        assert_eq!(drain_once().await, DRAINED_CODE);
+        // Closed is terminal, so it answers too and still records nothing.
+        assert_eq!(
+            install_once(paths.clone(), None, RuntimeDeployment::Shared).await,
+            CLOSED_CODE,
+            "a closed slot answers host_closed, not the Shared skip"
+        );
+        assert_eq!(
+            recorded_install_skip(),
+            None,
+            "a closed slot records no skip either"
+        );
+        match installed_app().await {
+            Err(unavailable) => assert_eq!(
+                unavailable.code(),
+                "host_closed",
+                "the accessor answers the closing drain's class code, not a skip"
+            ),
+            Ok(_) => panic!("a closed slot holds no host to answer"),
+        }
     }
 }

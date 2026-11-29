@@ -808,6 +808,17 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("validate_tool_input",                                        Routed,      Proxied,          CLI_NOT_IMPLEMENTED),
     op("webdriver_bridge_result",                                    Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
     op("workspace_file_upload",                                     Routed,    Proxied,          HANDLED),
+    // Workspace intelligence settings operate on the workspace intelligence host this
+    // process installed, which is a per-process owner with no remote or peer counterpart
+    // in this delivery: the remote workspace stance and both peer stances answer the
+    // explicit refusal, and P6 promotes them by negotiated capability.
+    op("workspace_intelligence_cancel_enable",                       Unsupported, OperatorOnly,     REFUSED),
+    op("workspace_intelligence_confirm_enable",                      Unsupported, OperatorOnly,     REFUSED),
+    op("workspace_intelligence_disable",                             Unsupported, OperatorOnly,     REFUSED),
+    op("workspace_intelligence_get_scope_status",                    Unsupported, OperatorOnly,     REFUSED),
+    op("workspace_intelligence_get_status",                          Unsupported, OperatorOnly,     REFUSED),
+    op("workspace_intelligence_prepare_enable",                      Unsupported, OperatorOnly,     REFUSED),
+    op("workspace_intelligence_preview_legacy",                      Unsupported, OperatorOnly,     REFUSED),
     op("worktree_bind_session",                                      Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),
     op("worktree_create",                                            Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),
     op("worktree_create_branch",                                     Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),
