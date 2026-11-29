@@ -3,21 +3,9 @@ use crate::infrastructure::PathManager;
 use crate::service::config::global::GlobalConfigManager;
 use crate::service::config::types::{AgentProfileConfig, GlobalConfig};
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
-use crate::service::workspace_intelligence::control::WorkspaceIntelligenceControl;
+use crate::service::workspace_intelligence::mode::WorkspaceIntelligenceTier;
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
-use crate::service::workspace_intelligence::host::{
-    read_persisted_host_id_state, PersistedHostId,
-};
-#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
-use crate::service::workspace_intelligence::host_binding::LOCAL_EXECUTION_DOMAIN;
-#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
-use crate::service::workspace_intelligence::mode::{
-    CapabilityDelivery, WorkspaceIntelligenceTier, WorkspaceModelResolution,
-};
-#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
-use crate::service::workspace_intelligence::scope::{
-    HostExecutionDomainKey, WorkspaceControlScope,
-};
+use crate::service::workspace_intelligence::scoped_read_io::observe_local_tier;
 use crate::util::errors::OpenBitFunResult;
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 use log::debug;
@@ -146,61 +134,24 @@ pub(crate) fn tier_permits_commit_point_reread(tier: WorkspaceIntelligenceTier) 
 /// repaired or deleted on the way. A damaged anchor is reported as such instead of
 /// as a host that never minted one, because only the second is a normal state.
 ///
-/// The scope chain is the one the scoped read uses — persisted anchor host id,
-/// local execution domain, workspace scope — because a tier may not be derived
-/// from a path, a device, an account or a process fact. It is written out here
-/// instead of shared because the two callers ask different questions of the same
-/// record; a change to how a workspace scope is derived must update both.
+/// The tier itself is not derived here: it comes from
+/// [`observe_local_tier`], the shared read-only observation the scoped read uses
+/// too, so this gate cannot read a different record than the memory domain for the
+/// same workspace. What stays local is only the permission question — a tier may
+/// not be derived from a path, a device, an account or a process fact, and no
+/// caller may re-derive one on its own.
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 pub(crate) async fn observe_commit_point_reread_permission(
     paths: &PathManager,
     workspace_id: &str,
 ) -> bool {
-    let host_id = match read_persisted_host_id_state(paths).await {
-        PersistedHostId::Present(host_id) => host_id,
-        PersistedHostId::Absent => {
+    let tier = match observe_local_tier(paths, workspace_id).await {
+        Ok(tier) => tier,
+        Err(refusal) => {
             debug!(
-                "Permission commit point keeps the round-start decision: workspace_id={} reason=anchor_absent",
-                workspace_id
-            );
-            return false;
-        }
-        // The anchor exists but this build cannot read it. That is not the same fact
-        // as a host that never minted one, so it is reported separately; the answer
-        // is the same fail-closed `false`.
-        PersistedHostId::Unreadable => {
-            debug!(
-                "Permission commit point keeps the round-start decision: workspace_id={} reason=anchor_unreadable",
-                workspace_id
-            );
-            return false;
-        }
-    };
-    let Some(host) = HostExecutionDomainKey::new(&host_id, LOCAL_EXECUTION_DOMAIN) else {
-        debug!(
-            "Permission commit point keeps the round-start decision: workspace_id={} reason=host_key_unavailable",
-            workspace_id
-        );
-        return false;
-    };
-    let Some(scope) = WorkspaceControlScope::new(&host, workspace_id) else {
-        debug!(
-            "Permission commit point keeps the round-start decision: workspace_id={} reason=scope_unavailable",
-            workspace_id
-        );
-        return false;
-    };
-    let observation = WorkspaceIntelligenceControl::for_host(paths, host)
-        .observe(&scope, CapabilityDelivery::Delivered, |_| {
-            WorkspaceModelResolution::Unresolvable
-        })
-        .await;
-    let tier = match observation {
-        Ok(observation) => observation.mode.tier,
-        Err(_) => {
-            debug!(
-                "Permission commit point keeps the round-start decision: workspace_id={} reason=control_unavailable",
-                workspace_id
+                "Permission commit point keeps the round-start decision: workspace_id={} reason={}",
+                workspace_id,
+                refusal.as_str()
             );
             return false;
         }
@@ -362,7 +313,17 @@ pub(crate) fn resolve_effective_permission_policy(
 mod tests {
     use super::*;
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    use crate::service::workspace_intelligence::host::{
+        read_persisted_host_id_state, PersistedHostId,
+    };
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    use crate::service::workspace_intelligence::host_binding::LOCAL_EXECUTION_DOMAIN;
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     use crate::service::workspace_intelligence::policy::CONTROL_SCHEMA_VERSION;
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    use crate::service::workspace_intelligence::scope::{
+        HostExecutionDomainKey, WorkspaceControlScope,
+    };
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     use openbitfun_services_core::workspace_intelligence_store::WorkspaceIntelligenceControlPatch;
     use openbitfun_runtime_ports::{PermissionEvaluator, PermissionPolicyPreset};

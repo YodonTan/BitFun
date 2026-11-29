@@ -10,11 +10,15 @@
 //! # Authority and read-only behavior
 //!
 //! The host identity comes from the persisted storage anchor through
-//! [`read_persisted_host_id`], which never creates, repairs or deletes the anchor. The tier comes from the control record through
-//! the same `observe` entry the host facade uses, so this module cannot disagree
-//! with the host about what "on" means. The partition is read through the core
-//! cognition handle, which is read-only: it creates no root, no record and no
-//! schema, and it never resets or deletes anything.
+//! [`read_persisted_host_id_state`], which never creates, repairs or deletes the
+//! anchor. The tier comes from the control record through [`observe_local_tier`],
+//! which reads it once through the same `observe` entry the host facade uses, so
+//! this module cannot disagree with the host about what "on" means. That entry is
+//! the only place a local tier is derived from persisted facts, so the scoped read
+//! and the permission commit-point gate cannot observe two different records for
+//! one workspace. The partition is read through the core cognition handle, which is
+//! read-only: it creates no root, no record and no schema, and it never resets or
+//! deletes anything.
 //!
 //! A missing anchor, a blank workspace id or an unreadable control record is
 //! reported as [`ScopedReadDiagnostic::ScopeUnavailable`] and the caller injects
@@ -66,10 +70,13 @@ use crate::service::workspace_intelligence::control::WorkspaceIntelligenceContro
 use crate::service::workspace_intelligence::entries_contract::{
     project_for_injection, StoredEntryProjection,
 };
-use crate::service::workspace_intelligence::host::read_persisted_host_id;
+use crate::service::workspace_intelligence::host::{
+    read_persisted_host_id, read_persisted_host_id_state, PersistedHostId,
+};
 use crate::service::workspace_intelligence::host_binding::LOCAL_EXECUTION_DOMAIN;
 use crate::service::workspace_intelligence::mode::{
-    tier_permits_scoped_read, CapabilityDelivery, WorkspaceModelResolution,
+    tier_permits_scoped_read, CapabilityDelivery, WorkspaceIntelligenceTier,
+    WorkspaceModelResolution,
 };
 use crate::service::workspace_intelligence::partition::{
     CognitionError, WorkspaceIntelligenceCognition,
@@ -81,6 +88,82 @@ use crate::service::workspace_intelligence::scoped_read::{
     ScopedMemoryEntry, ScopedMemoryReadContext, ScopedReadDiagnostic,
 };
 
+/// Why a local tier could not be observed. Stable codes, no path, no id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopedTierRefusal {
+    /// No storage anchor exists: this host never minted one here.
+    AnchorAbsent,
+    /// The anchor document exists but this build cannot read it.
+    AnchorUnreadable,
+    /// The persisted host id and the local execution domain do not compose a host
+    /// key, so no scope of this host exists.
+    HostKeyUnavailable,
+    /// The host key and the workspace id do not compose a control scope.
+    ScopeUnavailable,
+    /// The control record could not be observed for this host and scope.
+    ControlUnavailable,
+}
+
+impl ScopedTierRefusal {
+    /// Stable machine-readable reason code. It carries no path and no id.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::AnchorAbsent => "anchor_absent",
+            Self::AnchorUnreadable => "anchor_unreadable",
+            Self::HostKeyUnavailable => "host_key_unavailable",
+            Self::ScopeUnavailable => "scope_unavailable",
+            Self::ControlUnavailable => "control_unavailable",
+        }
+    }
+}
+
+/// Resolves this host's persisted anchor, the local execution domain and the
+/// workspace scope, then reads the control record once.
+///
+/// Read-only; creates, repairs and deletes nothing. The one place a local tier is
+/// derived from persisted facts, so every caller that asks "what tier is this
+/// workspace on this host" answers from the same record and the same scope
+/// encoding. The host id is the persisted anchor's and the execution domain is the
+/// local one: a tier is never derived from a path, a device, an account or a
+/// process fact.
+///
+/// A missing or damaged record is an observation and not a failure: the control
+/// owner derives `Off` from it, so `Ok(Off)` is what an enabled-nowhere workspace
+/// and a workspace whose record cannot be parsed both return. Only a handle that
+/// refuses to observe the scope it was built for is
+/// [`ScopedTierRefusal::ControlUnavailable`], which no caller may read as a tier.
+pub(crate) async fn observe_local_tier(
+    paths: &PathManager,
+    workspace_id: &str,
+) -> Result<WorkspaceIntelligenceTier, ScopedTierRefusal> {
+    let host_id = match read_persisted_host_id_state(paths).await {
+        PersistedHostId::Present(host_id) => host_id,
+        PersistedHostId::Absent => return Err(ScopedTierRefusal::AnchorAbsent),
+        // The anchor exists but this build cannot read it. That is a different fact
+        // from a host that never minted one, so it is reported separately.
+        PersistedHostId::Unreadable => return Err(ScopedTierRefusal::AnchorUnreadable),
+    };
+    let Some(host) = HostExecutionDomainKey::new(&host_id, LOCAL_EXECUTION_DOMAIN) else {
+        return Err(ScopedTierRefusal::HostKeyUnavailable);
+    };
+    let Some(scope) = WorkspaceControlScope::new(&host, workspace_id) else {
+        return Err(ScopedTierRefusal::ScopeUnavailable);
+    };
+
+    // The handle observes the same host and scope it was built for, so a refusal
+    // here would be a programming fault. It is still reported as a refusal instead
+    // of a tier, because no caller may treat an unobserved record as switched on.
+    let observation = WorkspaceIntelligenceControl::for_host(paths, host)
+        .observe(&scope, CapabilityDelivery::Delivered, |_| {
+            WorkspaceModelResolution::Unresolvable
+        })
+        .await;
+    match observation {
+        Ok(observation) => Ok(observation.mode.tier),
+        Err(_) => Err(ScopedTierRefusal::ControlUnavailable),
+    }
+}
+
 /// Resolves the scoped read decision of one workspace.
 ///
 /// Returns `Some` only when this host's control record for the workspace derives a
@@ -91,41 +174,25 @@ pub(crate) async fn resolve_scoped_memory_context(
     paths: &PathManager,
     workspace_id: &str,
 ) -> Option<ScopedMemoryReadContext> {
-    let Some(host) = scoped_read_host(paths, workspace_id).await else {
-        return None;
-    };
-    let Some(scope) = WorkspaceControlScope::new(&host, workspace_id) else {
-        debug!(
-            "Workspace intelligence scoped read skipped: workspace_id={} reason=scope_unavailable",
-            workspace_id
-        );
-        return None;
-    };
-
-    let control = WorkspaceIntelligenceControl::for_host(paths, host);
-    let observation = match control
-        .observe(&scope, CapabilityDelivery::Delivered, |_| {
-            WorkspaceModelResolution::Unresolvable
-        })
-        .await
-    {
-        Ok(observation) => observation,
-        Err(_) => {
+    let tier = match observe_local_tier(paths, workspace_id).await {
+        Ok(tier) => tier,
+        Err(refusal) => {
             debug!(
-                "Workspace intelligence scoped read skipped: workspace_id={} reason=control_unavailable",
-                workspace_id
+                "Workspace intelligence scoped read skipped: workspace_id={} reason={}",
+                workspace_id,
+                refusal.as_str()
             );
             return None;
         }
     };
 
-    if !tier_permits_scoped_read(observation.mode.tier) {
+    if !tier_permits_scoped_read(tier) {
         return None;
     }
 
     Some(ScopedMemoryReadContext {
         workspace_id: workspace_id.to_owned(),
-        tier: observation.mode.tier,
+        tier,
     })
 }
 
@@ -247,6 +314,10 @@ fn now_unix_ms() -> i64 {
 /// The host id is the persisted anchor's, and the execution domain is the local
 /// one: a scoped read never speaks for another domain, and no fact about the
 /// machine, the device or the process stands in for either value.
+///
+/// This is the partition read's key resolution only. A caller that needs the tier
+/// asks [`observe_local_tier`], which is the single place the control record is
+/// read, and which keeps "no anchor" and "an anchor this build cannot read" apart.
 async fn scoped_read_host(
     paths: &PathManager,
     workspace_id: &str,
@@ -278,7 +349,11 @@ mod tests {
         NewCognitionEntry, WorkspaceIntelligenceCognitionStore,
     };
     use openbitfun_services_core::workspace_intelligence_host_anchor::{
-        HostAnchorEnsure, HostAnchorStore,
+        HostAnchorEnsure, HostAnchorStore, HOST_ANCHOR_FILE_NAME,
+    };
+    use openbitfun_services_core::workspace_intelligence_store::{
+        ControlFieldUpdate, ControlGenerationExpectation, WorkspaceIntelligenceControlPatch,
+        WorkspaceIntelligenceStore,
     };
 
     use crate::service::workspace_intelligence::cognition::CognitionKind;
@@ -288,6 +363,7 @@ mod tests {
     use crate::service::workspace_intelligence::entries_contract::NewHumanEntry;
     use crate::service::workspace_intelligence::host::WorkspaceIntelligenceHost;
     use crate::service::workspace_intelligence::mode::WorkspaceIntelligenceTier;
+    use crate::service::workspace_intelligence::policy::CONTROL_SCHEMA_VERSION;
 
     const FIXTURE_WORKSPACE_ID: &str = "workspace-fixture-a";
 
@@ -308,6 +384,240 @@ mod tests {
     fn host_key(host_id: &str) -> HostExecutionDomainKey {
         HostExecutionDomainKey::new(host_id, LOCAL_EXECUTION_DOMAIN)
             .expect("the fixture host key is valid")
+    }
+
+    /// Writes one control record as a confirmed enable leaves it: through the same
+    /// store and scope encoding the host uses, at the accepted schema version.
+    async fn write_enabled_control_record(paths: &PathManager, host_id: &str) {
+        let scope = WorkspaceControlScope::new(&host_key(host_id), FIXTURE_WORKSPACE_ID)
+            .expect("the fixture scope is valid");
+        let store = WorkspaceIntelligenceStore::new(
+            paths.workspace_intelligence_control_dir(),
+            vec![CONTROL_SCHEMA_VERSION],
+        );
+        store
+            .update(
+                &scope.as_str(),
+                ControlGenerationExpectation::Absent,
+                WorkspaceIntelligenceControlPatch {
+                    enabled: ControlFieldUpdate::Set(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the fixture must be able to write one control record");
+    }
+
+    /// The one control record the fixture wrote, found by its document extension
+    /// instead of re-deriving the scope digest the owner hashes it with.
+    fn control_record_path(paths: &PathManager) -> std::path::PathBuf {
+        std::fs::read_dir(paths.workspace_intelligence_control_dir())
+            .expect("the fixture control root exists")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().ends_with(".json"))
+            .expect("the fixture wrote exactly one control record")
+    }
+
+    #[tokio::test]
+    async fn an_anchor_with_an_enabled_record_observes_the_tier_it_stores() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let host_id = mint_anchor(&paths).await;
+        write_enabled_control_record(&paths, &host_id).await;
+
+        assert_eq!(
+            observe_local_tier(&paths, FIXTURE_WORKSPACE_ID).await,
+            Ok(WorkspaceIntelligenceTier::Baseline),
+            "an enabled record without a workspace model reference is the baseline tier"
+        );
+        let context = resolve_scoped_memory_context(&paths, FIXTURE_WORKSPACE_ID)
+            .await
+            .expect("a permitted tier yields a context");
+        assert_eq!(context.tier, WorkspaceIntelligenceTier::Baseline);
+    }
+
+    /// No anchor is reported as an absent one, and nothing is created on the way.
+    #[tokio::test]
+    async fn a_missing_anchor_refuses_the_tier_as_absent() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+
+        assert_eq!(
+            observe_local_tier(&paths, FIXTURE_WORKSPACE_ID).await,
+            Err(ScopedTierRefusal::AnchorAbsent)
+        );
+        assert!(!paths.workspace_intelligence_dir().exists());
+    }
+
+    /// A damaged anchor is a different fact from a missing one, and the tier is
+    /// refused as unreadable instead of folding a corrupt document into a host that
+    /// never minted an anchor.
+    #[tokio::test]
+    async fn an_unreadable_anchor_refuses_the_tier_as_unreadable() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        mint_anchor(&paths).await;
+        let anchor_path = paths
+            .workspace_intelligence_dir()
+            .join(HOST_ANCHOR_FILE_NAME);
+        std::fs::write(&anchor_path, b"not a host anchor").expect("the fixture anchor is writable");
+
+        assert_eq!(
+            observe_local_tier(&paths, FIXTURE_WORKSPACE_ID).await,
+            Err(ScopedTierRefusal::AnchorUnreadable)
+        );
+        assert_eq!(
+            resolve_scoped_memory_context(&paths, FIXTURE_WORKSPACE_ID).await,
+            None
+        );
+        assert_eq!(
+            std::fs::read(&anchor_path).expect("the fixture anchor is readable"),
+            b"not a host anchor",
+            "observing the tier must not repair or rewrite the anchor"
+        );
+    }
+
+    /// An anchor without a control record is an observation, not a failure: the
+    /// control owner derives `Off` from a missing record, and nothing is created.
+    #[tokio::test]
+    async fn an_anchor_without_a_control_record_observes_the_off_tier() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        mint_anchor(&paths).await;
+
+        assert_eq!(
+            observe_local_tier(&paths, FIXTURE_WORKSPACE_ID).await,
+            Ok(WorkspaceIntelligenceTier::Off)
+        );
+        assert!(
+            !paths.workspace_intelligence_control_dir().exists(),
+            "observing the tier must not create a control record or its root"
+        );
+        assert_eq!(
+            resolve_scoped_memory_context(&paths, FIXTURE_WORKSPACE_ID).await,
+            None
+        );
+    }
+
+    /// The workspace id composes the scope, so an unusable one is refused before any
+    /// control read.
+    #[tokio::test]
+    async fn a_blank_workspace_id_refuses_the_tier_as_an_unavailable_scope() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        mint_anchor(&paths).await;
+
+        for workspace_id in ["", "   "] {
+            assert_eq!(
+                observe_local_tier(&paths, workspace_id).await,
+                Err(ScopedTierRefusal::ScopeUnavailable),
+                "workspace id {workspace_id:?}"
+            );
+        }
+        assert!(!paths.workspace_intelligence_control_dir().exists());
+    }
+
+    /// The `HostKeyUnavailable` arm has no producer through this entry point.
+    ///
+    /// The only host id that ever reaches the composition is the persisted anchor's,
+    /// and its owner accepts exactly 32 lowercase hex characters, so a blank identity
+    /// is refused upstream as a damaged anchor and the key guard is never asked. The
+    /// fixture states both halves: a minted id always composes a host key, and a
+    /// document that declares a blank one is reported as unreadable.
+    #[tokio::test]
+    async fn a_blank_anchor_identity_is_refused_before_any_host_key_is_composed() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let host_id = mint_anchor(&paths).await;
+        assert!(
+            HostExecutionDomainKey::new(&host_id, LOCAL_EXECUTION_DOMAIN).is_some(),
+            "a minted anchor id always composes a host key"
+        );
+
+        let anchor_path = paths
+            .workspace_intelligence_dir()
+            .join(HOST_ANCHOR_FILE_NAME);
+        let document = std::fs::read(&anchor_path).expect("the fixture anchor is readable");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&document).expect("the minted anchor document is JSON");
+        document["anchor"] = serde_json::json!("");
+        std::fs::write(&anchor_path, document.to_string()).expect("the fixture anchor is writable");
+
+        assert_eq!(
+            observe_local_tier(&paths, FIXTURE_WORKSPACE_ID).await,
+            Err(ScopedTierRefusal::AnchorUnreadable),
+            "a blank host identity is filtered by the anchor owner, not by the key guard"
+        );
+        assert!(
+            HostExecutionDomainKey::new("", LOCAL_EXECUTION_DOMAIN).is_none(),
+            "the key guard exists, but nothing in this path can hand it a blank id"
+        );
+    }
+
+    /// A control record that cannot be decoded is an observation, not a control
+    /// failure: the handle answers `Unavailable` and the tier derivation fails closed
+    /// to `Off`, so no caller reads the record as switched on.
+    ///
+    /// The `ControlUnavailable` refusal needs `observe` itself to fail, which only a
+    /// host/scope mismatch does, and this entry point composes both from the one host
+    /// it just read. What a damaged record must still satisfy is the safe path: no
+    /// tier is derived from it and the record is neither repaired nor rewritten.
+    #[tokio::test]
+    async fn an_unreadable_control_record_derives_the_off_tier_and_permits_no_read() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let host_id = mint_anchor(&paths).await;
+        write_enabled_control_record(&paths, &host_id).await;
+        let record_path = control_record_path(&paths);
+        let damaged = b"this is not a control record";
+        std::fs::write(&record_path, damaged).expect("the fixture record is writable");
+
+        assert_eq!(
+            observe_local_tier(&paths, FIXTURE_WORKSPACE_ID).await,
+            Ok(WorkspaceIntelligenceTier::Off),
+            "an unreadable record derives no tier, so the fail-closed answer is Off"
+        );
+        assert_eq!(
+            resolve_scoped_memory_context(&paths, FIXTURE_WORKSPACE_ID).await,
+            None
+        );
+        assert_eq!(
+            std::fs::read(&record_path).expect("the fixture record is readable"),
+            damaged,
+            "observing the tier must not repair or rewrite the record"
+        );
+    }
+
+    /// The observer reports the real reason and the reader keeps its safe path.
+    ///
+    /// One damaged anchor, three entry points: the tier observer answers
+    /// `AnchorUnreadable` instead of folding the document into a host that never
+    /// minted one, and both the resolver and the content read inject nothing rather
+    /// than falling back to the legacy global memory files.
+    #[tokio::test]
+    async fn an_unreadable_anchor_is_reported_by_the_observer_and_refused_by_the_reader() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        mint_anchor(&paths).await;
+        let anchor_path = paths
+            .workspace_intelligence_dir()
+            .join(HOST_ANCHOR_FILE_NAME);
+        std::fs::remove_file(&anchor_path).expect("the fixture anchor is removable");
+        std::fs::create_dir(&anchor_path).expect("the fixture anchor path is writable");
+
+        assert_eq!(
+            observe_local_tier(&paths, FIXTURE_WORKSPACE_ID).await,
+            Err(ScopedTierRefusal::AnchorUnreadable),
+            "a directory where the document belongs is an unreadable anchor"
+        );
+        assert_eq!(
+            resolve_scoped_memory_context(&paths, FIXTURE_WORKSPACE_ID).await,
+            None
+        );
+        let (entries, diagnostics) = read_scoped_memory(&paths, FIXTURE_WORKSPACE_ID).await;
+        assert!(entries.is_none(), "an unreadable anchor injects nothing");
+        assert_eq!(diagnostics, vec![ScopedReadDiagnostic::ScopeUnavailable]);
     }
 
     #[tokio::test]
