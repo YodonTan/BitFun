@@ -27,7 +27,7 @@ use crate::service::workspace_intelligence::catalog_readonly::PersistedWorkspace
 #[cfg(feature = "agent-runtime")]
 use crate::service::workspace_intelligence::confirm::{self, ConfirmOutcome, ConfirmRefusal};
 use crate::service::workspace_intelligence::control::{
-    ControlAuthority, ControlError, ControlMutation, ControlMutationOutcome, ControlObservation,
+    ControlAuthority, ControlError, ControlMutation, ControlMutationOutcome,
     WorkspaceIntelligenceControl,
 };
 #[cfg(feature = "agent-runtime")]
@@ -43,6 +43,9 @@ use crate::service::workspace_intelligence::migration::{
 };
 use crate::service::workspace_intelligence::scope::{
     HostExecutionDomainKey, WorkspaceControlScope,
+};
+use crate::service::workspace_intelligence::status_readout::{
+    read_persisted_cursor, ScopeStatusReadout,
 };
 
 use super::super::{
@@ -923,6 +926,11 @@ impl WorkspaceIntelligenceHost {
     /// model reference. Delivery is the same fact the scoped read decision passes, and the
     /// resolution here is the one the scoped read deliberately does not ask for.
     ///
+    /// The returned readout carries the scope's persisted-cursor state beside the
+    /// observation. It is one extra read-only read of one exact scope, taken after the
+    /// scope resolved and never while a book lock, a reservation slot or an enable path
+    /// is held; a workspace without an anchor answers `None` and reads no cursor.
+    ///
     /// This call reads the catalogue and the anchor for its one workspace, in the
     /// admission's own order: the catalogue classification and the unrenderable-main-path
     /// check decide first, and only a workspace this host can name reaches the anchor read.
@@ -932,7 +940,7 @@ impl WorkspaceIntelligenceHost {
     pub(crate) async fn scope_control_observation(
         &self,
         workspace_id: &str,
-    ) -> Result<Option<ControlObservation>, InitialEnableRefusal> {
+    ) -> Result<Option<ScopeStatusReadout>, InitialEnableRefusal> {
         let facts = self.core.scope_facts().await?;
         let library = StatusModelLibrary::new();
         self.control_observation_of(&facts, &library, workspace_id).await
@@ -944,17 +952,20 @@ impl WorkspaceIntelligenceHost {
     /// This is the app-facing status projection's read of a whole host. The catalogue is
     /// a host-wide fact, so it is read once for the entire batch — through
     /// [`HostCore::scope_facts`] — and every row is then resolved against that one
-    /// snapshot, while each row still reads its own control record, which is the only
-    /// per-scope fact here. An unreadable catalogue answers every row with that same
-    /// typed refusal. The storage anchor is read by the first row that needs it and kept
-    /// for the rest of the batch, so an unreadable anchor answers every such row with
-    /// `anchor_unreadable` after one failing read — and it never pre-empts the catalogue
-    /// classification or the unrenderable-main-path check of a row, which is the order
-    /// the per-workspace admission applies.
+    /// snapshot, while each row still reads its own control record and its own
+    /// persisted-cursor state, which are the only per-scope facts here. An unreadable
+    /// catalogue answers every row with that same typed refusal. The storage anchor is
+    /// read by the first row that needs it and kept for the rest of the batch, so an
+    /// unreadable anchor answers every such row with `anchor_unreadable` after one
+    /// failing read — and it never pre-empts the catalogue classification or the
+    /// unrenderable-main-path check of a row, which is the order the per-workspace
+    /// admission applies. A row whose scope cannot be named any more — the anchor
+    /// disappeared between the enumeration and this read — answers `Ok(None)` exactly
+    /// like the per-workspace read, so the two projections keep answering the same row.
     pub(crate) async fn scope_control_observations(
         &self,
         workspace_ids: &[String],
-    ) -> Vec<Result<Option<ControlObservation>, InitialEnableRefusal>> {
+    ) -> Vec<Result<Option<ScopeStatusReadout>, InitialEnableRefusal>> {
         // An enumeration that produced no row has nothing to project, so this call reads
         // no host-wide fact at all instead of reading one for an empty row list.
         if workspace_ids.is_empty() {
@@ -979,13 +990,18 @@ impl WorkspaceIntelligenceHost {
     /// One control observation from an already-read snapshot of the host facts.
     ///
     /// This is the single read the two entry points above both use, so a batch and a
-    /// single-workspace call cannot diverge in what they observe.
+    /// single-workspace call cannot diverge in what they observe. The persisted-cursor
+    /// state is read here, once, for the one scope that resolved: it runs after
+    /// `observe_status`, outside every book lock, reservation slot and enable path, so
+    /// neither a projection nor a slow record read can widen a critical section. A
+    /// workspace this host cannot name a scope for answers `Ok(None)` and reads no
+    /// cursor at all.
     async fn control_observation_of(
         &self,
         facts: &ScopeFacts,
         library: &StatusModelLibrary,
         workspace_id: &str,
-    ) -> Result<Option<ControlObservation>, InitialEnableRefusal> {
+    ) -> Result<Option<ScopeStatusReadout>, InitialEnableRefusal> {
         let ScopeLookup::Anchored { host, scope, .. } =
             self.core.resolve_scope(facts, workspace_id).await?
         else {
@@ -995,12 +1011,18 @@ impl WorkspaceIntelligenceHost {
         // the host/scopes mismatch `observe` can report is unreachable here; the
         // mapping below keeps it fail-closed instead of unwrapping.
         let control = WorkspaceIntelligenceControl::for_host(&self.core.paths, host);
-        observe_status(&control, &scope, library, load_model_library)
+        let observation = observe_status(&control, &scope, library, load_model_library)
             .await
-            .map(Some)
             .map_err(|_| {
                 InitialEnableRefusal::Host(WorkspaceIntelligenceHostReason::ControlUnreadable)
-            })
+            })?;
+        // One exact-scope read of the persisted cursor, beside the record it belongs
+        // to: state only, and never a value, a token or a path.
+        let cursor = read_persisted_cursor(&self.core.paths, &scope).await;
+        Ok(Some(ScopeStatusReadout {
+            observation: Some(observation),
+            cursor,
+        }))
     }
 
     /// Stores one scope OFF under the caller's expected generation.

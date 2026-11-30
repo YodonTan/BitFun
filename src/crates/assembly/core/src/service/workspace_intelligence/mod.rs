@@ -139,6 +139,14 @@
 //! build without either answers nothing here rather than reading a shape it cannot
 //! validate.
 //!
+//! The `workspace-intelligence-host`-gated `status_readout` module is the WP3.4a
+//! read-only status readout: whether one exact scope holds a persisted cognition
+//! cursor, and the saved-policy projection of an already-parsed control record. It
+//! composes the cognition store over this host's own root, reads one record read-only
+//! and creates nothing, so an absent partition stays absent; the cursor text, the
+//! incarnation token, the record path and the partition key never leave it, and the
+//! approval mode travels without its stored timeout.
+//!
 //! This tree still adds no first enable of its own accord, no `allow_off`, no pending
 //! cursor, no content mutation, no model run, no Tauri command, no Product Operation
 //! Registry row and no UI. It adds the app-facing facade: one typed status projection and
@@ -293,6 +301,14 @@ pub(crate) mod migration;
 // feature can still answer an unavailable status instead of failing to compile; every
 // operation that needs the host is gated on its own.
 pub mod app;
+// WP3.4a read-only status readout: whether one exact scope holds a persisted cognition
+// cursor, and the saved-policy projection of its control record. Gated on the host
+// feature like its two callers, and independent of `entries` and `agent-runtime`: it
+// composes the cognition store over this host's own root, reads one record read-only
+// and creates nothing. The cursor text, the incarnation token, the record path and the
+// partition key never leave this module.
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) mod status_readout;
 // Test-only, and behind both features: it publishes an enabled scope for a test
 // that must have one, while the production enable gate stays outside this tree.
 // Nothing a `test-support` build produces is part of a product assembly.
@@ -330,8 +346,9 @@ pub use profiles::{
 // offers the delete, and the row still carries no partition key, digest, visibility or
 // authorization column.
 pub use app::{
-    AppRefusal, AssignmentInput, ConfirmReport, DisableReport, EntryReport, FingerprintDto,
-    LegacyAttributedRow, LegacyPreviewReport, LegacyUnattributedRow, MigrationAssignmentCounts,
-    MigrationDecisionInput, MigrationReport, WorkspaceIntelligenceApp,
+    AppRefusal, ApprovalPolicyReport, AssignmentInput, ConfirmReport, DisableReport,
+    DomainPolicyReport, EntryReport, FingerprintDto, LegacyAttributedRow, LegacyPreviewReport,
+    LegacyUnattributedRow, MigrationAssignmentCounts, MigrationDecisionInput, MigrationReport,
+    PersistedCursorReport, SavedPolicyReport, WorkspaceIntelligenceApp,
     WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceScopeStatus,
 };

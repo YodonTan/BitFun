@@ -60,7 +60,7 @@ use super::profiles::{p3_profile_declarations, WorkspaceIntelligenceProfileDecla
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 use super::confirm::{ConfirmOutcome, ConfirmRefusal};
 #[cfg(feature = "workspace-intelligence-host")]
-use super::control::{ControlAuthority, ControlObservation};
+use super::control::ControlAuthority;
 #[cfg(feature = "workspace-intelligence-host")]
 use super::host::{
     InitialEnableRefusal, ScopeDisableOutcome, WorkspaceIntelligenceHostScopeReport,
@@ -74,6 +74,10 @@ use super::legacy_preview::{
 };
 #[cfg(feature = "workspace-intelligence-host")]
 use super::mode::{DerivedMode, WorkspaceIntelligenceTier};
+#[cfg(feature = "workspace-intelligence-host")]
+use super::policy::ControlPolicyView;
+#[cfg(feature = "workspace-intelligence-host")]
+use super::status_readout::{project_saved_policy, ScopeStatusReadout};
 use super::migration::{
     validate_migration, Assignment, MigrationDecision, MigrationSourceFingerprint,
 };
@@ -178,6 +182,96 @@ pub struct WorkspaceIntelligenceScopeStatus {
     pub migration: Option<MigrationReport>,
     /// Observed control generation, when a record was observed.
     pub generation: Option<u64>,
+    /// Whether this exact scope currently holds a persisted cognition cursor.
+    ///
+    /// Always present in this build, and state only: the opaque cursor value, the
+    /// incarnation token, the cognition root, the record path and the partition key
+    /// never leave the core. A scope whose cursor could not be read reports
+    /// `unavailable` with the store's own stable fault code, and a scope this build
+    /// could not name at all reports `unavailable` with the refusal's code.
+    pub cursor: PersistedCursorReport,
+    /// The saved policy of this scope's control record, when one could be projected.
+    ///
+    /// `None` means no policy could be projected at all: the scope, its anchor or the
+    /// catalogue was refused, or the record exists but this build cannot decode it. It
+    /// is deliberately not the closed policy: reporting an unreadable record as "every
+    /// domain off" would tell a surface that a configured workspace is switched off.
+    pub policy: Option<SavedPolicyReport>,
+}
+
+/// Whether one exact scope currently holds a persisted cognition cursor.
+///
+/// It is a state, never a value: the cursor text, the incarnation token, the cognition
+/// root, the record path and the partition key are not serialized here, and nothing in
+/// this report can be turned back into one of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedCursorReport {
+    /// `persisted`, `absent` or `unavailable`.
+    ///
+    /// `absent` states only that this read observed no cursor value. It is
+    /// deliberately not proof of an accepted close, of a reset or a delete, of restart
+    /// recovery, or even that a partition exists.
+    pub state: String,
+    /// Stable code of why the cursor could not be read, when it could not.
+    ///
+    /// It is the cognition store's own stable code when the record was located but not
+    /// read, and the refusal's own code when the scope itself could not be read at all.
+    /// Either way it is a machine-readable code, never a path, a raw document or an
+    /// error message (the message carries the record path).
+    pub fault: Option<String>,
+}
+
+/// One enhancement domain's SAVED configuration, projected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainPolicyReport {
+    /// Stable policy key of the domain: `memory`, `cron` or `collaboration`.
+    pub domain: String,
+    /// `off`, `active` or `unreadable`.
+    ///
+    /// `off` is a real stored state here, not a fail-closed placeholder: a missing
+    /// domain and a disabled one both read `off`, while a domain this build cannot
+    /// interpret reads `unreadable` with its own diagnostic code.
+    pub state: String,
+    /// The configured autonomy upper bound, and only while `state` is `active`:
+    /// `recommend`, `low_risk_auto` or `preauthorized_auto`.
+    pub autonomy: Option<String>,
+    /// Stable policy diagnostic code, and only while `state` is `unreadable`.
+    pub fault: Option<String>,
+}
+
+/// The approval block's SAVED configuration, projected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalPolicyReport {
+    /// `off`, `recommend`, `auto_timeout` or `unreadable`.
+    ///
+    /// The stored `auto_timeout` duration is deliberately not projected: this report
+    /// carries the mode alone, so no countdown and no timer semantics reach a surface.
+    pub mode: String,
+    /// Stable policy diagnostic code, and only while `mode` is `unreadable`.
+    pub fault: Option<String>,
+}
+
+/// The saved policy of one scope's control record, projected.
+///
+/// Every field here describes saved configuration, never running state: no row carries
+/// an "in effect" flag, because whether a configured row is in effect today is a fact of
+/// the scope's own `tier` and is derived by the surface from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedPolicyReport {
+    /// True when the record carries a policy payload at all.
+    ///
+    /// A record without one is the legacy and closed shape rather than a fault: its
+    /// three domains and its approval block are all `off`.
+    pub present: bool,
+    /// The three enhancement domains, always exactly three and always in the stable
+    /// memory/cron/collaboration order, so a surface can read them positionally.
+    pub domains: Vec<DomainPolicyReport>,
+    /// The approval block of the same record.
+    pub approval: ApprovalPolicyReport,
 }
 
 /// The stored migration decision, projected.
@@ -437,8 +531,9 @@ impl std::error::Error for AppRefusal {}
 enum ScopeRecord {
     /// No scope can be named yet, so no record can exist.
     Absent,
-    /// The record was observed in one read.
-    Observed(Box<ControlObservation>),
+    /// The record was observed in one read, together with the persisted-cursor state
+    /// read once beside it.
+    Observed(Box<ScopeStatusReadout>),
     /// The scope or its record refused this read, carried as its stable code.
     ///
     /// A refusal is not a decision about the workspace: the catalogue, the anchor or the
@@ -714,10 +809,10 @@ impl WorkspaceIntelligenceApp {
     /// projection use, so the two cannot disagree about what a read answered.
     #[cfg(feature = "workspace-intelligence-host")]
     fn scope_record_of(
-        observation: Result<Option<ControlObservation>, InitialEnableRefusal>,
+        readout: Result<Option<ScopeStatusReadout>, InitialEnableRefusal>,
     ) -> Result<ScopeRecord, AppRefusal> {
-        match observation {
-            Ok(Some(observation)) => Ok(ScopeRecord::Observed(Box::new(observation))),
+        match readout {
+            Ok(Some(readout)) => Ok(ScopeRecord::Observed(Box::new(readout))),
             Ok(None) => Ok(ScopeRecord::Absent),
             Err(refusal) => Err(app_refusal_of(&refusal)),
         }
@@ -753,6 +848,12 @@ struct ProjectedRecord {
 ///   host may not name — is unknown for the same reason and carries the refusal's stable
 ///   code, so it stays distinguishable from a corrupt record instead of looking identical;
 /// - a record that was read projects its derived tier and its own availability.
+///
+/// The cursor state and the saved policy ride along on the same decision, so the two
+/// readouts can never contradict the authority of the row they sit on: an unreadable
+/// record projects no policy at all (never the closed one, which would report a
+/// configured workspace as switched off), and only a scope that could not be named at
+/// all reports a cursor `unavailable` with the refusal's own code.
 #[cfg(feature = "workspace-intelligence-host")]
 fn scope_projection(
     workspace_id: &str,
@@ -765,60 +866,110 @@ fn scope_projection(
     // disagree.
     let block_phase = report.and_then(|report| report.block());
     let block = block_phase.map(|block| block.code().to_owned());
-    let projected = match &record {
-        ScopeRecord::Absent => ProjectedRecord {
-            tier: "off",
-            availability: "available",
-            control_fault: None,
-            degraded: false,
-            generation: None,
-            migration: None,
-        },
-        // A scope whose read was refused is unknown, not off: the same fail-closed
-        // placeholder and the same availability code the unreadable observation below
-        // uses, paired with the stable code the refusal named so the two causes stay
-        // distinguishable.
-        ScopeRecord::Unreadable(code) => ProjectedRecord {
-            tier: "off",
-            availability: "control_unreadable",
-            control_fault: Some(code.clone()),
-            degraded: false,
-            generation: None,
-            migration: None,
-        },
-        ScopeRecord::Observed(observation) => match observation.authority {
-            // The record exists but this read could not decode it. Its own tier is a
-            // fail-closed `off` derived from an unobserved read, so it must never be
-            // reported as a healthy off state.
-            ControlAuthority::Unavailable { fault } => ProjectedRecord {
+    let (projected, cursor, policy) = match &record {
+        ScopeRecord::Absent => (
+            ProjectedRecord {
                 tier: "off",
-                availability: "control_unreadable",
-                control_fault: Some(fault.code().to_owned()),
+                availability: "available",
+                control_fault: None,
                 degraded: false,
                 generation: None,
                 migration: None,
             },
-            ControlAuthority::NotObserved => ProjectedRecord {
-                tier: tier_code(observation.mode.tier),
-                availability: availability_code(&observation.mode),
-                control_fault: None,
-                degraded: observation.mode.is_degraded(),
+            // No scope can be named, so no partition can hold a cursor for it, and the
+            // saved configuration is the closed one a fresh record would carry.
+            PersistedCursorReport {
+                state: "absent".to_owned(),
+                fault: None,
+            },
+            Some(project_saved_policy(&ControlPolicyView::read(None))),
+        ),
+        // A scope whose read was refused is unknown, not off: the same fail-closed
+        // placeholder and the same availability code the unreadable observation below
+        // uses, paired with the stable code the refusal named so the two causes stay
+        // distinguishable. Nothing was read, so no policy is projected: the closed view
+        // would report "everything off" for a scope this build could not read at all.
+        ScopeRecord::Unreadable(code) => (
+            ProjectedRecord {
+                tier: "off",
+                availability: "control_unreadable",
+                control_fault: Some(code.clone()),
+                degraded: false,
                 generation: None,
                 migration: None,
             },
-            ControlAuthority::Observed { generation, .. } => ProjectedRecord {
-                tier: tier_code(observation.mode.tier),
-                availability: availability_code(&observation.mode),
-                control_fault: None,
-                degraded: observation.mode.is_degraded(),
-                generation: Some(generation),
-                migration: observation
-                    .migration_payload()
-                    .and_then(|payload| decode_migration(payload).ok())
-                    .as_ref()
-                    .map(migration_report),
+            PersistedCursorReport {
+                state: "unavailable".to_owned(),
+                fault: Some(code.clone()),
             },
-        },
+            None,
+        ),
+        ScopeRecord::Observed(readout) => {
+            let cursor = readout.cursor.clone();
+            match readout.observation.as_ref() {
+                // The record exists but this read could not decode it. Its own tier is a
+                // fail-closed `off` derived from an unobserved read, so it must never be
+                // reported as a healthy off state; its cursor state is the readout read
+                // beside it, and its policy is unknown rather than closed.
+                Some(observation) => match observation.authority {
+                    ControlAuthority::Unavailable { fault } => (
+                        ProjectedRecord {
+                            tier: "off",
+                            availability: "control_unreadable",
+                            control_fault: Some(fault.code().to_owned()),
+                            degraded: false,
+                            generation: None,
+                            migration: None,
+                        },
+                        cursor,
+                        None,
+                    ),
+                    ControlAuthority::NotObserved => (
+                        ProjectedRecord {
+                            tier: tier_code(observation.mode.tier),
+                            availability: availability_code(&observation.mode),
+                            control_fault: None,
+                            degraded: observation.mode.is_degraded(),
+                            generation: None,
+                            migration: None,
+                        },
+                        cursor,
+                        Some(project_saved_policy(&observation.policy)),
+                    ),
+                    ControlAuthority::Observed { generation, .. } => (
+                        ProjectedRecord {
+                            tier: tier_code(observation.mode.tier),
+                            availability: availability_code(&observation.mode),
+                            control_fault: None,
+                            degraded: observation.mode.is_degraded(),
+                            generation: Some(generation),
+                            migration: observation
+                                .migration_payload()
+                                .and_then(|payload| decode_migration(payload).ok())
+                                .as_ref()
+                                .map(migration_report),
+                        },
+                        cursor,
+                        Some(project_saved_policy(&observation.policy)),
+                    ),
+                },
+                // A readout is handed back only together with the observation it was
+                // read for, so this state is one no producer writes. It is answered as
+                // unknown rather than as a healthy off, so it can never hide a record.
+                None => (
+                    ProjectedRecord {
+                        tier: "off",
+                        availability: "control_unreadable",
+                        control_fault: Some(AppRefusal::Internal.code().to_owned()),
+                        degraded: false,
+                        generation: None,
+                        migration: None,
+                    },
+                    cursor,
+                    None,
+                ),
+            }
+        }
     };
     WorkspaceIntelligenceScopeStatus {
         workspace_id: workspace_id.to_owned(),
@@ -832,6 +983,8 @@ fn scope_projection(
             == Some(WorkspaceIntelligenceHostBlock::AwaitingNewAuthority),
         migration: projected.migration,
         generation: projected.generation,
+        cursor,
+        policy,
     }
 }
 
@@ -1224,6 +1377,37 @@ mod tests {
                     },
                 }),
                 generation: Some(2),
+                cursor: PersistedCursorReport {
+                    state: "persisted".to_owned(),
+                    fault: None,
+                },
+                policy: Some(SavedPolicyReport {
+                    present: true,
+                    domains: vec![
+                        DomainPolicyReport {
+                            domain: "memory".to_owned(),
+                            state: "active".to_owned(),
+                            autonomy: Some("low_risk_auto".to_owned()),
+                            fault: None,
+                        },
+                        DomainPolicyReport {
+                            domain: "cron".to_owned(),
+                            state: "off".to_owned(),
+                            autonomy: None,
+                            fault: None,
+                        },
+                        DomainPolicyReport {
+                            domain: "collaboration".to_owned(),
+                            state: "unreadable".to_owned(),
+                            autonomy: None,
+                            fault: Some("autonomy_unknown".to_owned()),
+                        },
+                    ],
+                    approval: ApprovalPolicyReport {
+                        mode: "auto_timeout".to_owned(),
+                        fault: None,
+                    },
+                }),
             }],
             profiles: p3_profile_declarations(RuntimeDeployment::Embedded),
         };
@@ -1235,6 +1419,23 @@ mod tests {
         assert!(json.contains("\"assignmentCounts\":{"), "{json}");
         assert!(json.contains("\"keepShared\":1"), "{json}");
         assert!(json.contains("\"generation\":2"), "{json}");
+        // The two read-only readouts of the row are codes and states on the wire, in
+        // camel case, and the approval mode travels without its stored timeout.
+        assert!(
+            json.contains("\"cursor\":{\"state\":\"persisted\",\"fault\":null}"),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                "\"policy\":{\"present\":true,\"domains\":[\
+                 {\"domain\":\"memory\",\"state\":\"active\",\"autonomy\":\"low_risk_auto\",\"fault\":null},\
+                 {\"domain\":\"cron\",\"state\":\"off\",\"autonomy\":null,\"fault\":null},\
+                 {\"domain\":\"collaboration\",\"state\":\"unreadable\",\"autonomy\":null,\
+                 \"fault\":\"autonomy_unknown\"}],\
+                 \"approval\":{\"mode\":\"auto_timeout\",\"fault\":null}}"
+            ),
+            "{json}"
+        );
         // The three-profile declaration rides along in every status, in declaration
         // order, even though this row is not blocked.
         assert!(

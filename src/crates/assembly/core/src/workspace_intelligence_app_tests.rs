@@ -25,6 +25,12 @@
 //!    one is switched on and off, keeps no control record of its own, and the shared legacy
 //!    source stays byte-identical;
 //! - a decision that defers recall is visible in the projected assignment counts;
+//! - the persisted-cursor state of one exact scope is projected as a state alone, and
+//!   reading it never initializes a partition or leaks the cursor text, the incarnation
+//!   token, the cognition root or the partition digest;
+//! - the saved policy of a record is projected as three domain rows plus one approval
+//!   mode, never as running state and never with the stored timeout, and an unreadable
+//!   record projects no policy at all instead of an "everything off" one;
 //! - a host that stopped reports the surface as unavailable instead of pretending;
 //! - the status declares the three P3 delivery profiles this build wired, in declaration
 //!    order, whichever host state it reports.
@@ -37,6 +43,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+use openbitfun_services_core::workspace_intelligence_cognition::WorkspaceIntelligenceCognitionStore;
 use openbitfun_services_core::workspace_intelligence_host_anchor::{
     HostAnchorState, HostAnchorStore, HOST_ANCHOR_FILE_NAME,
 };
@@ -61,6 +68,10 @@ use crate::service::workspace_intelligence::migration::{
 use crate::service::workspace_intelligence::policy::CONTROL_SCHEMA_VERSION;
 use crate::service::workspace_intelligence::scope::{
     HostExecutionDomainKey, WorkspaceControlScope,
+};
+use crate::service::workspace_intelligence::status_readout::{
+    arm_cursor_read_count_for_tests, cursor_reads_for_tests, disarm_cursor_read_count_for_tests,
+    lock_cursor_read_count_for_tests,
 };
 use crate::service::workspace_intelligence::{
     AppRefusal, AssignmentInput, FingerprintDto, MigrationDecisionInput,
@@ -242,6 +253,42 @@ fn partitions(paths: &PathManager) -> usize {
         .map(|entry| entry.expect("readable entry").path())
         .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("sqlite"))
         .count()
+}
+
+/// The one initialized cognition partition file of a single-scope fixture.
+///
+/// A test that must write a stored cursor or corrupt the record reads and rewrites exactly
+/// this file, which the store names after a private hash of the scope.
+fn single_partition_file(paths: &PathManager) -> std::path::PathBuf {
+    let mut files: Vec<std::path::PathBuf> =
+        std::fs::read_dir(paths.workspace_intelligence_cognition_dir())
+            .expect("the cognition directory must exist")
+            .map(|entry| entry.expect("readable entry").path())
+            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("sqlite"))
+            .collect();
+    files.sort();
+    assert_eq!(files.len(), 1, "the fixture holds exactly one partition");
+    files.pop().expect("one partition")
+}
+
+/// Initializes the partition of one exact scope and stores both cursor columns in it.
+///
+/// The store exposes no write for an arbitrary cursor, so a fixture that must be observed as
+/// holding a persisted cursor writes the record's own columns. `scope` has to be the store
+/// scope of the seeded workspace ([`scope_key_of`]), otherwise this seeds a partition no
+/// projection of [`WORKSPACE_ID`] ever reads.
+fn seed_partition_cursor(paths: &PathManager, scope: &str, cursor: &str, token: &str) {
+    WorkspaceIntelligenceCognitionStore::new(paths.workspace_intelligence_cognition_dir())
+        .initialize(scope)
+        .expect("initialize the fixture partition");
+    let file = single_partition_file(paths);
+    rusqlite::Connection::open(&file)
+        .expect("open the fixture record")
+        .execute(
+            "UPDATE partition_state SET cursor = ?1, incarnation_token = ?2 WHERE state_id = 1",
+            rusqlite::params![cursor, token],
+        )
+        .expect("seed the cursor");
 }
 
 /// SHA-256 over every file of every cognition partition, in name order.
@@ -1093,6 +1140,16 @@ async fn status_over_many_scopes_matches_scope_status_row_by_row() {
         assistant_row.host_state.as_deref(),
         Some("assistant_workspace")
     );
+    // The refusal branch is covered too, not just the control-fault column: a scope this
+    // host could not name at all reports the refusal's own code on its cursor and no
+    // policy whatsoever, so no surface can read the row as a record that merely holds
+    // nothing.
+    assert_eq!(assistant_row.cursor.state, "unavailable");
+    assert!(assistant_row.cursor.fault.is_some());
+    assert!(
+        assistant_row.policy.is_none(),
+        "an unreadable record must project no policy at all"
+    );
 
     // A workspace this host can never name a scope for cannot be projected on its own at
     // all. The batch keeps its row and has to name this very cause, so the two
@@ -1189,6 +1246,15 @@ async fn an_unreadable_anchor_does_not_pre_empt_the_catalogue_classification() {
     );
     let plain_row = row_of(&status, PLAIN);
     assert_eq!(plain_row.control_fault.as_deref(), Some("anchor_unreadable"));
+    // The same refusal branch as the assistant row above: the anchor read failed, so the
+    // cursor and the policy answer for a scope that was never read, not for one that was
+    // read and found empty.
+    assert_eq!(plain_row.cursor.state, "unavailable");
+    assert!(plain_row.cursor.fault.is_some());
+    assert!(
+        plain_row.policy.is_none(),
+        "an unreadable record must project no policy at all"
+    );
 }
 
 /// Manual performance measurement, not a CI gate: what one `status()` projection costs
@@ -1588,4 +1654,378 @@ async fn a_deferred_recall_decision_is_visible_in_the_projected_counts() {
     assert_eq!(projected.assignment_counts.defer_recall, 1);
     let json = serde_json::to_string(&status).expect("the status must serialize");
     assert!(json.contains("\"deferRecall\":1"), "{json}");
+}
+
+/// A scope that holds no partition projects an absent cursor, and reading it creates nothing.
+///
+/// Regression this catches: a status projection that opens, initializes or "repairs" the
+/// cognition root just to answer whether one exact scope holds a cursor, and a legitimate
+/// "nothing to resume from" answer that arrives as a fault or as `unavailable` instead of as
+/// an observed absence.
+#[tokio::test]
+async fn status_projects_an_absent_cursor_without_creating_a_partition() {
+    let fixture = fixture(0).await;
+    let host = host_of(&fixture).await;
+
+    let row = host
+        .app()
+        .scope_status(WORKSPACE_ID)
+        .await
+        .expect("a workspace without a partition must be projectable");
+    assert_eq!(row.cursor.state, "absent", "{:?}", row.cursor);
+    assert_eq!(
+        row.cursor.fault, None,
+        "an unseeded scope is an absence, not a fault: {:?}",
+        row.cursor
+    );
+    // Nothing was seeded, so nothing may appear: this read observes one exact scope and is
+    // never a reason to open, create or repair a partition.
+    assert!(
+        !fixture.paths.workspace_intelligence_cognition_dir().exists(),
+        "projecting an absent cursor must not create the cognition root"
+    );
+}
+
+/// A stored cursor is projected as the state alone; no value and no location travels.
+///
+/// Regression this catches: a projection that carries the opaque cursor text, the incarnation
+/// token, the cognition root or the partition name into a surface (each one either a
+/// resumption secret or a filesystem location), and a stored cursor that is reported as
+/// absent so the surface tells the user to start over.
+#[tokio::test]
+async fn status_projects_a_persisted_cursor_without_revealing_it() {
+    const CURSOR: &str = "cursor-7-secret";
+    const TOKEN: &str = "token-9-secret";
+
+    let fixture = fixture(0).await;
+    let host = host_of(&fixture).await;
+    // The store names its records after a private hash of the scope, so the fixture seeds the
+    // partition through the scope this host can name for the workspace.
+    HostAnchorStore::new(fixture.paths.workspace_intelligence_dir())
+        .ensure()
+        .await
+        .expect("the fixture anchor is mintable");
+    let scope = scope_key_of(&fixture.paths, WORKSPACE_ID).await;
+    seed_partition_cursor(&fixture.paths, &scope, CURSOR, TOKEN);
+
+    let row = host
+        .app()
+        .scope_status(WORKSPACE_ID)
+        .await
+        .expect("a workspace with a stored cursor must be projectable");
+    assert_eq!(row.cursor.state, "persisted", "{:?}", row.cursor);
+    assert_eq!(row.cursor.fault, None, "{:?}", row.cursor);
+
+    // State only: the row must not carry the cursor text, the incarnation token, the
+    // cognition root or the partition digest, so rendering it can neither resume a stale
+    // cursor nor point at a private file.
+    let wire = serde_json::to_string(&row).expect("the row must serialize");
+    let cognition_root_path = fixture.paths.workspace_intelligence_cognition_dir();
+    let cognition_root = cognition_root_path.to_string_lossy().to_string();
+    let escaped_root = serde_json::to_string(&cognition_root).expect("encode the path");
+    let partition_stem = single_partition_file(&fixture.paths)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .expect("the partition file has a stem");
+    for secret in [
+        CURSOR,
+        TOKEN,
+        cognition_root.as_str(),
+        escaped_root.trim_matches('"'),
+        partition_stem.as_str(),
+    ] {
+        assert!(
+            !wire.contains(secret),
+            "the projected row leaked {secret:?}: {wire}"
+        );
+    }
+}
+
+/// An unreadable partition reports its stable code and no path, never the record's location.
+///
+/// Regression this catches: a projection that reports the store's own error message instead of
+/// its machine-readable code (that message carries the record path, so a surface would render
+/// a user's private directory), and a readable-absence fallback that reports a corrupt record
+/// as `absent`, telling the surface there is nothing to resume from when the data is intact.
+#[tokio::test]
+async fn an_unreadable_cognition_partition_reports_a_stable_code_without_a_path() {
+    let fixture = fixture(0).await;
+    let host = host_of(&fixture).await;
+    HostAnchorStore::new(fixture.paths.workspace_intelligence_dir())
+        .ensure()
+        .await
+        .expect("the fixture anchor is mintable");
+    let scope = scope_key_of(&fixture.paths, WORKSPACE_ID).await;
+    seed_partition_cursor(&fixture.paths, &scope, "cursor-7-secret", "token-9-secret");
+    // A document this build cannot decode: the record still exists and its content is intact
+    // for a build that can read it, so the projection may not claim there is nothing there.
+    let partition = single_partition_file(&fixture.paths);
+    std::fs::write(&partition, b"not a database").expect("corrupt the partition");
+
+    let row = host
+        .app()
+        .scope_status(WORKSPACE_ID)
+        .await
+        .expect("a workspace with an unreadable partition must be projectable");
+    assert_eq!(row.cursor.state, "unavailable", "{:?}", row.cursor);
+    assert!(row.cursor.fault.is_some(), "an unreadable record must name a code: {:?}", row.cursor);
+
+    // The code travels; the record name and its location do not.
+    let wire = serde_json::to_string(&row).expect("the row must serialize");
+    assert!(!wire.contains(".sqlite"), "the row leaked a record name: {wire}");
+    assert!(!wire.contains(&partition.to_string_lossy().to_string()), "{wire}");
+    // The separator of this host's temporary root is the one a leaked path would carry.
+    let temp_root = fixture._temp.path().to_string_lossy().to_string();
+    let separator = if temp_root.contains('\\') { '\\' } else { '/' };
+    assert!(!wire.contains(separator), "the row leaked a path: {wire}");
+}
+
+/// The saved policy of one control record is projected as three domain rows plus one
+/// approval mode, and the stored timeout never leaves the record.
+///
+/// Regression this catches: a projection that renders the caller-owned payload back to a
+/// surface (the stored `timeout_ms` belongs to the record's approval decision, not to a
+/// display), a domain list that grows, shrinks or reorders, and a read path that rewrites
+/// or normalizes the payload it just projected.
+#[tokio::test]
+async fn the_saved_policy_projects_domains_and_the_approval_mode_without_its_timeout() {
+    let fixture = fixture(0).await;
+    let seeded = enable_workspace(&fixture.paths, WORKSPACE_ID)
+        .await
+        .expect("seed one enabled record");
+    // `collaboration` is deliberately absent from this payload: a domain the record never
+    // mentioned must project as the same closed `off` row a disabled one does, so the
+    // fixture proves the projection reads the parse rules rather than repeating the keys
+    // it happened to write.
+    // Two keys this build does not model ride along with the ones it does: a top-level
+    // `future` block and a per-domain `hint`. A payload built only from known keys would
+    // round-trip even through a read path that rebuilt it key by key, so these are what
+    // make the verbatim assertion at the end mean something.
+    let policy = serde_json::json!({
+        "domains": { "memory": { "enabled": true, "autonomy": "low_risk_auto" },
+                     "cron": { "enabled": false, "hint": "v9" } },
+        "approval": { "mode": "auto_timeout", "timeout_ms": 1234567890123u64 },
+        "future": { "flag": true },
+    });
+    write_record(
+        &fixture.paths,
+        ControlGenerationExpectation::Exactly(seeded.generation()),
+        WorkspaceIntelligenceControlPatch {
+            policy: ControlFieldUpdate::Set(policy.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let host = host_of(&fixture).await;
+    let row = host
+        .app()
+        .scope_status(WORKSPACE_ID)
+        .await
+        .expect("a workspace with a saved policy must be projectable");
+    let report = row
+        .policy
+        .as_ref()
+        .unwrap_or_else(|| panic!("a readable record must project its policy: {row:?}"));
+    assert!(report.present, "the payload is stored, so it is present: {report:?}");
+    let domains: Vec<&str> = report.domains.iter().map(|row| row.domain.as_str()).collect();
+    assert_eq!(domains, ["memory", "cron", "collaboration"]);
+    // memory: on, under the autonomy bound the payload stored.
+    assert_eq!(report.domains[0].state, "active", "{report:?}");
+    assert_eq!(report.domains[0].autonomy.as_deref(), Some("low_risk_auto"));
+    assert_eq!(report.domains[0].fault, None, "{report:?}");
+    // cron: stored disabled, which ignores whatever autonomy content it carried.
+    assert_eq!(report.domains[1].state, "off", "{report:?}");
+    assert_eq!(report.domains[1].autonomy, None, "{report:?}");
+    assert_eq!(report.domains[1].fault, None, "{report:?}");
+    // collaboration: absent from the payload, and projected as the same closed state
+    // rather than as a fault or a missing row.
+    assert_eq!(report.domains[2].state, "off", "{report:?}");
+    assert_eq!(report.domains[2].autonomy, None, "{report:?}");
+    assert_eq!(report.domains[2].fault, None, "{report:?}");
+    assert_eq!(report.approval.mode, "auto_timeout", "{report:?}");
+    assert_eq!(report.approval.fault, None, "{report:?}");
+
+    // The mode travels and the stored duration does not. The mode code itself contains the
+    // substring "timeout", so the row is pinned to that one occurrence: no `timeout_ms`,
+    // no camelCase `timeoutMs` and no second countdown text anywhere in it.
+    let wire = serde_json::to_string(&row).expect("the row must serialize");
+    assert!(
+        !wire.contains("1234567890123"),
+        "the row leaked the stored duration: {wire}"
+    );
+    assert_eq!(
+        wire.matches("timeout").count(),
+        1,
+        "the approval mode must be the only timeout text in the row: {wire}"
+    );
+    assert!(wire.contains(r#""mode":"auto_timeout""#), "{wire}");
+
+    // The projection is read-only over the caller-owned payload: the stored document still
+    // holds exactly what was written, unknown keys and the stored duration included. This
+    // equality is what proves unknown keys are not rewritten — the unmodelled `future`
+    // block and the cron `hint` are still there, so a read path that dropped them or
+    // rebuilt the payload from the keys it models could not pass.
+    let stored = std::fs::read(single_control_record(&fixture.paths))
+        .expect("the fixture holds one control record");
+    let document: serde_json::Value =
+        serde_json::from_slice(&stored).expect("the record is JSON");
+    assert_eq!(document["policy"], policy, "a projection must never rewrite the payload");
+}
+
+/// An unreadable control record projects no policy at all.
+///
+/// Regression this catches: reporting the closed policy for a record this build cannot
+/// decode, which would tell a surface that a configured workspace is switched off instead
+/// of that its saved policy is unknown.
+#[tokio::test]
+async fn an_unreadable_control_record_projects_no_policy() {
+    let fixture = fixture(0).await;
+    enable_workspace(&fixture.paths, WORKSPACE_ID)
+        .await
+        .expect("seed one enabled record");
+    // Exactly what a rollback sees when a newer build wrote the record.
+    raise_record_schema_version(&single_control_record(&fixture.paths));
+
+    let host = host_of(&fixture).await;
+    let row = host
+        .app()
+        .scope_status(WORKSPACE_ID)
+        .await
+        .expect("a workspace with an unreadable record must still be projectable");
+    assert!(
+        row.policy.is_none(),
+        "an unreadable record must project no policy: {row:?}"
+    );
+    assert!(
+        row.control_fault.is_some(),
+        "an unreadable record must name its own code: {row:?}"
+    );
+    // And never the closed one: the row holds no domain list to read as three `off` rows
+    // and no presence flag to read as a record that carries no policy.
+    let wire = serde_json::to_string(&row).expect("the row must serialize");
+    assert!(!wire.contains("\"domains\""), "the row must project no domain rows: {wire}");
+    assert!(!wire.contains("\"present\""), "the row must project no policy at all: {wire}");
+}
+
+/// An OFF workspace still projects the domains its record saved.
+///
+/// The three rows and the approval mode describe SAVED CONFIGURATION, so switching a
+/// workspace off must close its tier without erasing what the record holds: a surface that
+/// showed three `off` domains for an OFF workspace could not tell the user what turning it
+/// back on would configure.
+#[tokio::test]
+async fn an_off_workspace_still_projects_its_saved_domains() {
+    let fixture = fixture(0).await;
+    let seeded = enable_workspace(&fixture.paths, WORKSPACE_ID)
+        .await
+        .expect("seed one enabled record");
+    // `collaboration` is deliberately absent here for the same reason as the projection
+    // test above: the missing domain is asserted through the OFF row below.
+    let policy = serde_json::json!({
+        "domains": { "memory": { "enabled": true, "autonomy": "low_risk_auto" },
+                     "cron": { "enabled": false } },
+        "approval": { "mode": "auto_timeout", "timeout_ms": 1234567890123u64 },
+    });
+    write_record(
+        &fixture.paths,
+        ControlGenerationExpectation::Exactly(seeded.generation()),
+        WorkspaceIntelligenceControlPatch {
+            policy: ControlFieldUpdate::Set(policy.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    // The OFF switch is a compare-and-swap on the record the policy write left behind, so
+    // it closes the tier and keeps the stored payload.
+    let scope = scope_key(&fixture.paths).await;
+    let stored = control_store(&fixture.paths)
+        .read(&scope)
+        .await
+        .expect("the stored record must be readable")
+        .expect("the fixture stored one record");
+    write_record(
+        &fixture.paths,
+        ControlGenerationExpectation::Exactly(stored.control_generation),
+        WorkspaceIntelligenceControlPatch {
+            enabled: ControlFieldUpdate::Set(false),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let host = host_of(&fixture).await;
+    let row = host
+        .app()
+        .scope_status(WORKSPACE_ID)
+        .await
+        .expect("an OFF workspace with a saved policy must be projectable");
+    assert_eq!(row.tier, "off", "the switch is stored off: {row:?}");
+    let report = row
+        .policy
+        .as_ref()
+        .unwrap_or_else(|| panic!("an OFF record still carries its policy: {row:?}"));
+    assert!(report.present, "{report:?}");
+    assert_eq!(report.domains.len(), 3, "{report:?}");
+    assert_eq!(report.domains[0].domain, "memory");
+    assert_eq!(report.domains[0].state, "active", "{report:?}");
+    assert_eq!(report.domains[0].autonomy.as_deref(), Some("low_risk_auto"));
+    assert_eq!(report.domains[0].fault, None, "{report:?}");
+    assert_eq!(report.approval.mode, "auto_timeout", "the saved mode survives the switch");
+}
+
+/// One `status()` call reads one persisted cursor per anchored scope.
+///
+/// The cursor state is one exact-scope read per row, so it must equal the number of rows
+/// the same call projects: a projection that reused one scope's cursor for every row, or
+/// that skipped the read for a scope it could name, would answer a state belonging to no
+/// row at all. The catalogue and anchor cost of the same call stays pinned by
+/// `status_reads_the_catalog_and_anchor_once_for_all_scopes`.
+#[tokio::test]
+async fn one_status_call_reads_one_cursor_per_anchored_scope() {
+    const WORKSPACES: usize = 3;
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let paths = test_path_manager(&temp.path().join("user"));
+    for index in 0..WORKSPACES {
+        let workspace_id = format!("workspace-{index}");
+        let root = temp.path().join("workspaces").join(&workspace_id);
+        seed_local_workspace(&paths, &workspace_id, &root)
+            .await
+            .expect("seed one local workspace");
+    }
+    // The anchor is minted through its owner, so this host can name a scope for every
+    // seeded workspace and each row reads one cursor of its own. Every scope stays OFF, so
+    // no standby worker adds a read while the counter below is compared.
+    HostAnchorStore::new(paths.workspace_intelligence_dir())
+        .ensure()
+        .await
+        .expect("the fixture anchor is mintable");
+    let host = WorkspaceIntelligenceHost::bootstrap(
+        Arc::clone(&paths),
+        None,
+        WorkspaceIntelligenceHostSurface::Desktop,
+        RuntimeDeployment::Embedded,
+    )
+    .await;
+
+    // The armed root is one process-global value, so the whole window is held under the
+    // lock the other arming fixture takes.
+    let _guard = lock_cursor_read_count_for_tests().await;
+    arm_cursor_read_count_for_tests(&paths.workspace_intelligence_cognition_dir());
+    let status = host.app().status().await;
+    // The count is read and the window is disarmed before any assertion, so a failure here
+    // can never leave the process-global counter armed for another test.
+    let counted = cursor_reads_for_tests();
+    disarm_cursor_read_count_for_tests();
+
+    assert_eq!(
+        counted,
+        status.scopes.len(),
+        "one status() call reads one cursor per anchored scope"
+    );
+    assert!(
+        counted > 1,
+        "the fixture must exercise more than one anchored scope, counted {counted}"
+    );
 }
