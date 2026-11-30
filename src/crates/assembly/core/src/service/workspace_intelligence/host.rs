@@ -744,6 +744,8 @@ mod compiled {
     use self::tenure::{HostCore, Tenancy};
 
     pub(crate) use self::initial_enable::{InitialEnableRefusal, ScopeDisableOutcome};
+    #[cfg(feature = "agent-runtime")]
+    pub(crate) use self::entries::EntryRefusal;
     #[cfg(test)]
     pub(super) use self::initial_enable::{InitialEnableAdmission, InitialEnableControl};
     pub(crate) use self::support::{
@@ -757,6 +759,9 @@ mod compiled {
     mod pass;
     mod support;
     mod tenure;
+
+    #[cfg(feature = "agent-runtime")]
+    mod entries;
 
     #[cfg(test)]
     mod test_hooks;
@@ -1059,6 +1064,11 @@ pub(crate) use compiled::ScopeDisableOutcome;
 /// boundary with it.
 #[cfg(feature = "workspace-intelligence-host")]
 pub(crate) use compiled::InitialEnableRefusal;
+/// Why one entry operation was refused: the scope could not be named, or the entry
+/// operation itself refused. Only the app facade maps it, and only into its own stable
+/// codes, so no path, scope or payload crosses a boundary with it.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(crate) use compiled::EntryRefusal;
 
 #[allow(unused_imports)]
 #[cfg(all(test, feature = "workspace-intelligence-host"))]

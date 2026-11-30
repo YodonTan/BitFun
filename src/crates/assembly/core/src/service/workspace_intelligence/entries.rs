@@ -484,14 +484,87 @@ async fn read_entries(
     tokio::task::spawn_blocking(move || store.read_entries(&store_scope))
         .await
         .map_err(|_| EntryWriteError::Storage("blocking_task_failed"))?
-        .map_err(|error| match error {
-            WorkspaceIntelligenceCognitionError::ContentTableAbsent { .. }
-            | WorkspaceIntelligenceCognitionError::UninitializedDatabase { .. }
-            | WorkspaceIntelligenceCognitionError::UnsupportedSchemaVersion { .. } => {
-                EntryWriteError::PartitionUnavailable
-            }
-            other => EntryWriteError::Storage(other.code()),
-        })
+        .map_err(map_read_error)
+}
+
+/// Maps one read-only store failure onto the typed entry error.
+///
+/// The three shapes that carry no content this build may read — no content table, no
+/// initialized database, a schema version this build does not support — are one refusal,
+/// so a caller cannot mistake "this record holds nothing I can see" for an empty
+/// partition. Every other failure keeps the store's own stable code.
+fn map_read_error(error: WorkspaceIntelligenceCognitionError) -> EntryWriteError {
+    match error {
+        WorkspaceIntelligenceCognitionError::ContentTableAbsent { .. }
+        | WorkspaceIntelligenceCognitionError::UninitializedDatabase { .. }
+        | WorkspaceIntelligenceCognitionError::UnsupportedSchemaVersion { .. } => {
+            EntryWriteError::PartitionUnavailable
+        }
+        other => EntryWriteError::Storage(other.code()),
+    }
+}
+
+/// Lists the human entries of one scope, withdrawn ones included.
+///
+/// This is the read-only observation a settings surface renders, so it inherits the
+/// module's read path: it never creates a root, a record or a schema, never upgrades a v1
+/// record and never writes a cursor or a revision. A scope with no v2 partition answers an
+/// empty list because there is nothing stored, while a record whose content this build
+/// cannot read answers [`EntryWriteError::PartitionUnavailable`] instead of the same empty
+/// list.
+///
+/// Rows of another authority are dropped here: a derived record belongs to the owner that
+/// derived it, and this slice neither shows nor retires it. The caller therefore only ever
+/// sees records it may also delete ([`retire_human_entry`] refuses the others).
+pub(crate) async fn human_entries(
+    paths: &PathManager,
+    host: &HostExecutionDomainKey,
+    workspace_id: &str,
+) -> Result<Vec<StoredCognitionEntry>, EntryWriteError> {
+    let scope =
+        WorkspaceControlScope::new(host, workspace_id).ok_or(EntryWriteError::ScopeUnavailable)?;
+    let stored = read_entries(paths, scope.as_str()).await?;
+    Ok(stored
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.authority == AUTHORITY_HUMAN)
+        .collect())
+}
+
+/// The stored cursor text of one scope's partition.
+///
+/// A commit compares the stored cursor against the caller's expectation exactly, and
+/// `None` means "the stored column is NULL" rather than "do not compare" — so a caller
+/// that must retire an entry has to hand back the cursor it observed. This read is that
+/// observation: a withdrawal that passed `None` blindly would be refused on every partition
+/// whose cursor a pass already advanced, and the store offers no way to skip the
+/// comparison. Reading it does not make the withdrawal optimistic: the commit still
+/// compares the value it was handed, so a writer that moves the cursor in between makes the
+/// withdrawal fail closed.
+///
+/// A partition this build cannot use answers [`EntryWriteError::PartitionUnavailable`]
+/// and nothing is created. A v1 record is readable here (the store observes it), so for
+/// that state the refusal comes from the [`retire_human_entry`] that follows, which does
+/// require a v2 partition.
+///
+/// The answer keeps "the column is NULL" and "the column holds text" apart, because the
+/// commit compares both states exactly: a caller must hand back the very value it observed,
+/// including an absent one.
+pub(crate) async fn partition_cursor(
+    paths: &PathManager,
+    host: &HostExecutionDomainKey,
+    workspace_id: &str,
+) -> Result<Option<String>, EntryWriteError> {
+    let scope =
+        WorkspaceControlScope::new(host, workspace_id).ok_or(EntryWriteError::ScopeUnavailable)?;
+    let store_scope = scope.as_str();
+    let store = cognition_store(paths);
+    let state = tokio::task::spawn_blocking(move || store.read(&store_scope))
+        .await
+        .map_err(|_| EntryWriteError::Storage("blocking_task_failed"))?
+        .map_err(map_read_error)?
+        .ok_or(EntryWriteError::PartitionUnavailable)?;
+    Ok(state.cursor)
 }
 
 /// Reads one stored entry of one scope, or `None` when that id is absent.

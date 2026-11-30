@@ -45,8 +45,8 @@
 //!
 //! The whole public surface of this module is exactly: [`SeededWorkspace`] with
 //! its two read-only accessors, [`SeedError`] with its single `code()` and no
-//! `Display`, [`test_path_manager`], [`seed_local_workspace`] and
-//! [`enable_workspace`]. It is compiled only while `test-support` and
+//! `Display`, [`test_path_manager`], [`seed_local_workspace`], [`seed_assistant_workspace`]
+//! and [`enable_workspace`]. It is compiled only while `test-support` and
 //! `workspace-intelligence-host` are selected together; `test-support` is selected
 //! only from `[dev-dependencies]`, and no product assembly selects it, so a normal
 //! product build can neither name nor call anything here. None of these items is a
@@ -83,7 +83,7 @@ use serde_json::{json, Map, Value};
 
 use crate::infrastructure::PathManager;
 use crate::service::workspace_intelligence::catalog_readonly::{
-    self, PersistedCatalogEntry,
+    self, PersistedCatalogEntry, PersistedCatalogUnsupported,
 };
 use crate::service::workspace_intelligence::host_binding::{
     self, BindingState, ExecutionBinding, EXECUTION_BINDING_KEY, LOCAL_EXECUTION_DOMAIN,
@@ -432,6 +432,84 @@ pub async fn disable_workspace(
         workspace_id: workspace_id.to_owned(),
         generation: write.record().control_generation,
     })
+}
+
+/// Adds one assistant workspace through the persistence owner's own registry shape.
+///
+/// An assistant workspace is never a governance target, so its row is the one shape a
+/// projection has to refuse for a reason of its own instead of naming a scope. The
+/// record travels through the owner's key and types — never a hand-written document — so
+/// the fixture cannot drift from the persisted shape the host reads, and the helper
+/// refuses with [`SeedError::CatalogUnsupported`] unless the stored record really
+/// classified as unsupported.
+pub async fn seed_assistant_workspace(
+    paths: &PathManager,
+    workspace_id: &str,
+    root: &Path,
+) -> Result<(), SeedError> {
+    if workspace_id.trim().is_empty() {
+        return Err(SeedError::InvalidInput);
+    }
+    std::fs::create_dir_all(root).map_err(|_| SeedError::CatalogWrite)?;
+    let store = PersistenceService::from_base_dir(paths.user_data_dir());
+    let mut data: WorkspacePersistenceData = store
+        .load_json(catalog_readonly::WORKSPACE_CATALOG_KEY)
+        .await
+        .map_err(|_| SeedError::CatalogRead("catalog_read_failed"))?
+        .ok_or(SeedError::CatalogRead("catalog_missing"))?;
+    let now = Utc::now();
+    data.workspaces.insert(
+        workspace_id.to_owned(),
+        WorkspaceInfo {
+            id: workspace_id.to_owned(),
+            name: workspace_id.to_owned(),
+            root_path: root.to_path_buf(),
+            workspace_type: WorkspaceType::Other,
+            workspace_kind: WorkspaceKind::Assistant,
+            assistant_id: Some("helper".to_owned()),
+            status: WorkspaceStatus::Active,
+            languages: Vec::new(),
+            opened_at: now,
+            last_accessed: now,
+            description: None,
+            tags: Vec::new(),
+            statistics: None,
+            identity: None,
+            worktree: None,
+            related_paths: Vec::new(),
+            metadata: HashMap::new(),
+        },
+    );
+    data.saved_at = Utc::now();
+    store
+        .save_json(
+            catalog_readonly::WORKSPACE_CATALOG_KEY,
+            &data,
+            StorageOptions {
+                create_backup: false,
+                backup_count: 0,
+                compress: false,
+            },
+        )
+        .await
+        .map_err(|_| SeedError::CatalogWrite)?;
+    // A silent no-op would let a test drift from the catalog it seeds for, so the
+    // record must come back as the unsupported assistant row this fixture promised.
+    let catalog = catalog_readonly::read_persisted_catalog(paths)
+        .await
+        .map_err(|error| SeedError::CatalogRead(error.code()))?;
+    let classified = catalog
+        .entries()
+        .iter()
+        .find(|(id, _)| id == workspace_id)
+        .map(|(_, entry)| entry);
+    let unsupported =
+        PersistedCatalogEntry::Unsupported(PersistedCatalogUnsupported::AssistantWorkspace);
+    if classified == Some(&unsupported) {
+        Ok(())
+    } else {
+        Err(SeedError::CatalogUnsupported)
+    }
 }
 
 /// Seeds one legacy Memory source at the paths the preview reads.

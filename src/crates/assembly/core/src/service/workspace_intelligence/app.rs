@@ -5,9 +5,18 @@
 //! [`WorkspaceIntelligenceApp`] is a thin, typed projection over one
 //! [`WorkspaceIntelligenceHost`] handle. It answers the questions a settings surface
 //! asks — what the host looks like, what one workspace's tier is, what the legacy
-//! source holds, whether a workspace can be prepared, confirmed or disabled — and every
-//! answer is a stable code, never a path, a scope string, a token, a lease or a raw
-//! stored payload.
+//! source holds, whether a workspace can be prepared, confirmed or disabled, and which
+//! human entries that workspace holds — and every answer is a stable code or a plain
+//! value, never a path, a scope string, a token, a lease or a storage document.
+//!
+//! # The one answer that carries user content
+//!
+//! [`WorkspaceIntelligenceApp::list_entries`] reports the entries the user themselves
+//! entered in that workspace, so the statement text is part of the projection: a surface
+//! that could not show it could not offer a delete. Nothing else travels with it — no
+//! partition key, no digest, no visibility or authorization column, no content of another
+//! authority — and [`WorkspaceIntelligenceApp::delete_entry`] is the only entry mutation of
+//! this tree, a withdrawal of one human record under the caller's revision.
 //!
 //! # What it deliberately is not
 //!
@@ -50,6 +59,8 @@ use super::host::{
     InitialEnableRefusal, ScopeDisableOutcome, WorkspaceIntelligenceHostScopeReport,
 };
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+use super::host::EntryRefusal;
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 use super::legacy_preview::{
     AttributedCandidate, LegacyPreview, LegacySourceFingerprint, PreviewDiagnostic,
     UnattributedItem, UnattributedKind, UnattributedReason,
@@ -61,6 +72,8 @@ use super::migration::{
 };
 #[cfg(feature = "workspace-intelligence-host")]
 use super::migration::decode_migration;
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+use openbitfun_services_core::workspace_intelligence_cognition::StoredCognitionEntry;
 #[cfg(feature = "workspace-intelligence-host")]
 use openbitfun_services_core::workspace_intelligence_claim::{
     InitialEnableRefusal as ReservationRefusal,
@@ -168,6 +181,37 @@ pub struct MigrationAssignmentCounts {
     pub assign_to: usize,
     /// Assignments that defer the recall of the content.
     pub defer_recall: usize,
+}
+
+/// One stored human entry of one workspace, as a surface renders it.
+///
+/// A stored row carries more columns than this — the partition key, the visibility, the
+/// shared scope and authorization, the source columns, the confidence and the content
+/// digest — and none of them travels: a surface lists what the user entered and offers a
+/// delete, so it needs the statement, the two codes and the revision that delete expects.
+///
+/// The stored row holds one observation time and no update time, so `observedAtUnixMs` is
+/// the only time this build can report. A withdrawal is visible through `state` and the
+/// revision bump, never through a second timestamp this store does not keep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryReport {
+    /// Stable identity of the stored record, as the delete names it.
+    pub entry_id: String,
+    /// Stored kind code.
+    pub kind: String,
+    /// Stored lifecycle state code, as the store returns it. This build writes `active`
+    /// for a new human entry and `withdrawn` for a deleted one; a row another build
+    /// stored may carry any other code the cognition contract defines, so a surface
+    /// renders an unknown code as its raw text and treats every code other than
+    /// `active`, `pending` and `conflict` as not deletable.
+    pub state: String,
+    /// Stored revision, which the delete compares exactly.
+    pub revision: i64,
+    /// The statement the user entered, stored verbatim.
+    pub statement: String,
+    /// Observation time of the stored row, in Unix milliseconds.
+    pub observed_at_unix_ms: i64,
 }
 
 /// One read-only preview of a workspace's legacy Memory source.
@@ -315,6 +359,16 @@ pub enum AppRefusal {
     InvalidDecision(String),
     /// One control-storage failure, carried as its stable code.
     Control(String),
+    /// One entry operation refused, carried as its stable code.
+    ///
+    /// It is one variant rather than one per cause because the entry writer already names
+    /// each cause with its own code (`not_found`, `revision_conflict`, `not_human_entry`,
+    /// `already_terminal`, `partition_unavailable`, `cursor_conflict`, a store fault), and
+    /// a surface that had to learn those names twice — once here and once in the writer —
+    /// would let the two tables drift. `revision_conflict` is what a surface reports as
+    /// "someone else changed this entry first"; it is deliberately not folded into
+    /// [`Self::StaleGeneration`], which is about a control record's generation.
+    Entry(String),
     /// The caller's expected control generation is no longer current.
     StaleGeneration,
     /// The workspace is not in this host's persisted catalogue.
@@ -337,6 +391,7 @@ impl AppRefusal {
             Self::SourceUnreadable => "source_unreadable",
             Self::InvalidDecision(code) => code,
             Self::Control(code) => code,
+            Self::Entry(code) => code,
             Self::StaleGeneration => "stale_generation",
             Self::WorkspaceNotFound => "workspace_not_found",
             Self::Internal => "internal",
@@ -567,6 +622,55 @@ impl WorkspaceIntelligenceApp {
             Ok(ScopeDisableOutcome::Failed { code }) => Err(AppRefusal::Control(code.to_owned())),
             Err(refusal) => Err(app_refusal_of(&refusal)),
         }
+    }
+
+    /// The human entries of one workspace, withdrawn ones included.
+    ///
+    /// A workspace this host can name answers the entries the user entered in it, each as
+    /// one [`EntryReport`]. A workspace with no anchor yet answers an empty list: no storage
+    /// namespace exists, so no record can be stored for it, and that is a read-only fact
+    /// rather than a failure to report. A workspace that is not in this host's persisted
+    /// catalogue is refused with [`AppRefusal::WorkspaceNotFound`], and one the catalogue
+    /// classifies as unsupported for this host is refused with the [`AppRefusal::Host`]
+    /// code the status projection answers for it.
+    ///
+    /// This reads only: it creates no anchor, no control record and no partition, writes no
+    /// cursor and triggers no governance pass.
+    ///
+    /// A withdrawn row stays listed with `state = withdrawn`, because a surface that hid it
+    /// could not tell "this entry was deleted" from "this entry never existed". The row is
+    /// also what still carries the revision a later delete compares.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn list_entries(&self, workspace_id: &str) -> Result<Vec<EntryReport>, AppRefusal> {
+        match self.host.human_entries_of(workspace_id).await {
+            Ok(stored) => Ok(stored.iter().map(entry_report).collect()),
+            Err(refusal) => Err(app_refusal_of_entry(refusal)),
+        }
+    }
+
+    /// Withdraws one human entry under the caller's expected revision.
+    ///
+    /// The delete is a withdrawal, not a removal: the record keeps its statement, receives
+    /// `withdrawn` and the stable reason code `user_deleted`, and bumps its revision. The
+    /// expected revision is what keeps two callers from both deleting one record — a stored
+    /// revision that moved is [`AppRefusal::Entry`] `revision_conflict` and nothing is
+    /// written.
+    ///
+    /// Only human entries can be deleted: a derived record belongs to the owner that
+    /// derived it, and this call answers `not_human_entry` for it instead of touching it.
+    /// Nothing else is refreshed afterwards — the surface lists again, so a stale copy can
+    /// never be mistaken for the stored record.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn delete_entry(
+        &self,
+        workspace_id: &str,
+        entry_id: &str,
+        expected_revision: i64,
+    ) -> Result<(), AppRefusal> {
+        self.host
+            .delete_human_entry_of(workspace_id, entry_id, expected_revision)
+            .await
+            .map_err(app_refusal_of_entry)
     }
 
     /// Reads one scope's control record for the status projection.
@@ -850,6 +954,36 @@ fn app_refusal_of_confirm(refusal: ConfirmRefusal) -> AppRefusal {
     }
 }
 
+/// Maps one entry-operation refusal into the facade's vocabulary.
+///
+/// Exhaustive with no wildcard, and the two causes stay distinguishable: a scope this host
+/// could not name maps through the same enable-path classification the status projection
+/// uses, while an entry refusal keeps the entry writer's own stable code.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+fn app_refusal_of_entry(refusal: EntryRefusal) -> AppRefusal {
+    match refusal {
+        EntryRefusal::Scope(scope) => app_refusal_of(&scope),
+        EntryRefusal::Entry(error) => AppRefusal::Entry(error.code().to_owned()),
+    }
+}
+
+/// Projects one stored row into the report a surface renders.
+///
+/// Only the columns a surface needs travel, and every one of them is a stored value
+/// verbatim: the codes are not re-derived, the statement is not trimmed and the revision is
+/// the one the delete must hand back.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+fn entry_report(stored: &StoredCognitionEntry) -> EntryReport {
+    EntryReport {
+        entry_id: stored.entry_id.clone(),
+        kind: stored.kind.clone(),
+        state: stored.state.clone(),
+        revision: stored.revision,
+        statement: stored.statement.clone(),
+        observed_at_unix_ms: stored.observed_at_unix_ms,
+    }
+}
+
 /// Projects one legacy preview into this workspace's report.
 ///
 /// Explicit shared scopes do not exist in this phase, so attribution is a plain
@@ -1094,6 +1228,10 @@ mod tests {
             "blank_key"
         );
         assert_eq!(AppRefusal::Control("storage".to_owned()).code(), "storage");
+        assert_eq!(
+            AppRefusal::Entry("revision_conflict".to_owned()).code(),
+            "revision_conflict"
+        );
         assert_eq!(AppRefusal::StaleGeneration.code(), "stale_generation");
         assert_eq!(AppRefusal::WorkspaceNotFound.code(), "workspace_not_found");
         assert_eq!(AppRefusal::Internal.code(), "internal");
@@ -1197,6 +1335,30 @@ mod tests {
             surface_availability(State::Stopped),
             (false, Some("host_stopped".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_listed_entry_carries_the_statement_and_no_other_column() {
+        let entry = EntryReport {
+            entry_id: "0d7f1a52-6b93-8c41-a7e5-2f4b9c1d6e83".to_owned(),
+            kind: "goal".to_owned(),
+            state: "withdrawn".to_owned(),
+            revision: 2,
+            statement: "ship the scoped read".to_owned(),
+            observed_at_unix_ms: 1_700_000_000_000,
+        };
+        let json = serde_json::to_string(&entry).expect("the report must serialize");
+        assert_eq!(
+            json,
+            r#"{"entryId":"0d7f1a52-6b93-8c41-a7e5-2f4b9c1d6e83","kind":"goal","#.to_owned()
+                + r#""state":"withdrawn","revision":2,"statement":"ship the scoped read","#
+                + r#""observedAtUnixMs":1700000000000}"#
+        );
+        // Nothing storage-shaped travels with a listable entry: no partition, no visibility
+        // or authority column, no digest and no Windows path separator.
+        for forbidden in ["partition", "visibility", "authority", "digest", "\\\\"] {
+            assert!(!json.contains(forbidden), "{forbidden} in {json}");
+        }
     }
 
     #[cfg(feature = "workspace-intelligence-host")]

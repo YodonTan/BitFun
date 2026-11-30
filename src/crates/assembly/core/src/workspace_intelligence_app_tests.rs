@@ -14,6 +14,8 @@
 //! - a moved source, a tampered fingerprint, an unprepared target, an already-enabled
 //!    target and a conflicting decision are refused with their own stable codes and write
 //!    nothing;
+//! - an assistant workspace is refused with its own scope code by every projection and
+//!   command, never as an eligible scope and never by naming a partition;
 //! - disabling is a compare-and-swap: a stale generation is refused, and the owner of the
 //!    scope releases it after the pass this call triggers;
 //! - a host that stopped reports the surface as unavailable instead of pretending.
@@ -25,7 +27,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use openbitfun_services_core::persistence::{PersistenceService, StorageOptions};
 use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
 use openbitfun_services_core::workspace_intelligence_host_anchor::{
     HostAnchorState, HostAnchorStore, HOST_ANCHOR_FILE_NAME,
@@ -34,20 +35,13 @@ use openbitfun_services_core::workspace_intelligence_store::{
     ControlFieldUpdate, ControlGenerationExpectation, WorkspaceIntelligenceControlPatch,
     WorkspaceIntelligenceStore,
 };
-use openbitfun_services_core::workspace_persistence::WorkspacePersistenceData;
-use openbitfun_services_core::workspace_records::{
-    WorkspaceInfo, WorkspaceKind, WorkspaceStatus, WorkspaceType,
-};
 
 use crate::infrastructure::PathManager;
-use crate::service::workspace_intelligence::catalog_readonly::{
-    self, PersistedCatalogEntry, PersistedCatalogUnsupported,
-};
 use crate::service::workspace_intelligence::host::WorkspaceIntelligenceHost;
 use crate::service::workspace_intelligence::host_binding::LOCAL_EXECUTION_DOMAIN;
 use crate::service::workspace_intelligence::host_fixture::{
-    disable_workspace, enable_workspace, seed_legacy_memory_rows, seed_local_workspace,
-    test_path_manager,
+    disable_workspace, enable_workspace, seed_assistant_workspace, seed_legacy_memory_rows,
+    seed_local_workspace, test_path_manager,
 };
 use crate::service::workspace_intelligence::legacy_preview::read_legacy_preview;
 use crate::service::workspace_intelligence::migration::{
@@ -169,74 +163,6 @@ fn single_control_record(paths: &PathManager) -> std::path::PathBuf {
     files.sort();
     assert_eq!(files.len(), 1, "the fixture holds exactly one control record");
     files.pop().expect("one record")
-}
-
-/// Adds one assistant workspace through the persistence owner's own registry shape.
-///
-/// An assistant workspace is never a governance target, so its row is the one shape a
-/// projection has to refuse for a reason of its own instead of naming a scope. The
-/// record travels through the owner's key and types — never a hand-written document — so
-/// the fixture cannot drift from the persisted shape the host reads, and the helper
-/// asserts that the record really classified as unsupported before it returns.
-async fn seed_assistant_workspace(paths: &PathManager, workspace_id: &str, root: &Path) {
-    std::fs::create_dir_all(root).expect("create the assistant root");
-    let store = PersistenceService::from_base_dir(paths.user_data_dir());
-    let mut data: WorkspacePersistenceData = store
-        .load_json(catalog_readonly::WORKSPACE_CATALOG_KEY)
-        .await
-        .expect("the registry must be readable")
-        .expect("a seeded fixture already wrote a registry");
-    let now = chrono::Utc::now();
-    data.workspaces.insert(
-        workspace_id.to_owned(),
-        WorkspaceInfo {
-            id: workspace_id.to_owned(),
-            name: workspace_id.to_owned(),
-            root_path: root.to_path_buf(),
-            workspace_type: WorkspaceType::Other,
-            workspace_kind: WorkspaceKind::Assistant,
-            assistant_id: Some("helper".to_owned()),
-            status: WorkspaceStatus::Active,
-            languages: Vec::new(),
-            opened_at: now,
-            last_accessed: now,
-            description: None,
-            tags: Vec::new(),
-            statistics: None,
-            identity: None,
-            worktree: None,
-            related_paths: Vec::new(),
-            metadata: std::collections::HashMap::new(),
-        },
-    );
-    data.saved_at = chrono::Utc::now();
-    store
-        .save_json(
-            catalog_readonly::WORKSPACE_CATALOG_KEY,
-            &data,
-            StorageOptions {
-                create_backup: false,
-                backup_count: 0,
-                compress: false,
-            },
-        )
-        .await
-        .expect("the assistant record must be stored");
-    let catalog = catalog_readonly::read_persisted_catalog(paths)
-        .await
-        .expect("the registry must still be readable");
-    let classified = catalog
-        .entries()
-        .iter()
-        .find(|(id, _)| id == workspace_id)
-        .map(|(_, entry)| entry);
-    let unsupported =
-        PersistedCatalogEntry::Unsupported(PersistedCatalogUnsupported::AssistantWorkspace);
-    assert_eq!(
-        classified,
-        Some(&unsupported),
-        "the seeded assistant record must classify as unsupported"
-    );
 }
 
 /// Writes one OFF record for a seeded workspace and answers the file it published.
@@ -989,7 +915,9 @@ async fn status_over_many_scopes_matches_scope_status_row_by_row() {
             .expect("seed one local workspace");
     }
     let assistant_root = temp.path().join("assistants").join(ASSISTANT);
-    seed_assistant_workspace(&paths, ASSISTANT, &assistant_root).await;
+    seed_assistant_workspace(&paths, ASSISTANT, &assistant_root)
+        .await
+        .expect("seed one assistant workspace");
     // The enabled scope carries the execution binding an enable writes, so its row is a
     // real enabled projection rather than a fail-closed placeholder.
     let seeded = enable_workspace(&paths, ENABLED)
@@ -1084,7 +1012,8 @@ async fn an_unreadable_anchor_does_not_pre_empt_the_catalogue_classification() {
         ASSISTANT,
         &temp.path().join("assistants").join(ASSISTANT),
     )
-    .await;
+    .await
+    .expect("seed one assistant workspace");
     // The pass enumerates the scopes while the anchor is still readable, so both rows exist
     // for the projection below. The anchor is minted through its owner, like production
     // bootstrap finds it.

@@ -123,10 +123,17 @@
 //! This tree still adds no first enable of its own accord, no `allow_off`, no pending
 //! cursor, no content mutation, no model run, no Tauri command, no Product Operation
 //! Registry row and no UI. It adds the app-facing facade: one typed status projection and
-//! the five operations a surface drives, all of which still pass the host's own re-read,
+//! the operations a surface drives, all of which still pass the host's own re-read,
 //! re-admission and compare-and-swap. The Tauri commands, the registry rows and the UI are
 //! later slices, so a real first enable still has to pass the enable gate this tree does
 //! not provide. Nothing here is selected by `default`, `product-full` or `agent-runtime`.
+//!
+//! The facade's entry operations are the one exception to "one projection, no content":
+//! `list_entries` reads the human entries a workspace holds and `delete_entry` withdraws one
+//! of them under the caller's revision. They reach the WP2.4 entry IO through two
+//! crate-internal host entry points in `host::compiled::entries`, so they still resolve the
+//! scope through the host's own catalogue and anchor, and they still perform no enable, no
+//! partition creation and no derived-record write.
 //!
 //! The `test-support`-gated `host_fixture` module is a test-only writer, compiled
 //! only when `test-support` and `workspace-intelligence-host` are selected
@@ -251,7 +258,7 @@ pub(crate) mod legacy_preview;
 // gap rather than a single item inside it.
 #[allow(dead_code)]
 pub(crate) mod migration;
-// WP3.1a app-facing facade: one typed projection of the host's own facts plus the five
+// WP3.1a app-facing facade: one typed projection of the host's own facts plus the
 // operations a surface drives. Unconditional like `host`, so a build without the host
 // feature can still answer an unavailable status instead of failing to compile; every
 // operation that needs the host is gated on its own.
@@ -278,12 +285,15 @@ pub use host::{
     WorkspaceIntelligenceHostStatus, WorkspaceIntelligenceHostSurface,
     WorkspaceIntelligenceHostUnsupportedProfile, WorkspaceIntelligenceHostUnsupportedScope,
 };
-// The app-facing facade: one status projection and the five operations a surface drives.
+// The app-facing facade: one status projection and the operations a surface drives.
 // Every payload here is a stable code, an id the surface already holds, a number or a
 // content hash; scopes, paths, tokens, leases, control/cognition roots and the raw anchor
-// stay crate-internal.
+// stay crate-internal. The one exception is a listed human entry, which carries the
+// statement the user entered in that workspace: the surface shows what the user wrote and
+// offers the delete, and the row still carries no partition key, digest, visibility or
+// authorization column.
 pub use app::{
-    AppRefusal, AssignmentInput, ConfirmReport, DisableReport, FingerprintDto,
+    AppRefusal, AssignmentInput, ConfirmReport, DisableReport, EntryReport, FingerprintDto,
     LegacyAttributedRow, LegacyPreviewReport, LegacyUnattributedRow, MigrationAssignmentCounts,
     MigrationDecisionInput, MigrationReport, WorkspaceIntelligenceApp,
     WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceScopeStatus,
