@@ -9,7 +9,7 @@ import type { WorkspaceIntelligenceEntryReport,
 import { WorkspaceIntelligenceSection } from './WorkspaceIntelligenceSection';
 
 const mocks = vi.hoisted(() => ({ status: vi.fn(), scopeStatus: vi.fn(), listEntries: vi.fn(), deleteEntry: vi.fn(),
-  confirm: vi.fn() }));
+  disable: vi.fn(), confirm: vi.fn() }));
 vi.mock('@/infrastructure/i18n', () => ({
   useI18n: () => ({
     t: (key: string, options?: Record<string, unknown>) => options ? `${key}(${Object.values(options).join('|')})` : key,
@@ -21,7 +21,7 @@ vi.mock('@/infrastructure/confirm-dialog', () => ({ confirmDialog: mocks.confirm
 vi.mock('@/infrastructure/api/service-api/WorkspaceIntelligenceAPI', async importOriginal => {
   const actual = await importOriginal<typeof import('@/infrastructure/api/service-api/WorkspaceIntelligenceAPI')>();
   return { ...actual, workspaceIntelligenceAPI: { getStatus: mocks.status, getScopeStatus: mocks.scopeStatus,
-    listEntries: mocks.listEntries, deleteEntry: mocks.deleteEntry } };
+    listEntries: mocks.listEntries, deleteEntry: mocks.deleteEntry, disable: mocks.disable } };
 });
 
 const workspace: WorkspaceInfo = { id: 'project-a', name: 'Project A', rootPath: '/a', workspaceKind: WorkspaceKind.Normal,
@@ -36,18 +36,23 @@ const row: WorkspaceIntelligenceScopeStatus = {
 const status = (overrides: Record<string, unknown> = {}) => ({
   hostState: 'ready', reason: null, surfaceAvailable: true, unavailability: null, scopes: [row], ...overrides,
 });
+/** The row the OFF action may act on: no control fault and a generation it can name. */
+const switchable: WorkspaceIntelligenceScopeStatus = { ...row, tier: 'intelligent', availability: 'available',
+  controlFault: null, degraded: false, bindingReviewRequired: false, migration: null, generation: 5 };
 const entry = (overrides: Partial<WorkspaceIntelligenceEntryReport> = {}): WorkspaceIntelligenceEntryReport => ({
   entryId: 'entry-1', kind: 'goal', state: 'active', revision: 1,
   statement: 'ship the scoped read', observedAtUnixMs: 1_700_000_000_000, ...overrides,
 });
 let container: HTMLDivElement;
 let root: Root;
+const enableRequested = vi.fn();
 const part = (name: string) => container.querySelector(`[data-intelligence-part="${name}"]`);
 const all = (name: string) => [...container.querySelectorAll(`[data-intelligence-part="${name}"]`)];
 const flush = () => act(async () => { for (let tick = 0; tick < 6; tick += 1) await Promise.resolve(); });
-async function render(isActive = true) {
+async function render(isActive = true, extra: { reloadToken?: number; partitionPending?: boolean } = {}) {
   const scope = getActiveSurfaceScope();
-  await act(async () => { root.render(<WorkspaceIntelligenceSection workspace={workspace} scope={scope} isActive={isActive} />); });
+  await act(async () => { root.render(<WorkspaceIntelligenceSection workspace={workspace} scope={scope} isActive={isActive}
+    onEnableRequested={enableRequested} reloadToken={extra.reloadToken} partitionPending={extra.partitionPending} />); });
   await flush();
 }
 async function click(control: Element | null | undefined) {
@@ -64,6 +69,7 @@ beforeEach(() => {
   mocks.scopeStatus.mockResolvedValue(row);
   mocks.listEntries.mockResolvedValue([]);
   mocks.deleteEntry.mockResolvedValue(undefined);
+  mocks.disable.mockResolvedValue({ generation: 6, changed: true });
   mocks.confirm.mockResolvedValue(true);
   container = document.createElement('div');
   document.body.append(container);
@@ -284,18 +290,117 @@ it('lists again and says the entry moved when the stored revision already change
 });
 
 it('reports a refused withdrawal with the localized reason and its technical details', async () => {
+  // A transport or Peer refusal names no entry, so no row can be vouched for any more and
+  // the whole block keeps this failure rendering instead of an inline line per row.
   const message = "command 'workspace_intelligence_delete_entry' is local-only and cannot run on peer";
   mocks.listEntries.mockResolvedValue([entry()]);
   mocks.deleteEntry.mockRejectedValue({ code: 'COMMAND_FAILED', message, details: { originalError: message } });
   await render();
   await click(all('entry')[0].querySelector('button'));
-  const alert = container.querySelector('[role="alert"]');
+  const alert = part('entries')?.querySelector('[role="alert"]');
   expect(alert?.textContent).toContain('intelligence.unsupportedRemote');
   expect(alert?.textContent).not.toContain('local-only');
   expect(part('refusalMessage')?.textContent).toBe(message);
   expect(all('entry')).toHaveLength(0);
+  expect(part('entryFailure')).toBeNull();
   await click(alert?.querySelector('button'));
   expect(mocks.listEntries).toHaveBeenCalledTimes(2);
+});
+
+it('marks only the refused row when a withdrawal is refused for that one entry', async () => {
+  mocks.listEntries.mockResolvedValue([
+    entry({ entryId: 'entry-1', statement: 'ship the scoped read' }),
+    entry({ entryId: 'entry-2', statement: 'the API stays stable', revision: 4 }),
+  ]);
+  mocks.deleteEntry.mockRejectedValue({ code: 'already_terminal', detail: null });
+  await render();
+  await click(all('entry')[0].querySelector('button'));
+  expect(mocks.deleteEntry).toHaveBeenCalledExactlyOnceWith('project-a', 'entry-1', 1);
+  const rows = all('entry');
+  // The list keeps every row it had: a per-entry refusal is not a block failure.
+  expect(rows).toHaveLength(2);
+  expect(rows.map(node => node.getAttribute('data-entry-failed'))).toEqual(['true', 'false']);
+  expect(all('entryStatement').map(node => node.textContent)).toEqual(['ship the scoped read', 'the API stays stable']);
+  expect(rows.map(node => node.getAttribute('data-entry-state'))).toEqual(['active', 'active']);
+  expect(part('entriesUnavailableReason')).toBeNull();
+  expect(part('entryFailure')).toBeTruthy();
+  expect(rows[1].querySelector('[data-intelligence-part="entryFailure"]')).toBeNull();
+  const failure = rows[0].querySelector('[data-intelligence-part="entryFailure"]');
+  expect(failure?.getAttribute('role')).toBe('alert');
+  // The reason is localized and carries no raw code; the code lives in the row's details.
+  expect(failure?.querySelector('[data-intelligence-part="entryFailureReason"]')?.textContent)
+    .toBe('intelligence.entries.withdrawFailed(intelligence.entries.failure.already_terminal)');
+  const details = failure?.querySelector('[data-intelligence-part="entryFailureDetails"]') as HTMLDetailsElement;
+  expect(details.open).toBe(false);
+  expect(details.querySelector('[data-intelligence-part="entryFailureCode"]')?.textContent).toBe('already_terminal');
+  // The refused row keeps its own delete, so the user can retry exactly that row.
+  expect(rows[0].querySelector('[data-intelligence-part="entryFailure"]')?.querySelectorAll('button')).toHaveLength(0);
+  expect(rows[0].querySelectorAll('button')).toHaveLength(1);
+  expect(mocks.listEntries).toHaveBeenCalledTimes(1);
+});
+
+it('localizes the other per-entry refusal and keeps its stable pair in the row details', async () => {
+  mocks.listEntries.mockResolvedValue([entry()]);
+  mocks.deleteEntry.mockRejectedValue({ code: 'partition_unavailable', detail: 'no_partition' });
+  await render();
+  await click(all('entry')[0].querySelector('button'));
+  const failure = all('entry')[0].querySelector('[data-intelligence-part="entryFailure"]');
+  expect(failure?.querySelector('[data-intelligence-part="entryFailureReason"]')?.textContent)
+    .toBe('intelligence.entries.withdrawFailed(intelligence.entries.failure.partition_unavailable)');
+  // The stable pair, detail included, stays inside that row's own technical details.
+  expect(failure?.querySelector('[data-intelligence-part="entryFailureCode"]')?.textContent)
+    .toBe('partition_unavailable: no_partition');
+  expect(all('entry')).toHaveLength(1);
+  expect(part('entriesUnavailableReason')).toBeNull();
+});
+
+it('keeps the row line when the withdrawal confirmation is dismissed', async () => {
+  mocks.listEntries.mockResolvedValue([entry()]);
+  mocks.deleteEntry.mockRejectedValueOnce({ code: 'not_found', detail: null });
+  await render();
+  await click(all('entry')[0].querySelector('button'));
+  expect(all('entry')[0].getAttribute('data-entry-failed')).toBe('true');
+  // Dismissing sends nothing, so the last refusal stays readable on the row.
+  mocks.confirm.mockResolvedValue(false);
+  await click(all('entry')[0].querySelector('button'));
+  expect(mocks.confirm).toHaveBeenCalledTimes(2);
+  expect(mocks.deleteEntry).toHaveBeenCalledTimes(1);
+  expect(all('entry')[0].getAttribute('data-entry-failed')).toBe('true');
+  expect(all('entry')[0].querySelector('[data-intelligence-part="entryFailureReason"]')?.textContent)
+    .toBe('intelligence.entries.withdrawFailed(intelligence.entries.failure.not_found)');
+});
+
+it('clears the row inline refusal when the user retries that delete', async () => {
+  mocks.listEntries.mockResolvedValue([entry({ revision: 2 })]);
+  mocks.deleteEntry.mockRejectedValueOnce({ code: 'not_found', detail: null });
+  await render();
+  await click(all('entry')[0].querySelector('button'));
+  expect(all('entry')[0].getAttribute('data-entry-failed')).toBe('true');
+  mocks.deleteEntry.mockResolvedValue(undefined);
+  await click(all('entry')[0].querySelector('button'));
+  expect(mocks.deleteEntry).toHaveBeenLastCalledWith('project-a', 'entry-1', 2);
+  expect(all('entry')[0].getAttribute('data-entry-state')).toBe('withdrawn');
+  expect(all('entry')[0].querySelector('[data-intelligence-part="entryFailure"]')).toBeNull();
+  expect(mocks.listEntries).toHaveBeenCalledTimes(1);
+});
+
+it('clears the row inline refusal when the list is read again', async () => {
+  mocks.listEntries.mockResolvedValue([entry({ entryId: 'entry-1' }),
+    entry({ entryId: 'entry-2', statement: 'the API stays stable', revision: 4 })]);
+  mocks.deleteEntry.mockRejectedValueOnce({ code: 'not_human_entry', detail: null });
+  await render();
+  await click(all('entry')[0].querySelector('button'));
+  expect(all('entry')[0].querySelector('[data-intelligence-part="entryFailure"]')).not.toBeNull();
+  expect(mocks.listEntries).toHaveBeenCalledTimes(1);
+  // A withdrawal refused because the partition moved lists again, and that read answers
+  // for every row, so the line the first refusal left on entry-1 goes away with it.
+  mocks.deleteEntry.mockRejectedValueOnce({ code: 'revision_conflict', detail: null });
+  await click(all('entry')[1].querySelector('button'));
+  expect(mocks.listEntries).toHaveBeenCalledTimes(2);
+  expect(part('entriesChanged')?.textContent).toBe('intelligence.entries.changed');
+  expect(all('entry')[0].querySelector('[data-intelligence-part="entryFailure"]')).toBeNull();
+  expect(all('entry')[0].getAttribute('data-entry-failed')).toBe('false');
+  expect(all('entry')).toHaveLength(2);
 });
 
 it('sends neither the confirmation nor the withdrawal once the tab is no longer active', async () => {
@@ -325,4 +430,331 @@ it('never reads entries when the host holds no surface or the surface is a peer'
   expect(mocks.listEntries).not.toHaveBeenCalled();
   expect(part('entriesUnsupportedRemote')?.textContent).toBe('intelligence.unsupportedRemote');
   expect(part('entry')).toBeNull();
+});
+
+it('offers the enable action on a local surface whose switch is off and asks the page for the dialog', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...row, tier: 'off', availability: 'available',
+    controlFault: null, degraded: false, bindingReviewRequired: false, migration: null }] }));
+  await render();
+  const action = part('enable') as HTMLButtonElement;
+  expect(action.textContent).toBe('intelligence.enable.action');
+  expect(action.disabled).toBe(false);
+  expect(part('enableBlocked')).toBeNull();
+  await click(action);
+  expect(enableRequested).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the enable action disabled with its reason and hides it where the host cannot enable', async () => {
+  const off = (overrides: Record<string, unknown> = {}) => status({ scopes: [{ ...row, tier: 'off',
+    availability: 'available', controlFault: null, bindingReviewRequired: false, migration: null, ...overrides }] });
+  // A different row only paints on a fresh read, so each case mounts the section again.
+  const remount = async (value: unknown) => {
+    await act(async () => { root.render(<span />); });
+    mocks.status.mockResolvedValue(value);
+    await render();
+  };
+  await remount(off({ availability: 'model_ref_unresolved' }));
+  const blocked = part('enable') as HTMLButtonElement;
+  expect(blocked.disabled).toBe(true);
+  expect(part('enableBlocked')?.textContent)
+    .toBe('intelligence.enable.unavailable(intelligence.availability.model_ref_unresolved)');
+  await click(blocked);
+  expect(enableRequested).not.toHaveBeenCalled();
+
+  // A control fault explains itself with its own stable code.
+  await remount(off({ controlFault: 'control_record_corrupt' }));
+  expect((part('enable') as HTMLButtonElement).disabled).toBe(true);
+  expect(part('enableBlocked')?.textContent).toBe('intelligence.enable.unavailable(control_record_corrupt)');
+
+  // A tier that is not `off` has nothing to switch on.
+  await remount(status({ scopes: [{ ...row, tier: 'intelligent' }] }));
+  expect(part('enable')).toBeNull();
+  expect(part('enableBlocked')).toBeNull();
+
+  // A peer surface never offers the local-only commands behind this action.
+  await act(async () => { root.render(<span />); });
+  await act(async () => { activateSurface('peer:second'); });
+  mocks.status.mockResolvedValue(off());
+  await render();
+  expect(part('enable')).toBeNull();
+  expect(part('enableBlocked')).toBeNull();
+});
+
+it('repeats the partition-pending outcome and re-reads when the page reports a confirmed enable', async () => {
+  await render(true, { partitionPending: true });
+  expect(part('partitionPending')?.textContent).toBe('intelligence.enable.partitionPending');
+  expect(mocks.status).toHaveBeenCalledTimes(1);
+  // The page bumps the token after a confirmed enable, so the card reads the host again
+  // instead of deriving a tier of its own from the report.
+  await render(true, { reloadToken: 1, partitionPending: true });
+  expect(mocks.status).toHaveBeenCalledTimes(2);
+  expect(part('partitionPending')?.textContent).toBe('intelligence.enable.partitionPending');
+  await render(true, { reloadToken: 1 });
+  expect(part('partitionPending')).toBeNull();
+});
+
+// The two switch actions are one slot: the tier decides which of them the header carries,
+// and a Peer surface carries neither because every command behind them is local-only.
+it('offers only the switch action the row tier asks for, and neither on a peer surface', async () => {
+  const remount = async (value: unknown) => {
+    await act(async () => { root.render(<span />); });
+    mocks.status.mockResolvedValue(value);
+    await render();
+  };
+  await remount(status({ scopes: [switchable] }));
+  expect((part('disable') as HTMLButtonElement).textContent).toBe('intelligence.disable.action');
+  expect((part('disable') as HTMLButtonElement).disabled).toBe(false);
+  expect(part('enable')).toBeNull();
+
+  await remount(status({ scopes: [{ ...switchable, tier: 'off' }] }));
+  expect((part('enable') as HTMLButtonElement).textContent).toBe('intelligence.enable.action');
+  expect(part('disable')).toBeNull();
+
+  await act(async () => { root.render(<span />); });
+  await act(async () => { activateSurface('peer:second'); });
+  mocks.status.mockResolvedValue(status({ scopes: [switchable] }));
+  await render();
+  expect(part('enable')).toBeNull();
+  expect(part('disable')).toBeNull();
+});
+
+it('keeps the OFF action disabled with its reason when the row cannot be switched off', async () => {
+  const remount = async (value: unknown) => {
+    await act(async () => { root.render(<span />); });
+    mocks.status.mockResolvedValue(value);
+    await render();
+  };
+  // A control fault says why with its own stable code.
+  await remount(status({ scopes: [{ ...switchable, controlFault: 'control_record_corrupt' }] }));
+  expect((part('disable') as HTMLButtonElement).disabled).toBe(true);
+  expect(part('disableBlocked')?.textContent).toBe('intelligence.disable.unavailable(control_record_corrupt)');
+  await click(part('disable'));
+  expect(mocks.confirm).not.toHaveBeenCalled();
+  expect(mocks.disable).not.toHaveBeenCalled();
+
+  // Without a generation this card never read, the host would compare a value that does
+  // not exist, so the action says that instead of guessing one.
+  await remount(status({ scopes: [{ ...switchable, generation: null }] }));
+  expect((part('disable') as HTMLButtonElement).disabled).toBe(true);
+  expect(part('disableBlocked')?.textContent)
+    .toBe('intelligence.disable.unavailable(intelligence.disable.generationUnknown)');
+  expect(part('enableBlocked')).toBeNull();
+});
+
+it('confirms the OFF, sends the generation the row holds and re-reads the state it left', async () => {
+  mocks.status.mockResolvedValueOnce(status({ scopes: [switchable] }));
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'off' }] }));
+  mocks.listEntries.mockResolvedValue([entry()]);
+  await render();
+  expect((part('disable') as HTMLButtonElement).disabled).toBe(false);
+  await click(part('disable'));
+  expect(mocks.confirm).toHaveBeenCalledTimes(1);
+  expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
+    title: 'intelligence.disable.confirmTitle', message: 'intelligence.disable.confirmMessage',
+    type: 'warning', confirmDanger: true, confirmText: 'intelligence.disable.confirm',
+  }));
+  expect(mocks.disable).toHaveBeenCalledExactlyOnceWith('project-a', 5);
+  // The card reads the host again instead of deriving off from the report.
+  expect(mocks.status).toHaveBeenCalledTimes(2);
+  expect(part('tier')?.textContent).toBe('intelligence.tier.off');
+  expect(part('disableNotice')?.getAttribute('data-disable-notice')).toBe('disabled');
+  expect(part('disableNotice')?.textContent).toBe('intelligence.disable.notice.disabled');
+  // An off tier is the one state that offers Enable, so the switch reads as switched.
+  expect(part('enable')).not.toBeNull();
+  expect(part('disable')).toBeNull();
+  // The entry list is not refetched: the switch moved, the entries did not.
+  expect(mocks.listEntries).toHaveBeenCalledTimes(1);
+});
+
+it('sends no OFF when the confirmation is dismissed', async () => {
+  mocks.confirm.mockResolvedValue(false);
+  mocks.status.mockResolvedValue(status({ scopes: [switchable] }));
+  await render();
+  await click(part('disable'));
+  expect(mocks.confirm).toHaveBeenCalledTimes(1);
+  expect(mocks.disable).not.toHaveBeenCalled();
+  expect(mocks.status).toHaveBeenCalledTimes(1);
+  expect(part('disable')?.hasAttribute('disabled')).toBe(false);
+  expect(part('disableNotice')).toBeNull();
+  expect(part('tier')?.textContent).toBe('intelligence.tier.intelligent');
+});
+
+it('reads the record again and says it changed when the generation moved', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [switchable] }));
+  mocks.disable.mockRejectedValue({ code: 'stale_generation', detail: null });
+  mocks.listEntries.mockResolvedValue([entry()]);
+  await render();
+  await click(part('disable'));
+  expect(mocks.disable).toHaveBeenCalledExactlyOnceWith('project-a', 5);
+  expect(mocks.status).toHaveBeenCalledTimes(2);
+  expect(part('disableNotice')?.getAttribute('data-disable-notice')).toBe('changed');
+  expect(part('disableNotice')?.textContent).toBe('intelligence.disable.notice.changed');
+  // A moved record is not a failure of the workspace: the card still paints its state.
+  expect(part('unavailableReason')).toBeNull();
+  expect(part('tier')).not.toBeNull();
+  expect(part('enable')).toBeNull();
+  // The re-read is quiet, so the entry list it did not change is not read again.
+  expect(mocks.listEntries).toHaveBeenCalledTimes(1);
+  expect(all('entry')).toHaveLength(1);
+});
+
+// `stopping` is the host's own answer to a write that reaches it mid-drain; `host_closed`
+// is the desktop command's answer once no host is held. Both mean the same thing here.
+it.each([
+  ['stopping', null],
+  ['host_closed', 'drain_timed_out'],
+])('answers a stopping host (%s) with the localized line and no raw code', async (code, detail) => {
+  mocks.status.mockResolvedValue(status({ scopes: [switchable] }));
+  mocks.disable.mockRejectedValue({ code, detail });
+  await render();
+  await click(part('disable'));
+  const notice = part('disableNotice');
+  expect(notice?.getAttribute('data-disable-notice')).toBe('hostStopping');
+  expect(notice?.textContent).toBe('intelligence.disable.notice.hostStopping');
+  expect(notice?.textContent).not.toContain(code);
+  if (detail) expect(notice?.textContent).not.toContain(detail);
+  // A draining host is not a workspace failure: no failure rendering, and no immediate
+  // re-read either, because the next read hides the section on its own.
+  expect(part('unavailableReason')).toBeNull();
+  expect(part('tier')).not.toBeNull();
+  expect(mocks.status).toHaveBeenCalledTimes(1);
+  // The line survives until a read succeeds.
+  await render(true, { reloadToken: 1 });
+  expect(mocks.status).toHaveBeenCalledTimes(2);
+  expect(part('disableNotice')).toBeNull();
+  expect(part('tier')).not.toBeNull();
+});
+
+it('says once that the host is still releasing the workspace, without polling', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [] }));
+  mocks.scopeStatus.mockResolvedValue(switchable);
+  await render();
+  expect(mocks.status).toHaveBeenCalledTimes(1);
+  expect(mocks.scopeStatus).toHaveBeenCalledTimes(1);
+  await click(part('disable'));
+  expect(mocks.disable).toHaveBeenCalledExactlyOnceWith('project-a', 5);
+  // Exactly one re-read: the notice is derived from that answer, never from a timer.
+  expect(mocks.status).toHaveBeenCalledTimes(2);
+  expect(mocks.scopeStatus).toHaveBeenCalledTimes(2);
+  expect(part('disableNotice')?.getAttribute('data-disable-notice')).toBe('stillStopping');
+  expect(part('disableNotice')?.textContent).toBe('intelligence.disable.notice.stillStopping');
+  await flush();
+  await flush();
+  expect(mocks.status).toHaveBeenCalledTimes(2);
+  expect(mocks.scopeStatus).toHaveBeenCalledTimes(2);
+  expect(part('disableNotice')?.getAttribute('data-disable-notice')).toBe('stillStopping');
+});
+
+it('drops the releasing line once the host finally reads off', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [] }));
+  mocks.scopeStatus.mockResolvedValue(switchable);
+  await render();
+  await click(part('disable'));
+  expect(part('disableNotice')?.getAttribute('data-disable-notice')).toBe('stillStopping');
+  // The host finishes releasing the scope, and the next read of this card sees off. The
+  // line described a moment that is over, so it must not sit beside the Enable action.
+  mocks.scopeStatus.mockResolvedValue({ ...switchable, tier: 'off' });
+  await render(true, { reloadToken: 1 });
+  expect(part('tier')?.textContent).toBe('intelligence.tier.off');
+  expect(part('enable')).not.toBeNull();
+  expect(part('disableNotice')).toBeNull();
+});
+
+it('drops the partition-pending line once the switch reads off', async () => {
+  // The page keeps the flag until the next enable, so the tier is what decides.
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'off' }] }));
+  await render(true, { partitionPending: true });
+  expect(part('partitionPending')).toBeNull();
+  expect(part('enable')).not.toBeNull();
+
+  mocks.status.mockResolvedValue(status({ scopes: [switchable] }));
+  await render(true, { partitionPending: true, reloadToken: 1 });
+  expect(part('partitionPending')?.textContent).toBe('intelligence.enable.partitionPending');
+});
+
+it('keeps the accepted OFF out of the notice line when its re-read fails, and retries', async () => {
+  mocks.status.mockResolvedValueOnce(status({ scopes: [switchable] }));
+  mocks.status.mockResolvedValue(status({ scopes: [] }));
+  mocks.scopeStatus.mockRejectedValueOnce({ code: 'REQUEST_TIMEOUT', message: 'Request timeout' });
+  await render();
+  expect(mocks.scopeStatus).not.toHaveBeenCalled();
+  await click(part('disable'));
+  expect(mocks.scopeStatus).toHaveBeenCalledTimes(1);
+  // A failed confirmation read is a failure of that read, never a "still releasing" claim.
+  expect(part('disableNotice')).toBeNull();
+  expect(container.querySelector('[role="alert"]')?.textContent)
+    .toContain('intelligence.unavailable(REQUEST_TIMEOUT)');
+  expect(part('unavailableReason')).not.toBeNull();
+  // The retry reads again, and that answer is what paints the switched-off card.
+  mocks.scopeStatus.mockResolvedValue({ ...switchable, tier: 'off' });
+  await click(container.querySelector('[role="alert"] button'));
+  expect(part('unavailableReason')).toBeNull();
+  expect(part('tier')?.textContent).toBe('intelligence.tier.off');
+  expect(part('enable')).not.toBeNull();
+  expect(part('disableNotice')?.getAttribute('data-disable-notice')).not.toBe('stillStopping');
+});
+
+it('sends no OFF when the tab is deactivated while the confirmation is open', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [switchable] }));
+  let release!: (value: boolean) => void;
+  mocks.confirm.mockReturnValue(new Promise<boolean>(resolve => { release = resolve; }));
+  await render();
+  await act(async () => { (part('disable') as HTMLElement).click(); });
+  // The tab leaves before the user answers, so the confirmation that comes back late
+  // belongs to a card that may not write any more.
+  await render(false);
+  await act(async () => { release(true); });
+  await flush();
+  expect(mocks.confirm).toHaveBeenCalledTimes(1);
+  expect(mocks.disable).not.toHaveBeenCalled();
+  expect(mocks.status).toHaveBeenCalledTimes(1);
+});
+
+it('does not leave the OFF action loading when the tab leaves during the write', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [switchable] }));
+  let finish!: (value: unknown) => void;
+  mocks.disable.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  await render();
+  await act(async () => { (part('disable') as HTMLElement).click(); });
+  // While the write is in flight the action reports itself busy and refuses a second one.
+  const busy = part('disable') as HTMLButtonElement;
+  expect(busy.getAttribute('data-loading')).toBe('true');
+  expect(busy.getAttribute('aria-busy')).toBe('true');
+  expect(busy.disabled).toBe(true);
+  await render(false);
+  await act(async () => { finish({ generation: 6, changed: true }); });
+  await flush();
+  expect(mocks.disable).toHaveBeenCalledTimes(1);
+  // Reactivating must not inherit a spinner from a write whose card is gone.
+  await render(true);
+  const idle = part('disable') as HTMLButtonElement;
+  expect(idle.getAttribute('data-loading')).toBe('false');
+  expect(idle.getAttribute('aria-busy')).toBeNull();
+  expect(idle.disabled).toBe(false);
+  expect(part('disableNotice')).toBeNull();
+});
+
+it('sends exactly one OFF when the action is clicked twice while it is in flight', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [switchable] }));
+  let release!: (value: boolean) => void;
+  mocks.confirm.mockReturnValue(new Promise<boolean>(resolve => { release = resolve; }));
+  await render();
+  const action = part('disable') as HTMLElement;
+  await act(async () => { action.click(); action.click(); });
+  await act(async () => { release(true); });
+  await flush();
+  expect(mocks.confirm).toHaveBeenCalledTimes(1);
+  expect(mocks.disable).toHaveBeenCalledTimes(1);
+  expect(mocks.status).toHaveBeenCalledTimes(2);
+});
+
+it('reports any other OFF refusal with the localized reason and its technical details', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [switchable] }));
+  mocks.disable.mockRejectedValue({ code: 'control_record_missing', detail: null });
+  await render();
+  await click(part('disable'));
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain('intelligence.unavailable(control_record_missing)');
+  expect(part('tier')).toBeNull();
+  expect(part('disableNotice')).toBeNull();
 });

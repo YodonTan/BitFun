@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   workspaces: new Map(), active: null as unknown, load: vi.fn(), openFile: vi.fn(), browse: vi.fn(),
   activate: vi.fn(), refresh: vi.fn(), agentDialog: vi.fn(), skillDialog: vi.fn(),
   grants: vi.fn(), rules: vi.fn(), iconDialog: vi.fn(), directoryDialog: vi.fn(), jobsDialog: vi.fn(),
+  intelligenceSection: vi.fn(), intelligenceEnableDialog: vi.fn(),
 }));
 vi.mock('@/infrastructure/i18n', () => ({
   useI18n: () => ({ t: (key: string) => key, formatNumber: String, formatDate: String }),
@@ -27,10 +28,27 @@ vi.mock('@/infrastructure/api/service-api/PermissionAPI', () => ({ permissionAPI
 } }));
 vi.mock('./useProjectResources', () => ({ useProjectResources: mocks.load }));
 vi.mock('./ProjectDefaultsSection', () => ({ ProjectDefaultsSection: () => <section data-openbitfun-part="defaults" aria-label="defaults.title" /> }));
-vi.mock('./WorkspaceIntelligenceSection', () => ({ WorkspaceIntelligenceSection: () => <section className="project-resources__section"
-  data-openbitfun-part="intelligence" aria-label="intelligence.title">
-  <div className="project-resources__section-header"><h2>intelligence.title</h2></div>
-</section> }));
+vi.mock('./WorkspaceIntelligenceSection', () => ({ WorkspaceIntelligenceSection: (props: {
+  onEnableRequested: () => void; reloadToken: number; partitionPending: boolean;
+}) => {
+  mocks.intelligenceSection(props);
+  return <section className="project-resources__section"
+    data-openbitfun-part="intelligence" aria-label="intelligence.title">
+    <div className="project-resources__section-header"><h2>intelligence.title</h2></div>
+    <button onClick={props.onEnableRequested}>intelligence.enable.action</button>
+  </section>;
+} }));
+vi.mock('./WorkspaceIntelligenceEnableDialog', () => ({ WorkspaceIntelligenceEnableDialog: (props: {
+  workspaceId: string; workspaceName: string; onClose: () => void;
+  onEnabled: (report: { outcome: string; generation: number | null; intelligent: boolean | null }) => void;
+}) => {
+  mocks.intelligenceEnableDialog(props);
+  return <div data-testid="intelligence-enable-dialog">
+    <button onClick={props.onClose}>close-intelligence-enable</button>
+    <button onClick={() => props.onEnabled({ outcome: 'enabled_partition_pending', generation: null, intelligent: null })}>
+      report-partition-pending</button>
+  </div>;
+} }));
 vi.mock('@/shared/services/FileTabManager', () => ({ fileTabManager: { openFile: mocks.openFile } }));
 vi.mock('@/app/stores/navSceneStore', () => ({ useNavSceneStore: { getState: () => ({ openWorkspaceResources: mocks.browse, closeNavScene: vi.fn() }) } }));
 vi.mock('../agents/components/CreateAgentDialog', () => ({ default: (props: unknown) => { mocks.agentDialog(props); return <div data-testid="agent-dialog" />; } }));
@@ -57,8 +75,8 @@ const workspace: WorkspaceInfo = { id: 'a', name: 'Project A', rootPath: '/a', w
 const ready = <T,>(data: T) => ({ status: 'ready' as const, data });
 let container: HTMLDivElement;
 let root: Root;
-async function render(surfaceId = 'local', workspaceId = 'a') {
-  await act(async () => root.render(<ProjectResourcesScene sceneId={projectResourceSceneId({ surfaceId, workspaceId })} isActive />));
+async function render(surfaceId = 'local', workspaceId = 'a', isActive = true) {
+  await act(async () => root.render(<ProjectResourcesScene sceneId={projectResourceSceneId({ surfaceId, workspaceId })} isActive={isActive} />));
   await act(async () => { await vi.dynamicImportSettled(); });
 }
 async function click(label: string) {
@@ -162,6 +180,30 @@ it('starts project-scoped creation dialogs without switching the active workspac
   await click('close-directory-editor');
   await click('capabilities.createAgent');
   expect(mocks.agentDialog).toHaveBeenCalledWith(expect.objectContaining({ workspace, initialLevel: 'project' }));
+  expect(mocks.activate).not.toHaveBeenCalled();
+});
+
+it('opens the enable dialog from the intelligence section and closes it with the tab', async () => {
+  await render();
+  expect(mocks.intelligenceEnableDialog).not.toHaveBeenCalled();
+  expect(mocks.intelligenceSection).toHaveBeenLastCalledWith(expect.objectContaining({ reloadToken: 0, partitionPending: false }));
+  await click('intelligence.enable.action');
+  expect(mocks.intelligenceEnableDialog).toHaveBeenCalledWith(expect.objectContaining({
+    workspaceId: 'a', workspaceName: 'Project A', isOpen: true,
+  }));
+  expect(document.querySelector('[data-testid="intelligence-enable-dialog"]')).not.toBeNull();
+
+  // A confirmed enable hands the host's own outcome to the page: the section re-reads
+  // under a new token and repeats a pending partition instead of guessing the new tier.
+  await click('report-partition-pending');
+  expect(mocks.intelligenceSection).toHaveBeenLastCalledWith(expect.objectContaining({ reloadToken: 1, partitionPending: true }));
+  expect(document.querySelector('[data-testid="intelligence-enable-dialog"]')).toBeNull();
+
+  // Reopening and leaving the tab closes it with the page's other dialogs.
+  await click('intelligence.enable.action');
+  expect(document.querySelector('[data-testid="intelligence-enable-dialog"]')).not.toBeNull();
+  await render('local', 'a', false);
+  expect(document.querySelector('[data-testid="intelligence-enable-dialog"]')).toBeNull();
   expect(mocks.activate).not.toHaveBeenCalled();
 });
 

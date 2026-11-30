@@ -127,6 +127,17 @@
     gap: var(--openbitfun-space-2);
   }
   &__entry-delete { flex: none; }
+  &__entry-failure {
+    display: flex;
+    flex: 1 1 100%;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--openbitfun-space-1);
+    color: var(--openbitfun-color-status-danger-content);
+    font-size: var(--openbitfun-type-body-sm-font-size);
+    line-height: var(--openbitfun-type-body-sm-line-height);
+    overflow-wrap: anywhere;
+  }
 }
 
 @container project-resources (max-width: 540px) {

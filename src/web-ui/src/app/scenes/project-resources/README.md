@@ -119,11 +119,12 @@ state, the scope state and blocked stage, the raw tier and availability codes wi
 the control-fault code, the generation, and that raw refusal message stay inside a
 native technical-details disclosure with no actionable control; the control-fault
 code is also visible beside the availability column, and the section renders no
-workspace identifier. The page offers no enable, migration, model-reference or AI
-placeholder entry.
+workspace identifier. The state card itself carries no enable, disable or migration
+control; the one switch action the tier asks for lives in the section header
+(described below). The page offers no model-reference or AI placeholder entry.
 
 The state card also lists the workspace's human entries; withdrawing one is the only
-mutation the workspace-intelligence card performs. The block reads the host's entry projection once per
+mutation the entry list performs. The block reads the host's entry projection once per
 activation and renders one row per entry: the stored statement leads, the kind and
 the state follow as the localized labels this build knows, and the observation time
 uses the shared i18n date helper. Only human-authority rows travel, so a derived
@@ -140,11 +141,80 @@ code render without one. Deleting confirms first through the same anchored confi
 dialog that directory removal uses, and a dismissed confirmation writes nothing. A
 withdrawal whose stored revision or partition cursor moved while the user was
 reading lists again and says once that the entry changed, instead of retrying a
-write the user has not seen the state of; any other refusal shows the localized
-reason with retry and keeps the raw refusal text inside the technical-details
-disclosure. Both entry commands are registered local-only, so a host with no
-intelligence surface and any Peer surface list no entries and offer no delete, and
-the block never falls back to this computer's entries.
+write the user has not seen the state of. A refusal that names that one row
+(`already_terminal`, `not_found`, `not_human_entry`, `partition_unavailable`) is not a
+failure of the list: every row stays as it was and only the refused row carries an
+inline alert with its localized reason, its own delete still available for a retry,
+and the raw code with the transport text inside that row's own technical-details
+disclosure. Any other refusal — a closed workspace, a host scope code, a transport
+code, a Peer refusal — leaves no row the block can vouch for, so the block shows the
+localized reason with retry and keeps the raw refusal text inside the
+technical-details disclosure. An inline line goes away when the user retries that
+row's delete, when the list is read again, and on remount. Both entry commands are
+registered local-only, so a host with no intelligence surface and any Peer surface
+list no entries and offer no delete, and the block never falls back to this
+computer's entries.
+
+A local workspace whose switch is off adds one Enable action to the section header. The
+action is the page's only write entry point for the switch: it is hidden when the tier is
+not off and on every Peer surface, because all the commands behind it are registered
+local-only, and it is disabled with its localized reason when the row cannot be enabled
+(an availability other than `available`, or a control fault). Enabling opens a modal
+dialog that owns the whole host conversation. The dialog reads the legacy memory source
+once, shows a spinner while it does, and fences that read with the same generation
+counter, surface scope and mounted flag the card uses, so a device or workspace switch
+paints nothing. A source with nothing to migrate is confirmed through the shared anchored
+confirm dialog the directory and entry removals already use, and the decision it sends
+carries no assignment. A source with unattributed items is confirmed inside the dialog:
+the attributed rows are summarized with the shared number format, and every unattributed
+item shows its key, its legacy layer and its stable reason above one choice group.
+`Keep shared` and `Defer recall` are the two decisions this version takes, nothing is
+preselected, and `Assign to a workspace` renders disabled with a note that a later
+version provides it, because this page has no target-workspace picker. The confirm
+action stays disabled until every unattributed item has a choice, then sends one
+assignment per item in the preview's own order. The host prepares the scope before it
+confirms and no pass expires that preparation, so any close releases it best-effort
+unless the confirmation already succeeded: the close button, Escape, the overlay, and the
+unmount a tab deactivation or a project switch performs. An in-flight confirmation
+disables the close control and ignores Escape. A refused confirmation keeps the dialog
+open with the localized reason, Retry and Cancel; the transport's own refusal text stays
+inside a technical-details disclosure, and a switched device or closed workspace discards
+the answer. A host that answers `already_enabled` is accepted instead of failed: the
+record already reads on, which is what the dialog asked for, so the page receives an
+already-confirmed report and re-reads the state rather than offering a retry that could
+only fail the same way. A moved legacy source answers `source_changed`, which nothing can
+carry over: the dialog says so, reads the preview again and clears every choice. A
+confirmed enable closes the dialog, hands the host's report to the page, and the card
+reads the state the host now holds instead of deriving a tier from the report; an
+`enabled_partition_pending` outcome keeps a localized "partition is created on the next
+pass" notice beside the state. Focus, Escape and focus return come from the shared Dialog
+primitive: it records the element that had focus when it opened, traps Tab inside the
+surface, closes on Escape through the overlay coordinator, and returns focus to that
+element on close.
+
+Every other local tier carries the matching Disable action in the same header slot, and
+the two never stand together: the tier decides which one the header holds, and a Peer
+surface holds neither. Disable is disabled with its localized reason when the row carries
+a control fault or no readable generation, because the host compares the generation the
+row read and this card never invents one. It confirms first through the same anchored
+confirm dialog the enable, directory and entry flows use, and a dismissed confirmation
+writes nothing. The card does not treat its own report as the new state: an accepted OFF
+— including `changed = false`, where the record already read off — is reported as done and
+then read back, and that read decides what the card shows. An off tier offers Enable
+again. A tier the host still reports as on adds one line saying the host releases the
+workspace on its next pass; it is derived from that single read, never from a timer, and
+nothing polls behind it. The OFF re-read does not blank the card and does not read the
+entry list again, because a switched switch does not change which entries the workspace
+stores. A record that moved while the user was confirming answers `stale_generation`: the
+card reads the state again and says once that it changed instead of re-sending a write the
+user has not seen. A host that is stopping or already closed (`stopping`, the host's own
+answer to a write mid-drain; `host_closed`, `host_skipped`, the desktop command's answers
+once no host is held; `host_draining` only appears in the status projection and is treated
+the same) is not a workspace failure — nothing was written, one line
+says the host is stopping, and the next successful status read is what clears it, since
+that same read hides the section once the drain reaches it. Every other refusal keeps the
+section's failure rendering with its localized reason, retry, and the transport text
+inside the technical-details disclosure.
 
 Scheduled tasks follow directories and use the same split layout, with total and
 enabled/paused counts. Their summary and full list both target workspace-owned jobs.
@@ -204,7 +274,8 @@ pnpm run i18n:audit
 
 The fixtures exercise explicit project ownership, simulated SSH and Peer scoping,
 old/unsupported host errors, refused intelligence reads, stale response isolation,
-workspace intelligence command payloads, and the entry list and withdrawal
-requests. They do not establish
-live remote-workspace, Remote Control, Peer Device or Detached Dispatch behavior,
-or native visual fidelity. Browser control is not required for verification.
+workspace intelligence command payloads, the entry list and its per-entry and block-level
+refusal rendering, the enable dialog's preview, decisions and refusals, and the OFF
+action with its confirmation, its generation fence, its re-read and its notices. They do
+not establish live remote-workspace, Remote Control, Peer Device or Detached Dispatch
+behavior, or native visual fidelity. Browser control is not required for verification.

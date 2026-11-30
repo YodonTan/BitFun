@@ -34,6 +34,8 @@ const PermissionsPanel = lazyWithRecovery(() => import('@/app/components/NavPane
 const ScheduledJobsModal = lazyWithRecovery(() => import('@/app/components/scheduled-jobs/ScheduledJobsModal'));
 const CreateAgentDialog = lazyWithRecovery(() => import('../agents/components/CreateAgentDialog'));
 const AddSkillDialog = lazyWithRecovery(() => import('../skills/components/AddSkillDialog').then(module => ({ default: module.StandaloneAddSkillDialog })));
+const WorkspaceIntelligenceEnableDialog = lazyWithRecovery(() => import('./WorkspaceIntelligenceEnableDialog')
+  .then(module => ({ default: module.WorkspaceIntelligenceEnableDialog })));
 
 export default function ProjectResourcesScene({ sceneId, isActive }: { sceneId: string; isActive: boolean }) {
   const { t } = useI18n('scenes/project-resources');
@@ -59,7 +61,13 @@ function ProjectResourcesContent({ workspace, scope, isActive }: { workspace: Wo
   const directoryActions = useProjectDirectoryActions(workspace, scope, isActive);
   const remote = isRemoteWorkspace(workspace);
   const fileAccess = !remote || Boolean(workspace.connectionId);
-  const [dialog, setDialog] = useState<'icon' | 'directories' | 'addDirectory' | 'jobs' | 'addJob' | 'agent' | 'skill' | null>(null);
+  const [dialog, setDialog] = useState<'icon' | 'directories' | 'addDirectory' | 'jobs' | 'addJob' | 'agent' | 'skill'
+    | 'intelligenceEnable' | null>(null);
+  // A confirmed enable is the only workspace-intelligence write on this page, so the
+  // section re-reads under a new token and repeats the host's own outcome until the
+  // tab closes instead of guessing the new state from the report.
+  const [intelligenceReload, setIntelligenceReload] = useState(0);
+  const [intelligencePartitionPending, setIntelligencePartitionPending] = useState(false);
   const [detail, setDetail] = useState<ResourceDetail | null>(null);
   const [capabilityList, setCapabilityList] = useState<'agents' | 'skills' | null>(null);
   const jobsSectionRef = useRef<HTMLElement>(null);
@@ -170,7 +178,9 @@ function ProjectResourcesContent({ workspace, scope, isActive }: { workspace: Wo
           </Suspense>
         </section>
 
-        <WorkspaceIntelligenceSection workspace={workspace} scope={scope} isActive={isActive} />
+        <WorkspaceIntelligenceSection workspace={workspace} scope={scope} isActive={isActive}
+          onEnableRequested={() => { if (current() && isActive) setDialog('intelligenceEnable'); }}
+          reloadToken={intelligenceReload} partitionPending={intelligencePartitionPending} />
 
         <section className="project-resources__section" aria-label={t('capabilities.title')} data-openbitfun-scene="project-resources" data-openbitfun-part="capabilities">
           <ProjectResourceSectionHeader title={t('capabilities.title')} />
@@ -223,6 +233,13 @@ function ProjectResourcesContent({ workspace, scope, isActive }: { workspace: Wo
         listPresentation="table" listTargetKind="workspace" initialCreate={dialog === 'addJob'} />}
       {isActive && dialog === 'agent' && <CreateAgentDialog workspace={workspace} initialLevel="project" onClose={closeDialog} onCreated={data.refresh} />}
       {isActive && dialog === 'skill' && <AddSkillDialog workspace={workspace} initialLevel="project" open onOpenChange={open => { if (!open) closeDialog(); }} onAdded={data.refresh} />}
+      {isActive && dialog === 'intelligenceEnable' && <WorkspaceIntelligenceEnableDialog workspaceId={workspace.id}
+        workspaceName={workspace.name} isOpen onClose={() => setDialog(null)}
+        onEnabled={report => {
+          setDialog(null);
+          setIntelligencePartitionPending(report.outcome === 'enabled_partition_pending');
+          setIntelligenceReload(token => token + 1);
+        }} />}
     </Suspense>
     {isActive && capabilityList && <Dialog open onOpenChange={open => { if (!open) setCapabilityList(null); }} size="md">
       <DialogHeader><DialogHeading><DialogTitle>{t(capabilityList === 'agents' ? 'capabilities.agents' : 'capabilities.skills')}</DialogTitle></DialogHeading><DialogClose /></DialogHeader>

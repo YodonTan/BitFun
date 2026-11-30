@@ -1,0 +1,93 @@
+.project-intelligence-enable {
+  &__body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--openbitfun-space-4);
+  }
+  &__load {
+    display: flex;
+    align-items: center;
+    gap: var(--openbitfun-space-3);
+    color: var(--openbitfun-color-content-secondary);
+  }
+  &__summary,
+  &__hint {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  &__hint {
+    color: var(--openbitfun-color-content-secondary);
+    font-size: var(--openbitfun-type-body-sm-font-size);
+    line-height: var(--openbitfun-type-body-sm-line-height);
+  }
+  &__rows {
+    display: flex;
+    flex-direction: column;
+    gap: var(--openbitfun-space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  &__row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--openbitfun-space-2);
+    padding: var(--openbitfun-space-3) var(--openbitfun-space-4);
+    border: var(--openbitfun-border-width-default) solid var(--openbitfun-color-border-subtle);
+    border-radius: var(--openbitfun-radius-lg);
+    min-inline-size: 0;
+  }
+  &__row-head {
+    display: flex;
+    flex-direction: column;
+    gap: var(--openbitfun-space-1);
+    min-inline-size: 0;
+  }
+  &__row-key {
+    color: var(--openbitfun-color-content-primary);
+    font-size: var(--openbitfun-type-body-sm-font-size);
+    line-height: var(--openbitfun-type-body-sm-line-height);
+    overflow-wrap: anywhere;
+  }
+  &__row-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--openbitfun-space-2);
+  }
+  &__row-reason {
+    color: var(--openbitfun-color-content-secondary);
+    font-size: var(--openbitfun-type-body-sm-font-size);
+    line-height: var(--openbitfun-type-body-sm-line-height);
+  }
+  &__choices {
+    display: flex;
+    flex-direction: column;
+    gap: var(--openbitfun-space-2);
+  }
+  &__details {
+    inline-size: 100%;
+    color: var(--openbitfun-color-content-secondary);
+    font-size: var(--openbitfun-type-body-sm-font-size);
+    line-height: var(--openbitfun-type-body-sm-line-height);
+
+    summary {
+      cursor: pointer;
+      border-radius: var(--openbitfun-radius-base);
+      &:focus-visible {
+        outline: var(--openbitfun-focus-width) solid var(--openbitfun-color-focus-ring);
+        outline-offset: var(--openbitfun-focus-offset);
+      }
+    }
+    &[open] summary { margin-block-end: var(--openbitfun-space-2); }
+  }
+  &__facts {
+    display: grid;
+    gap: var(--openbitfun-space-1);
+    margin: 0;
+    overflow-wrap: anywhere;
+    > div { display: flex; flex-wrap: wrap; gap: var(--openbitfun-space-2); }
+    dt { color: var(--openbitfun-color-content-muted); }
+    dd { margin: 0; }
+  }
+}
