@@ -4,7 +4,8 @@ Open **Project resources** from the `Settings2` action beside a project's More m
 **Open directory** is available inside the More menu. The page uses the Home
 content frame and design-system cards, buttons, typography and colors. It contains
 project defaults, directory management, workspace-targeted schedules,
-inline project permissions, and project agents and skills, in that order. It does not claim that a
+inline project permissions, workspace intelligence state, and project agents and
+skills, in that order. It does not claim that a
 discovered capability was loaded by a specific conversation. The page does not list
 project instruction documents or read the project root for them.
 
@@ -99,6 +100,28 @@ edited, reordered, discarded and explicitly saved through the existing APIs. Clo
 the list or reactivating the tab preserves drafts; changing project or device isolates
 them. Unavailable hosts show retryable errors.
 
+Workspace intelligence follows the permission section and is read-only. One host
+status read selects the browsed workspace's row, and a workspace the host did not
+enumerate is read through its single-workspace projection instead. The card keeps
+the tier and the availability in two columns, so "off" is never confused with "not
+usable yet"; it adds a degraded marker, the stable control-fault code, the stored
+migration counts in the shared number format, and a binding-review state that this
+page only displays. A host that reports no intelligence surface renders no section
+at all, because a missing capability is not an error. A refused or failed read — a
+Peer host that keeps this command, a closing host — shows the refusing reason in
+place of this computer's state, with retry, and never falls back to another
+workspace. A command the connected device keeps shows the localized unsupported
+copy; a host-side failure shows the localized unavailable copy with its stable
+code. The transport's own refusal text is never inlined into either copy. The
+section refreshes when the tab becomes active, adds no polling, drops a late read
+after a device or connection switch, and reuses the page's loading copy. The host
+state, the scope state and blocked stage, the raw tier and availability codes with
+the control-fault code, the generation, and that raw refusal message stay inside a
+native technical-details disclosure with no actionable control; the control-fault
+code is also visible beside the availability column, and the section renders no
+workspace identifier. The page offers no enable, migration, model-reference or AI
+placeholder entry.
+
 Scheduled tasks follow directories and use the same split layout, with total and
 enabled/paused counts. Their summary and full list both target workspace-owned jobs.
 The task preview reserves the same three-row minimum height in empty, loading,
@@ -150,12 +173,13 @@ independently of the page. Dialogs use the existing shared orchestration.
 ## Verification
 
 ```bash
-pnpm --dir src/web-ui run test:run src/app/scenes/project-resources src/app/components/NavPanel/sections/workspaces/WorkspaceProjectPermissionsPanel.test.tsx src/app/components/scheduled-jobs/ScheduledJobsView.table.test.tsx src/app/components/scheduled-jobs/scheduledJobDraft.test.ts
+pnpm --dir src/web-ui run test:run src/app/scenes/project-resources src/infrastructure/api/service-api/WorkspaceIntelligenceAPI.test.ts src/app/components/NavPanel/sections/workspaces/WorkspaceProjectPermissionsPanel.test.tsx src/app/components/scheduled-jobs/ScheduledJobsView.table.test.tsx src/app/components/scheduled-jobs/scheduledJobDraft.test.ts
 pnpm run check:web
 pnpm run i18n:audit
 ```
 
 The fixtures exercise explicit project ownership, simulated SSH and Peer scoping,
-old/unsupported host errors, and stale response isolation. They do not establish
+old/unsupported host errors, refused intelligence reads, stale response isolation,
+and workspace intelligence command payloads. They do not establish
 live remote-workspace, Remote Control, Peer Device or Detached Dispatch behavior,
 or native visual fidelity. Browser control is not required for verification.

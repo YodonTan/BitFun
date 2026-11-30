@@ -2,6 +2,34 @@
   "title": "Project resources",
   "unavailable": "This project is closed or belongs to another device. Open its resources from the project menu.",
   "permissions": "Tool and command permissions",
+  "intelligence": {
+    "title": "Workspace intelligence",
+    "tierLabel": "Tier",
+    "availabilityLabel": "Availability",
+    "tier": {
+      "off": "Off",
+      "baseline": "Baseline",
+      "intelligent": "Intelligent"
+    },
+    "availability": {
+      "available": "Available",
+      "model_ref_unresolved": "Model reference unresolved",
+      "control_unreadable": "Settings unreadable"
+    },
+    "degraded": "Degraded",
+    "bindingReviewRequired": "Execution binding needs review",
+    "migration": {
+      "summary": "Migrated: {{keepShared}} shared · {{assignTo}} assigned · {{deferRecall}} deferred"
+    },
+    "unavailable": "Workspace intelligence is unavailable on this host: {{reason}}",
+    "unsupportedRemote": "The connected device does not support workspace intelligence",
+    "refusalMessage": "Refusal message",
+    "technicalDetails": "Technical details",
+    "hostState": "Host state",
+    "scopeHostState": "Workspace state",
+    "scopeBlock": "Blocked at",
+    "generation": "Generation"
+  },
   "localDevice": "This device",
   "peerDevice": "Connected device",
   "actionFailed": "Unable to complete this action. Please try again.",

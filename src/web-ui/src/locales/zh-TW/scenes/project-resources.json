@@ -2,6 +2,34 @@
   "title": "專案資源",
   "unavailable": "專案已關閉或屬於其他裝置，請從對應專案的更多選單重新開啟。",
   "permissions": "工具與命令權限",
+  "intelligence": {
+    "title": "工作區智慧化",
+    "tierLabel": "級別",
+    "availabilityLabel": "可用狀態",
+    "tier": {
+      "off": "關閉",
+      "baseline": "基線",
+      "intelligent": "智慧"
+    },
+    "availability": {
+      "available": "可正常運作",
+      "model_ref_unresolved": "模型參照未解析",
+      "control_unreadable": "設定無法讀取"
+    },
+    "degraded": "已降級",
+    "bindingReviewRequired": "執行綁定待複核",
+    "migration": {
+      "summary": "已移轉：共享 {{keepShared}} · 指定 {{assignTo}} · 暫不召回 {{deferRecall}}"
+    },
+    "unavailable": "此主機暫不提供工作區智慧化：{{reason}}",
+    "unsupportedRemote": "目前裝置連線不支援工作區智慧化",
+    "refusalMessage": "拒絕原因",
+    "technicalDetails": "技術詳情",
+    "hostState": "主機狀態",
+    "scopeHostState": "工作區狀態",
+    "scopeBlock": "阻塞環節",
+    "generation": "控制代號"
+  },
   "localDevice": "此裝置",
   "peerDevice": "已連線裝置",
   "actionFailed": "操作未完成，請重試。",

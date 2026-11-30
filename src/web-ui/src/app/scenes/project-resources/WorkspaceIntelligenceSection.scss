@@ -1,0 +1,81 @@
+.project-intelligence {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--openbitfun-layout-card-gap-md);
+  padding: var(--openbitfun-space-6);
+  color: var(--openbitfun-color-content-primary);
+
+  &__columns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--openbitfun-space-6);
+    inline-size: 100%;
+  }
+  &__column {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-inline-size: 0;
+    gap: var(--openbitfun-space-2);
+  }
+  &__label {
+    color: var(--openbitfun-color-content-secondary);
+    font-size: var(--openbitfun-type-body-sm-font-size);
+    line-height: var(--openbitfun-type-body-sm-line-height);
+  }
+  &__value {
+    font-size: var(--openbitfun-type-heading-card-font-size);
+    font-weight: var(--openbitfun-type-heading-card-font-weight);
+    overflow-wrap: anywhere;
+  }
+  &__code {
+    color: var(--openbitfun-color-content-secondary);
+    font-size: var(--openbitfun-type-body-xs-font-size);
+    line-height: var(--openbitfun-type-body-xs-line-height);
+    overflow-wrap: anywhere;
+  }
+  &__statuses {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--openbitfun-space-2);
+  }
+  &__status {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--openbitfun-space-2);
+    margin: 0;
+    color: var(--openbitfun-color-content-secondary);
+  }
+  &__details {
+    inline-size: 100%;
+    color: var(--openbitfun-color-content-secondary);
+    font-size: var(--openbitfun-type-body-sm-font-size);
+    line-height: var(--openbitfun-type-body-sm-line-height);
+
+    summary {
+      cursor: pointer;
+      border-radius: var(--openbitfun-radius-base);
+      &:focus-visible {
+        outline: var(--openbitfun-focus-width) solid var(--openbitfun-color-focus-ring);
+        outline-offset: var(--openbitfun-focus-offset);
+      }
+    }
+    &[open] summary { margin-block-end: var(--openbitfun-space-2); }
+  }
+  &__facts {
+    display: grid;
+    gap: var(--openbitfun-space-1);
+    margin: 0;
+    overflow-wrap: anywhere;
+    > div { display: flex; flex-wrap: wrap; gap: var(--openbitfun-space-2); }
+    dt { color: var(--openbitfun-color-content-muted); }
+    dd { margin: 0; }
+  }
+}
+
+@container project-resources (max-width: 540px) {
+  .project-intelligence__columns { grid-template-columns: minmax(0, 1fr); }
+}

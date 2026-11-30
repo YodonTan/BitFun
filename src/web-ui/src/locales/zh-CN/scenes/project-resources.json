@@ -2,6 +2,34 @@
   "title": "项目资源",
   "unavailable": "项目已关闭或属于其他设备，请从对应项目的更多菜单重新打开。",
   "permissions": "工具与命令权限",
+  "intelligence": {
+    "title": "工作区智能化",
+    "tierLabel": "档位",
+    "availabilityLabel": "可用情况",
+    "tier": {
+      "off": "关闭",
+      "baseline": "基线",
+      "intelligent": "智能"
+    },
+    "availability": {
+      "available": "可正常使用",
+      "model_ref_unresolved": "模型引用未解析",
+      "control_unreadable": "配置无法读取"
+    },
+    "degraded": "已降级",
+    "bindingReviewRequired": "执行绑定待复核",
+    "migration": {
+      "summary": "已迁移：共享 {{keepShared}} · 指定 {{assignTo}} · 暂不召回 {{deferRecall}}"
+    },
+    "unavailable": "此主机暂不提供工作区智能化：{{reason}}",
+    "unsupportedRemote": "当前设备连接不支持工作区智能化",
+    "refusalMessage": "拒绝原因",
+    "technicalDetails": "技术详情",
+    "hostState": "主机状态",
+    "scopeHostState": "工作区状态",
+    "scopeBlock": "阻塞环节",
+    "generation": "控制代次"
+  },
   "localDevice": "此设备",
   "peerDevice": "已连接设备",
   "actionFailed": "操作未完成，请重试。",

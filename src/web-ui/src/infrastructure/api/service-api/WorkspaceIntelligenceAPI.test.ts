@@ -1,0 +1,138 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntelligenceRefusalKind }
+  from './WorkspaceIntelligenceAPI';
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('./ApiClient', () => ({ api: { invoke } }));
+
+const decision = {
+  idempotencyKey: 'decision-1',
+  decidedAtUnixMs: 1_700_000_000_000,
+  source: {
+    rowCount: 2,
+    rowsDigest: 'digest',
+    schemaShape: 'shape',
+    derivedTreeHash: 'derived',
+    notesTreeHash: 'notes',
+    dbPresent: true,
+  },
+  assignments: [
+    { kind: 'keep_shared' as const, key: 'row-1', workspace: null },
+    { kind: 'assign_to' as const, key: 'row-2', workspace: 'workspace-b' },
+  ],
+};
+
+describe('workspace intelligence command boundary', () => {
+  beforeEach(() => { invoke.mockReset(); invoke.mockResolvedValue(undefined); });
+
+  it('probes the host status without a request payload', async () => {
+    await workspaceIntelligenceAPI.getStatus();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('workspace_intelligence_get_status', {});
+  });
+
+  it('reads one workspace scope by catalogue id', async () => {
+    await workspaceIntelligenceAPI.getScopeStatus('workspace-a');
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('workspace_intelligence_get_scope_status', {
+      request: { workspaceId: 'workspace-a' },
+    });
+  });
+
+  it('sends the legacy preview, preparation and cancellation as workspace-scoped requests', async () => {
+    await workspaceIntelligenceAPI.previewLegacy('workspace-a');
+    expect(invoke).toHaveBeenLastCalledWith('workspace_intelligence_preview_legacy', {
+      request: { workspaceId: 'workspace-a' },
+    });
+    await workspaceIntelligenceAPI.prepareEnable('workspace-a');
+    expect(invoke).toHaveBeenLastCalledWith('workspace_intelligence_prepare_enable', {
+      request: { workspaceId: 'workspace-a' },
+    });
+    await workspaceIntelligenceAPI.cancelEnable('workspace-a');
+    expect(invoke).toHaveBeenLastCalledWith('workspace_intelligence_cancel_enable', {
+      request: { workspaceId: 'workspace-a' },
+    });
+  });
+
+  it('confirms the decision it previewed without rewriting it', async () => {
+    await workspaceIntelligenceAPI.confirmEnable('workspace-a', decision);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('workspace_intelligence_confirm_enable', {
+      request: { workspaceId: 'workspace-a', decision },
+    });
+  });
+
+  it('switches off under the generation the caller read', async () => {
+    await workspaceIntelligenceAPI.disable('workspace-a', 7);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('workspace_intelligence_disable', {
+      request: { workspaceId: 'workspace-a', expectedGeneration: 7 },
+    });
+  });
+});
+
+describe('workspace intelligence failure codes', () => {
+  it('reads the serialized pair a command rejects with', () => {
+    expect(workspaceIntelligenceFailure({ code: 'host_closed', detail: 'drain_timed_out' }))
+      .toEqual({ code: 'host_closed', detail: 'drain_timed_out', message: null });
+    expect(workspaceIntelligenceFailure({ code: 'workspace_not_found', detail: null }))
+      .toEqual({ code: 'workspace_not_found', detail: null, message: null });
+  });
+
+  it('reads a pair nested in a transport wrapper or a serialized message', () => {
+    const payload = { code: 'control_changed', detail: null };
+    expect(workspaceIntelligenceFailure({ data: payload }))
+      .toEqual({ code: 'control_changed', detail: null, message: null });
+    expect(workspaceIntelligenceFailure(new Error(JSON.stringify(payload))))
+      .toEqual({ code: 'control_changed', detail: null, message: null });
+    expect(workspaceIntelligenceFailure({ details: { originalError: JSON.stringify(payload) } }))
+      .toEqual({ code: 'control_changed', detail: null, message: null });
+  });
+
+  // ApiClient answers every rejected Desktop command with its own code and puts
+  // the host's pair in `details.originalError`, so the wrapper must not win.
+  it('reads the host pair ApiClient wrapped instead of its own transport code', () => {
+    const failure = workspaceIntelligenceFailure({
+      code: 'COMMAND_FAILED',
+      message: 'drain_timed_out',
+      details: { originalError: { code: 'host_closed', detail: 'drain_timed_out' } },
+    });
+    expect(failure).toEqual({ code: 'host_closed', detail: 'drain_timed_out', message: 'drain_timed_out' });
+    expect(workspaceIntelligenceRefusalKind(failure)).toBe('host');
+  });
+
+  it('keeps a Peer refusal as transport text and recognises it as unsupported remotely', () => {
+    const refusal = "command 'workspace_intelligence_get_status' is local-only and cannot run on peer";
+    const failure = workspaceIntelligenceFailure({
+      code: 'COMMAND_FAILED',
+      message: refusal,
+      details: { originalError: refusal },
+    });
+    expect(failure).toEqual({ code: 'COMMAND_FAILED', detail: null, message: refusal });
+    expect(workspaceIntelligenceRefusalKind(failure)).toBe('unsupported_remote');
+
+    // The adapter's own rejection carries no code at all, only its message.
+    const raw = Object.assign(new Error(refusal), { name: 'PeerProductCommandError', isPeerProductError: true });
+    const unenveloped = workspaceIntelligenceFailure(raw);
+    expect(unenveloped).toEqual({ code: refusal, detail: null, message: refusal });
+    expect(workspaceIntelligenceRefusalKind(unenveloped)).toBe('unsupported_remote');
+
+    const cli = workspaceIntelligenceFailure({
+      code: 'COMMAND_FAILED',
+      message: "command 'workspace_intelligence_get_status' is not supported on CLI peer host: "
+        + 'the CLI peer host has no handler for this command',
+      details: { originalError: 'the CLI peer host has no handler for this command' },
+    });
+    expect(cli).toEqual({ code: 'COMMAND_FAILED', detail: null, message: expect.stringContaining('is not supported on CLI peer host') });
+    expect(workspaceIntelligenceRefusalKind(cli)).toBe('unsupported_remote');
+
+    expect(workspaceIntelligenceRefusalKind(workspaceIntelligenceFailure({ code: 'peer_unsupported', detail: null })))
+      .toBe('unsupported_remote');
+  });
+
+  it('keeps the transport code and its message when no code travels', () => {
+    expect(workspaceIntelligenceFailure(new Error("command 'workspace_intelligence_get_status' is local-only and cannot run on peer")))
+      .toEqual({ code: "command 'workspace_intelligence_get_status' is local-only and cannot run on peer", detail: null,
+        message: "command 'workspace_intelligence_get_status' is local-only and cannot run on peer" });
+    const timeout = workspaceIntelligenceFailure({ code: 'REQUEST_TIMEOUT', message: 'Request timeout' });
+    expect(timeout).toEqual({ code: 'REQUEST_TIMEOUT', detail: null, message: 'Request timeout' });
+    expect(workspaceIntelligenceRefusalKind(timeout)).toBe('host');
+    expect(workspaceIntelligenceFailure(undefined)).toEqual({ code: 'command_failed', detail: null, message: null });
+  });
+});

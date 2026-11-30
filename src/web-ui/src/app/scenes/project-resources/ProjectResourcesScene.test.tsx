@@ -27,6 +27,10 @@ vi.mock('@/infrastructure/api/service-api/PermissionAPI', () => ({ permissionAPI
 } }));
 vi.mock('./useProjectResources', () => ({ useProjectResources: mocks.load }));
 vi.mock('./ProjectDefaultsSection', () => ({ ProjectDefaultsSection: () => <section data-openbitfun-part="defaults" aria-label="defaults.title" /> }));
+vi.mock('./WorkspaceIntelligenceSection', () => ({ WorkspaceIntelligenceSection: () => <section className="project-resources__section"
+  data-openbitfun-part="intelligence" aria-label="intelligence.title">
+  <div className="project-resources__section-header"><h2>intelligence.title</h2></div>
+</section> }));
 vi.mock('@/shared/services/FileTabManager', () => ({ fileTabManager: { openFile: mocks.openFile } }));
 vi.mock('@/app/stores/navSceneStore', () => ({ useNavSceneStore: { getState: () => ({ openWorkspaceResources: mocks.browse, closeNavScene: vi.fn() }) } }));
 vi.mock('../agents/components/CreateAgentDialog', () => ({ default: (props: unknown) => { mocks.agentDialog(props); return <div data-testid="agent-dialog" />; } }));
@@ -92,7 +96,7 @@ it('renders project defaults above metrics and inline project permissions withou
   expect(container.querySelector('[data-metric="changes"] .project-resources__metric-value')?.textContent).toBe('3');
   expect(container.querySelector('[data-metric="sessions"] .project-resources__metric-value')?.textContent).toBe('42');
   expect([...container.querySelectorAll('h2')].map(item => item.textContent)).toEqual([
-    'directories.title', 'automation.title', 'projectPermissions.title', 'capabilities.title',
+    'directories.title', 'automation.title', 'projectPermissions.title', 'intelligence.title', 'capabilities.title',
   ]);
   expect(container.querySelector('[data-openbitfun-part="defaults"]')!.compareDocumentPosition(
     container.querySelector('[data-openbitfun-part="metrics"]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();

@@ -1,4 +1,4 @@
-import React, { Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Button, Card, Dialog, DialogBody, DialogClose, DialogHeader, DialogHeading, DialogTitle,
   Icon, IconButton, ScrollArea, Spinner, Tooltip } from '@openbitfun/ui';
 import { Bot, FolderOpen, Settings2 } from 'lucide-react';
@@ -24,6 +24,8 @@ import { ProjectResourceList, type ProjectResourceListAction } from './ProjectRe
 import { useProjectDirectoryActions } from './useProjectDirectoryActions';
 import './ProjectResourcesScene.scss';
 import { ProjectDefaultsSection } from './ProjectDefaultsSection';
+import { ProjectResourceSectionHeader } from './ProjectResourceSectionHeader';
+import { WorkspaceIntelligenceSection } from './WorkspaceIntelligenceSection';
 
 const RelatedPathsDialog = lazyWithRecovery(() => import('@/app/components/NavPanel/sections/workspaces/WorkspaceRelatedPathsDialog'));
 const WorkspaceIconDialog = lazyWithRecovery(() => import('@/app/components/WorkspaceIcon/WorkspaceIconDialog'));
@@ -142,7 +144,7 @@ function ProjectResourcesContent({ workspace, scope, isActive }: { workspace: Wo
           removingPath={directoryActions.removingPath} error={directoryActions.error} />
 
         <section ref={jobsSectionRef} tabIndex={-1} className="project-resources__section" aria-label={t('automation.title')} data-openbitfun-scene="project-resources" data-openbitfun-part="automation">
-          <ResourceSectionHeader title={t('automation.title')} actions={<>
+          <ProjectResourceSectionHeader title={t('automation.title')} actions={<>
             {!jobsEmpty && <>
               <Button className="project-resources__section-action" variant="text" size="sm" leadingIcon={<Icon name="plus" size="sm" />} onClick={() => setDialog('addJob')}>{t('automation.add')}</Button>
               <span className="project-resources__action-divider" aria-hidden="true" />
@@ -168,8 +170,10 @@ function ProjectResourcesContent({ workspace, scope, isActive }: { workspace: Wo
           </Suspense>
         </section>
 
+        <WorkspaceIntelligenceSection workspace={workspace} scope={scope} isActive={isActive} />
+
         <section className="project-resources__section" aria-label={t('capabilities.title')} data-openbitfun-scene="project-resources" data-openbitfun-part="capabilities">
-          <ResourceSectionHeader title={t('capabilities.title')} />
+          <ProjectResourceSectionHeader title={t('capabilities.title')} />
           <div className="project-resources__split">
             <Card ref={agentsSectionRef} tabIndex={-1} aria-label={t('capabilities.agents')} appearance="subtle" radius="lg" className="project-resources__pane">
               {!agentsEmpty && <h3>{t('capabilities.agents')}</h3>}
@@ -237,10 +241,6 @@ function ProjectResourcesContent({ workspace, scope, isActive }: { workspace: Wo
       </div></DialogBody>
     </Dialog>}
   </div>;
-}
-
-function ResourceSectionHeader({ title, actions }: { title: string; actions?: React.ReactNode }) {
-  return <div className="project-resources__section-header"><h2>{title}</h2>{actions && <div className="project-resources__section-actions">{actions}</div>}</div>;
 }
 
 function LoadFeedback({ state, retry }: { state: ProjectLoad<unknown>; retry: () => void }) {
