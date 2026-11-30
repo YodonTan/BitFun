@@ -45,6 +45,7 @@ Notes:
 | `ListModels` | Deferred | None | - |
 | `Task` | Direct | None | - |
 | `AgentSpawn` | Direct | None | - |
+| `AgentFork` | Direct | None | - |
 | `AgentSendInput` | Direct | None | - |
 | `AgentControl` | Direct | None | - |
 | `AgentList` | Direct | None | - |
@@ -74,7 +75,6 @@ Notes:
 | `ReadMCPResource` | Deferred | None | - |
 | `ListMCPPrompts` | Deferred | None | - |
 | `GetMCPPrompt` | Deferred | None | - |
-| `GenerativeUI` | Direct | None | - |
 | `Worktree` | Deferred | None | - |
 | `ReviewPlatform` | Deferred | None | - |
 | `InitMiniApp` | Direct | None | - |

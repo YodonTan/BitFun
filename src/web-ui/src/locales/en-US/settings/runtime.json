@@ -1,4 +1,21 @@
 {
+  "externalControl": {
+    "port": "Listening port",
+    "title": "External control",
+    "enable": "Enable local HTTP access",
+    "description": "Allow integrations to run tasks in selected local project workspaces. Review tool approvals in Desktop.",
+    "retry": "Retry",
+    "endpoint": "API address",
+    "name": "Integration name",
+    "workspaces": "Allowed workspaces",
+    "origin": "Browser origin (optional)",
+    "originHint": "For direct browser access, enter the exact origin including its port. Leave empty for backend integrations.",
+    "access": "Integration access",
+    "issue": "Create token",
+    "token": "Access token",
+    "tokenHint": "Copy this token now. It is displayed once.",
+    "revoke": "Revoke access"
+  },
   "defaultHarness": {
     "title": "Default agent execution mode",
     "description": "Applies to new standard sessions; assistants, ACP, and sessions with an explicit mode are unaffected",
@@ -68,7 +85,7 @@
     "sectionDescription": "Choose when tool actions need approval and which actions are allowed or denied",
     "mode": "Default permission mode",
     "ask": "Ask for confirmation",
-    "askDescription": "Confirm before files change, commands run, or external services are accessed.",
+    "askDescription": "Allow ordinary workspace edits, recognized read-only commands, scheduling, and messages between sessions. Confirm other commands, deletions, sensitive files, and publishing.",
     "fullAccess": "Full access",
     "fullAccessDescription": "Do not confirm each tool action.",
     "fullAccessWarningTitle": "Enable full access?",

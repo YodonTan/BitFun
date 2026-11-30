@@ -87,6 +87,7 @@ static EMPTY_PERMISSION_CONSTRAINTS: std::sync::LazyLock<PermissionConstraintLay
 pub fn standard_harness_tools() -> Vec<String> {
     vec![
         "AgentSpawn".to_string(),
+        "AgentFork".to_string(),
         "AgentSendInput".to_string(),
         "AgentControl".to_string(),
         "AgentList".to_string(),
@@ -114,7 +115,6 @@ pub fn standard_harness_tools() -> Vec<String> {
         "get_goal".to_string(),
         "create_goal".to_string(),
         "update_goal".to_string(),
-        "GenerativeUI".to_string(),
         "Skill".to_string(),
         "AskUserQuestion".to_string(),
         "ReviewPlatform".to_string(),
@@ -288,6 +288,7 @@ mod tests {
 
         for collaboration_tool in [
             "AgentSpawn",
+            "AgentFork",
             "AgentSendInput",
             "AgentControl",
             "AgentList",

@@ -22,9 +22,11 @@ use super::PeerHostKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerHostCapability {
+    /// Recognize older peers that can select a library for the retired GenUI tool.
     GenUiLibrariesV1,
     ModelRoutingV1,
     ModelPoolSelectionV1,
+    SubagentModelOverridePolicyV1,
     MagpieDiscoveryV1,
     /// Versioned, execution-host-owned background report decisions are persisted and projected.
     BackgroundResultDeliveryV1,
@@ -42,6 +44,8 @@ pub enum PeerHostCapability {
     BtwInitialModelSelectionV1,
     /// BTW accepts typed initial model/pool choices and retains inherited bindings.
     BtwModelPoolSelectionV1,
+    /// Host-owned BTW defaults apply only when no initial override was supplied.
+    BtwModelDefaultsV1,
     /// Persistent control conversations and idempotent voice history are available.
     ControlConversationV1,
     /// A fresh persistent control conversation can be selected without deleting history.
@@ -99,6 +103,8 @@ pub enum PeerHostCapability {
     ToolCatalog,
     /// Workspace-backed pull request context and detail pages are implemented.
     ReviewPlatformV1,
+    /// `terminal_create` can validate an owning workspace and pin the PTY to the host.
+    HostTerminalWorkspaceV1,
     /// Mode/workspace-scoped `get_chat_mcp_catalog` is implemented.
     ChatMcpCatalogV1,
     /// Workspace references can carry the owning host's persisted ID.
@@ -110,6 +116,12 @@ pub enum PeerHostCapability {
     WorkspaceLatexPreviewV1,
     /// `copy_session` copies a whole session without a caller-selected turn id.
     WholeSessionCopyV1,
+    /// `fork_session` branches a session at a persisted turn. Every Desktop host
+    /// has implemented it; CLI hosts gained it together with this key.
+    SessionForkV1,
+    /// `interrupt_dialog_turn` stops a Turn so `recover_interrupted_dialog_turn`
+    /// can resume it. Without this key a controller uses hard cancellation.
+    RecoverableInterruptionV1,
     /// Bounded session trajectory summaries and host-side body search.
     SessionTrajectoryV1,
     /// `search_referenceable_sessions` accepts an omitted query to browse.
@@ -138,6 +150,7 @@ impl PeerHostCapability {
         Self::GenUiLibrariesV1,
         Self::ModelRoutingV1,
         Self::ModelPoolSelectionV1,
+        Self::SubagentModelOverridePolicyV1,
         Self::MagpieDiscoveryV1,
         Self::BackgroundResultDeliveryV1,
         Self::DialogQueueV1,
@@ -146,6 +159,7 @@ impl PeerHostCapability {
         Self::RuntimeAttachmentUploadV1,
         Self::BtwInitialModelSelectionV1,
         Self::BtwModelPoolSelectionV1,
+        Self::BtwModelDefaultsV1,
         Self::ControlConversationV1,
         Self::ControlConversationResetV1,
         Self::TargetedSessionRollback,
@@ -173,12 +187,15 @@ impl PeerHostCapability {
         Self::CancelTool,
         Self::ToolCatalog,
         Self::ReviewPlatformV1,
+        Self::HostTerminalWorkspaceV1,
         Self::ChatMcpCatalogV1,
         Self::WorkspaceIconV1,
         Self::WorkspaceIdReferencesV1,
         Self::WorkspaceHtmlPreviewV1,
         Self::WorkspaceLatexPreviewV1,
         Self::WholeSessionCopyV1,
+        Self::SessionForkV1,
+        Self::RecoverableInterruptionV1,
         Self::SessionTrajectoryV1,
         Self::SessionReferenceBrowseV1,
         Self::UserQuestionResponse,
@@ -195,6 +212,7 @@ impl PeerHostCapability {
             Self::GenUiLibrariesV1 => "gen_ui_libraries_v1",
             Self::ModelRoutingV1 => "model_routing_v1",
             Self::ModelPoolSelectionV1 => "model_pool_selection_v1",
+            Self::SubagentModelOverridePolicyV1 => "subagent_model_override_policy_v1",
             Self::MagpieDiscoveryV1 => "magpie_discovery_v1",
             Self::BackgroundResultDeliveryV1 => "background_result_delivery_v1",
             Self::DialogQueueV1 => "dialog_queue_v1",
@@ -205,6 +223,7 @@ impl PeerHostCapability {
             Self::ControlConversationResetV1 => "control_conversation_reset_v1",
             Self::BtwInitialModelSelectionV1 => "btw_initial_model_selection_v1",
             Self::BtwModelPoolSelectionV1 => "btw_model_pool_selection_v1",
+            Self::BtwModelDefaultsV1 => "btw_model_defaults_v1",
             Self::TargetedSessionRollback => "targeted_session_rollback",
             Self::TokenUsageStatistics => "token_usage_statistics",
             Self::SubscriptionAccountsV1 => "subscription_accounts_v1",
@@ -230,6 +249,7 @@ impl PeerHostCapability {
             Self::CancelTool => "cancel_tool",
             Self::ToolCatalog => "tool_catalog",
             Self::ReviewPlatformV1 => "review_platform_v1",
+            Self::HostTerminalWorkspaceV1 => "host_terminal_workspace_v1",
             Self::ChatMcpCatalogV1 => "chat_mcp_catalog_v1",
             Self::WorkspaceIconV1 => "workspace_icon_v1",
             Self::WorkspaceIdReferencesV1 => "workspace_id_references_v1",
@@ -238,6 +258,8 @@ impl PeerHostCapability {
             Self::SessionTrajectoryV1 => "session_trajectory_v1",
             Self::SessionReferenceBrowseV1 => "session_reference_browse_v1",
             Self::WholeSessionCopyV1 => "whole_session_copy_v1",
+            Self::SessionForkV1 => "session_fork_v1",
+            Self::RecoverableInterruptionV1 => "recoverable_interruption_v1",
             Self::UserQuestionResponse => "user_question_response",
             Self::UserQuestionInteractionV1 => "user_question_interaction_v1",
             Self::SshNoneAuthV1 => "ssh_none_auth_v1",
@@ -256,9 +278,9 @@ impl PeerHostCapability {
 /// Desktop publishes everything except `TerminalCursorReplayV1`: it fans out
 /// `terminal_event`, and that key selects the other delivery path.
 const DESKTOP_CAPABILITIES: &[PeerHostCapability] = &[
-    PeerHostCapability::GenUiLibrariesV1,
     PeerHostCapability::ModelRoutingV1,
     PeerHostCapability::ModelPoolSelectionV1,
+    PeerHostCapability::SubagentModelOverridePolicyV1,
     PeerHostCapability::MagpieDiscoveryV1,
     PeerHostCapability::BackgroundResultDeliveryV1,
     PeerHostCapability::DialogQueueV1,
@@ -267,6 +289,7 @@ const DESKTOP_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::RuntimeAttachmentUploadV1,
     PeerHostCapability::BtwInitialModelSelectionV1,
     PeerHostCapability::BtwModelPoolSelectionV1,
+    PeerHostCapability::BtwModelDefaultsV1,
     PeerHostCapability::ControlConversationV1,
     PeerHostCapability::ControlConversationResetV1,
     PeerHostCapability::TargetedSessionRollback,
@@ -294,12 +317,15 @@ const DESKTOP_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::CancelTool,
     PeerHostCapability::ToolCatalog,
     PeerHostCapability::ReviewPlatformV1,
+    PeerHostCapability::HostTerminalWorkspaceV1,
     PeerHostCapability::ChatMcpCatalogV1,
     PeerHostCapability::WorkspaceIconV1,
     PeerHostCapability::WorkspaceIdReferencesV1,
     PeerHostCapability::WorkspaceHtmlPreviewV1,
     PeerHostCapability::WorkspaceLatexPreviewV1,
     PeerHostCapability::WholeSessionCopyV1,
+    PeerHostCapability::SessionForkV1,
+    PeerHostCapability::RecoverableInterruptionV1,
     PeerHostCapability::SessionTrajectoryV1,
     PeerHostCapability::SessionReferenceBrowseV1,
     PeerHostCapability::UserQuestionResponse,
@@ -314,6 +340,7 @@ const DESKTOP_CAPABILITIES: &[PeerHostCapability] = &[
 const CLI_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::ModelRoutingV1,
     PeerHostCapability::ModelPoolSelectionV1,
+    PeerHostCapability::SubagentModelOverridePolicyV1,
     PeerHostCapability::MagpieDiscoveryV1,
     PeerHostCapability::BackgroundResultDeliveryV1,
     PeerHostCapability::DialogQueueV1,
@@ -324,6 +351,7 @@ const CLI_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::RuntimeAttachmentUploadV1,
     PeerHostCapability::BtwInitialModelSelectionV1,
     PeerHostCapability::BtwModelPoolSelectionV1,
+    PeerHostCapability::BtwModelDefaultsV1,
     PeerHostCapability::TargetedSessionRollback,
     PeerHostCapability::TokenUsageStatistics,
     PeerHostCapability::ModelChannelRoutingV1,
@@ -332,6 +360,9 @@ const CLI_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::RemoteConnectControlV1,
     PeerHostCapability::CancelTool,
     PeerHostCapability::ToolCatalog,
+    PeerHostCapability::WholeSessionCopyV1,
+    PeerHostCapability::SessionForkV1,
+    PeerHostCapability::RecoverableInterruptionV1,
     PeerHostCapability::SessionTrajectoryV1,
     PeerHostCapability::ChatMcpCatalogV1,
     PeerHostCapability::WorkspaceIconV1,
@@ -398,17 +429,21 @@ mod tests {
                 capability.key()
             );
         }
+        let desktop_exclusions = [
+            PeerHostCapability::TerminalCursorReplayV1,
+            PeerHostCapability::GenUiLibrariesV1,
+        ];
         for capability in PeerHostCapability::ALL {
             assert_eq!(
                 advertises(PeerHostKind::Desktop, *capability),
-                *capability != PeerHostCapability::TerminalCursorReplayV1,
-                "Desktop advertises everything but the cursor replay path: {}",
+                !desktop_exclusions.contains(capability),
+                "unexpected desktop advertisement for {}",
                 capability.key()
             );
         }
         assert_eq!(
             advertised_by(PeerHostKind::Desktop).len(),
-            PeerHostCapability::ALL.len() - 1
+            PeerHostCapability::ALL.len() - desktop_exclusions.len()
         );
         assert!(!advertises(
             PeerHostKind::Desktop,
@@ -430,6 +465,9 @@ mod tests {
             PeerHostKind::Cli,
             PeerHostCapability::BtwModelPoolSelectionV1
         ));
+        for host in [PeerHostKind::Desktop, PeerHostKind::Cli] {
+            assert!(advertises(host, PeerHostCapability::BtwModelDefaultsV1));
+        }
     }
 
     #[test]
@@ -456,10 +494,18 @@ mod tests {
             Some(&Value::Bool(true))
         );
         assert!(!cli.contains_key("product_control_presentation_v1"));
-        assert!(!cli.contains_key("whole_session_copy_v1"));
+        // CLI hosts gained `copy_session` and `fork_session` together.
+        assert_eq!(cli["whole_session_copy_v1"], true);
+        assert_eq!(cli["session_fork_v1"], true);
+        assert_eq!(cli["recoverable_interruption_v1"], true);
         assert!(!cli.contains_key("review_platform_v1"));
+        assert!(!cli.contains_key("host_terminal_workspace_v1"));
         assert_eq!(
             capability_map(PeerHostKind::Desktop).get("review_platform_v1"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            capability_map(PeerHostKind::Desktop).get("host_terminal_workspace_v1"),
             Some(&Value::Bool(true))
         );
         assert_eq!(

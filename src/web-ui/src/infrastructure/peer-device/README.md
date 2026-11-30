@@ -14,6 +14,13 @@ never seen, so it opens no subscription and reads no history; a host rejection
 there would falsely lock an empty session as a failed restore. The subscription
 starts when the host accepts the draft.
 
+Opening a blank conversation in the UI, including Claw, reserves a frontend draft.
+Creation reuses a blank, unsubmitted draft on the rendered device after resolving
+the workspace's actual mode. User text, attachments, pending submissions and
+recovery states prevent reuse; an untouched assistant bootstrap prefill is kept.
+An explicit command such as setting an assistant's default session may materialize
+the draft before the first message so its persisted pointer addresses a host record.
+
 `RelaySessionHistory` owns one subscription per visible surface/session.
 `SessionRecordReplica` applies both replayed pages and live canonical records
 using stable IDs, revisions and tombstones; every page comes from the online
@@ -384,13 +391,37 @@ notification metadata.
 
 19. **Session copying needs an explicitly negotiated request contract.**
     `whole_session_copy_v1` enables the dedicated `copy_session` command.
-    Older Desktop hosts and CLI peer hosts do not implement that command.
+    Older Desktop hosts and older CLI peer hosts do not implement that command.
     Missing capability disables the copy action and rejects the request before
     RPC; there is no fallback to `fork_session`. Explicit-turn forks retain
     their existing payload with a required `source_turn_id`. Reconnect
     replaces the capability, including when a host restarts on an older build.
     Once a copy is acknowledged, a metadata-read failure reports the created
     copy and asks for a list refresh; it must not replay the copy mutation.
+    `session_fork_v1` marks a CLI host that implements `fork_session`; every
+    Desktop host always has. Without it on a CLI host the turn fork action and
+    the side question "save as fork" choice are hidden, not attempted.
+
+19a. **Stop interrupts recoverably only on a host that says so.**
+    `recoverable_interruption_v1` lets Stop call `interrupt_dialog_turn`, so the
+    turn can be resumed with `recover_interrupted_dialog_turn` exactly as on
+    the local surface. Without it, including older Desktop hosts, Stop keeps
+    the hard `cancel_dialog_turn`. The host still falls back to hard
+    cancellation for sessions it cannot interrupt recoverably.
+
+19b. **Every mounted transcript follows its own session stream.** A host
+    publishes a session's events only to subscribers of that session, child
+    sessions included, and peer session refresh subscribes only the active
+    session. `retainSessionHistory` therefore opens the relay subscription for
+    any other materialized session a pane mounts (side question, review, or
+    subagent pane, docked chat), which also re-subscribes those panes after a
+    device switch closes every subscription. The active session, unsent side
+    drafts, and metadata-only shells keep their existing owners. A side
+    question's first question opens its subscription once `btw_ask_stream` is
+    accepted; the host replays from its records, so earlier events are not
+    lost. Closing a side question cancels it with `cancel_session`; a CLI host
+    older than that handler refuses it, and the controller then stops the turn
+    with `btw_cancel` before deleting.
 
 20. **Chat PR/MR links require a supported peer review platform.**
     `review_platform_v1` advertises the workspace-backed PR viewer. Older

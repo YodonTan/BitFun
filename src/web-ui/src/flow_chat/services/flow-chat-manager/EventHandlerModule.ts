@@ -30,6 +30,7 @@ import {
   type ParamsPartialToolEvent
 } from '../EventBatcher';
 import { notificationService } from '../../../shared/notification-system/services/NotificationService';
+import { i18nService } from '@/infrastructure/i18n';
 import { readBackgroundDelivery, shouldDeliverBackgroundCompletion } from '../../utils/backgroundDelivery';
 import { createLogger } from '@/shared/utils/logger';
 import { handleThreadGoalUpdated } from '../threadGoalEventService';
@@ -46,6 +47,7 @@ import type {
   ModelRoundAttemptSupersededEvent,
   OpenBuiltInBrowserEvent,
   AcpContextUsageUpdatedEvent,
+  AgenticEvent,
   PromptSuggestionEvent,
   SessionModelFallbackAppliedEvent,
   SessionReasoningPresetAutoClearedEvent,
@@ -114,6 +116,7 @@ import {
   stripOptimisticTurnAdoption,
 } from '../../utils/optimisticTurnAdoption';
 import { isAcpFlowSession } from '../../utils/acpSession';
+import { nextStorageTurnIndex, resolveStorageTurnIndex } from '../../utils/flowChatTurnIdentity';
 import { workspaceManager } from '@/infrastructure/services/business/workspaceManager';
 import { resolveLegacySessionWorkspace } from '@/infrastructure/api/service-api/legacyWorkspaceCompatibility';
 
@@ -897,6 +900,15 @@ export async function initializeEventListeners(
   });
 
   const afterRelayRecords = relayRecordsBeforeEvent(context);
+  const onTurnEnd = (handle: (event: AgenticEvent) => void) =>
+    afterRelayRecords((event: AgenticEvent) => {
+      handle(event);
+      if (event.acpHistorySaveError) {
+        notificationService.warning(i18nService.t('flow-chat:historyState.turnSaveFailed', {
+          error: event.acpHistorySaveError,
+        }));
+      }
+    });
   const callbacks: AgenticEventCallbacks = {
     onSessionCreated: (event) => {
       handleSessionCreated(context, event);
@@ -940,13 +952,13 @@ export async function initializeEventListeners(
     onModelRoundAttemptSuperseded: afterRelayRecords((event) => {
       handleModelRoundAttemptSuperseded(context, event);
     }),
-    onDialogTurnCompleted: afterRelayRecords((event) => {
+    onDialogTurnCompleted: onTurnEnd((event) => {
       handleDialogTurnComplete(context, event, onTodoWriteResult);
     }),
-    onDialogTurnFailed: afterRelayRecords((event) => {
+    onDialogTurnFailed: onTurnEnd((event) => {
       handleDialogTurnFailed(context, event);
     }),
-    onDialogTurnCancelled: afterRelayRecords((event) => {
+    onDialogTurnCancelled: onTurnEnd((event) => {
       handleDialogTurnCancelled(context, event, onTodoWriteResult);
     }),
     onDialogTurnInterrupted: afterRelayRecords((event) => {
@@ -2161,6 +2173,12 @@ function handleDialogTurnStarted(context: FlowChatContext, event: any): void {
   }
 
   if (!dialogTurn) {
+    const backendTurnIndex = typeof turnIndex === 'number' ? turnIndex : undefined;
+    let storageTurnIndex = backendTurnIndex;
+    if (storageTurnIndex === undefined && freshSession?.historyState === 'ready' && isAcpFlowSession(freshSession)) {
+      // ACP replay can reconstruct a turn after the optimistic copy was lost.
+      storageTurnIndex = resolveStorageTurnIndex(freshSession, turnId) ?? nextStorageTurnIndex(freshSession);
+    }
     const newTurn: DialogTurn = {
       id: turnId,
       sessionId,
@@ -2176,8 +2194,8 @@ function handleDialogTurnStarted(context: FlowChatContext, event: any): void {
       modelRounds: [],
       status: 'pending',
       startTime: Date.now(),
-      storageTurnIndex: typeof turnIndex === 'number' ? turnIndex : undefined,
-      backendTurnIndex: typeof turnIndex === 'number' ? turnIndex : undefined,
+      storageTurnIndex,
+      backendTurnIndex,
     };
     bindSubmittedMessageScrollIntent(sessionId, turnId, newTurn.userMessage.id);
     const replacedTempTurn = tempTurnId

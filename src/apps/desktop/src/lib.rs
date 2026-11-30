@@ -27,8 +27,12 @@ pub mod computer_use;
 pub mod crash_diagnostics;
 pub mod desktop_cards;
 mod embedded_relay_host;
+mod external_control;
+mod figure_verifier;
 mod frontend_asset_cache;
 pub mod frontend_workbench;
+#[cfg(target_os = "linux")]
+mod linux_browser_layout;
 pub mod logging;
 pub mod macos_menubar;
 #[cfg(target_os = "macos")]
@@ -765,6 +769,10 @@ pub async fn run() {
         &path_manager.user_data_dir(),
     ));
 
+    let mut controller_dir = path_manager.user_data_dir().join("external-control");
+    if !miniapp_host_channel.is_default() {
+        controller_dir.push("development");
+    }
     let mut builder = tauri::Builder::default();
     let frontend_protocol_manager = Arc::clone(&frontend_workbench);
     // The synchronous registration runs the handler inline on the WebView
@@ -827,6 +835,7 @@ pub async fn run() {
         .manage(miniapp_desktop::DesktopMiniApps::new(miniapp_host_channel))
         .manage(sleep_prevention::SleepPreventionState::default())
         .manage(desktop_runtime)
+        .manage(external_control::DesktopController::new(controller_dir))
         .manage(coordinator_state)
         .manage(scheduler_state)
         .manage(path_manager)
@@ -872,6 +881,7 @@ pub async fn run() {
         })
         .setup(move |app| {
             let setup_started = Instant::now();
+            figure_verifier::install(app.handle().clone());
             startup_trace.record_phase("tauri_setup_start", "native_setup");
             #[cfg(target_os = "macos")]
             {
@@ -1442,6 +1452,7 @@ pub async fn run() {
             get_startup_native_trace,
             api::agentic_api::list_sessions,
             api::agentic_api::get_session_interaction_mailbox,
+            external_control::desktop_external_control,
             api::agentic_api::list_pending_permission_requests,
             api::agentic_api::subscribe_permission_requests,
             api::agentic_api::respond_permission,
@@ -1509,7 +1520,6 @@ pub async fn run() {
             openbitfun_control_host::mark_openbitfun_control_surface_ready,
             openbitfun_control_host::mark_openbitfun_control_surface_unready,
             openbitfun_control_host::product_control_invoke,
-            api::generative_ui_api::gen_ui_provider_call,
             openbitfun_control_host::report_openbitfun_control_result,
             miniapp_web_host::mark_miniapp_web_surface_ready,
             miniapp_web_host::report_miniapp_web_result,
@@ -1758,6 +1768,8 @@ pub async fn run() {
             get_snapshot_sessions,
             check_git_isolation,
             get_file_change_history,
+            inspect_snapshot_storage,
+            clean_snapshot_storage,
             get_all_modified_files,
             get_baseline_snapshot_diff,
             // Session persistence API
@@ -1905,6 +1917,7 @@ pub async fn run() {
             api::remote_connect_api::remote_connect_stop_bot,
             api::remote_connect_api::remote_connect_status,
             api::remote_connect_api::remote_connect_get_form_state,
+            api::remote_connect_api::remote_connect_set_allowed,
             api::remote_connect_api::remote_connect_set_form_state,
             api::remote_connect_api::remote_connect_configure_bot,
             api::remote_connect_api::remote_connect_weixin_qr_start,
@@ -2075,10 +2088,6 @@ pub async fn run() {
             // Detached task dispatch (controller-side SSH transport)
             api::dispatch_api::dispatch_list_targets,
             api::dispatch_api::dispatch_probe_target,
-            api::dispatch_api::dispatch_install_cli_start,
-            api::dispatch_api::dispatch_install_cli_poll,
-            api::dispatch_api::dispatch_install_cli_cancel,
-            api::dispatch_api::dispatch_provision_target,
             api::dispatch_api::dispatch_sync_model_config,
             api::dispatch_api::dispatch_submit,
             api::dispatch_api::dispatch_status,
@@ -2530,6 +2539,15 @@ async fn deliver_event_to_webview(
         attach_session_event_cursor(&mut projected.payload, cursor);
     }
 
+    deliver_projected_event(transport, projected).await;
+}
+
+/// Final product delivery for native and ACP projections alike. ACP records
+/// before enqueueing here; native events record after text coalescing above.
+pub(crate) async fn deliver_projected_event(
+    transport: &TauriTransportAdapter,
+    projected: openbitfun_events::AgenticFrontendEvent,
+) {
     for hub in api::remote_connect_api::host_stream_hubs().await {
         if let Some(session_id) = projected
             .payload

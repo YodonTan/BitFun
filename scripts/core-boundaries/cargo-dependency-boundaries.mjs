@@ -558,6 +558,13 @@ const THIRD_PARTY_CAPABILITY_PROFILES = new Map([
   ['image', {
     label: 'Image',
     packages: new Map([
+      ['openbitfun-ai-adapters', dependencyProfile([], {
+        optional: true,
+        useDefaultFeatures: false,
+        ownerFeatureCapabilities: new Map([
+          ['vision-input', ['bmp', 'gif', 'jpeg', 'png', 'webp']],
+        ]),
+      })],
       ['openbitfun-computer-use', dependencyProfile(['jpeg', 'png'], { useDefaultFeatures: false })],
       ['openbitfun-services-core', dependencyProfile([], {
         optional: true,
@@ -1090,7 +1097,6 @@ export function findServicesIntegrationsReqwestFeatureViolations(pkg) {
     ['miniapp-runtime', ['reqwest/stream']],
     ['models-dev', ['reqwest/system-proxy']],
     ['remote-connect', ['reqwest/json', 'reqwest/multipart', 'reqwest/query']],
-    ['remote-ssh-concrete', ['reqwest/stream']],
     ['review-platform', ['reqwest/json', 'reqwest/query', 'reqwest/stream']],
     ['speech', ['reqwest/stream']],
     ['web-tools', ['reqwest/json']],

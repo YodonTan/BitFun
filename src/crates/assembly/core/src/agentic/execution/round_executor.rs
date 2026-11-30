@@ -99,6 +99,38 @@ fn normalize_deferred_tool_calls_for_replay(tool_calls: &mut [ToolCall]) {
     }
 }
 
+/// Project only prior assistant tool inputs from the executing session's model
+/// context. Tool-result messages and assistant text never enter approval history.
+fn permission_tool_history(
+    messages: &[AIMessage],
+) -> Vec<openbitfun_runtime_ports::PermissionDecisionToolCall> {
+    let mut history = messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "assistant")
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flat_map(|calls| calls.iter().rev())
+        .take(openbitfun_ai_adapters::permission::MAX_PERMISSION_HISTORY_TOOL_CALLS)
+        .map(|call| {
+            let deferred = (call.name == CALL_DEFERRED_TOOL_NAME)
+                .then(|| parse_call_deferred_tool_input(&call.arguments).ok())
+                .flatten();
+            match deferred {
+                Some(call) => openbitfun_runtime_ports::PermissionDecisionToolCall {
+                    tool: call.tool_name,
+                    arguments: call.args,
+                },
+                None => openbitfun_runtime_ports::PermissionDecisionToolCall {
+                    tool: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    history.reverse();
+    history
+}
+
 /// Mutable lifecycle shared by all provider attempts that belong to one
 /// logical model round, including attempts made after overflow recovery.
 #[derive(Debug)]
@@ -775,6 +807,11 @@ impl RoundExecutor {
             .cancellation_tokens
             .get_or_insert_new(&context.dialog_turn_id);
 
+        // A calibrated text estimate belongs to the original model and prefix.
+        // Replay projection can strip signed reasoning before the send.
+        let calibrated_model = (context.model_request_context.minimum_non_image_input_tokens > 0
+            && !crate::infrastructure::ai::channel_client_source::ChannelClientSource::has_nonportable_history(&ai_messages))
+            .then(|| (context.model_config_id.clone(), ai_client.config.model.clone()));
         let channels = context.channel_client_source.clone();
         let lineage = context.model_request_context.prompt_cache_route_key.clone();
         let mut excluded_channels = Vec::new();
@@ -1107,10 +1144,16 @@ impl RoundExecutor {
             let request_trace_config = trace_config
                 .clone()
                 .map(|config| config.with_round_attempt(attempt_id.clone(), attempt_number));
+            let mut request_context = context.model_request_context.clone();
+            if !calibrated_model.as_ref().is_some_and(|(id, model)| {
+                id == &context.model_config_id && model == &ai_client.config.model
+            }) {
+                request_context.minimum_non_image_input_tokens = 0;
+            }
             let send_future = ai_client.send_message_stream_once_with_request_context(
                 ai_messages.clone(),
                 tool_definitions.clone(),
-                Some(context.model_request_context.clone()),
+                Some(request_context),
                 request_trace_config,
             );
             let send_result = tokio::select! {
@@ -2210,6 +2253,13 @@ impl RoundExecutor {
                 permission_approval_on_ask: global_config.tool_permissions.approval.on_ask,
                 permission_approval_on_error: global_config.tool_permissions.approval.on_error,
                 current_user_message,
+                recent_tool_calls: if permission_approval_strategy
+                    == PermissionApprovalStrategy::Model
+                {
+                    permission_tool_history(&ai_messages)
+                } else {
+                    Vec::new()
+                },
                 permission_user_input_available,
                 ..ToolExecutionOptions::default()
             };
@@ -2399,7 +2449,7 @@ impl RoundExecutor {
         // Create tool result messages (also need to set turn_id and round_id)
         let dialog_turn_id = context.dialog_turn_id.clone();
         let round_id_clone = round_id.clone();
-        let tool_result_messages: Vec<Message> = tool_results
+        let mut tool_result_messages: Vec<Message> = tool_results
             .iter()
             .map(|result| {
                 let mut message = Message::tool_result(result.clone())
@@ -2413,6 +2463,45 @@ impl RoundExecutor {
                 message
             })
             .collect();
+
+        let mut image_context = tool_context_runtime::ToolUseContext::for_tool_listing(
+            context.workspace.clone(),
+            context.workspace_services.clone(),
+        );
+        image_context.session_id = Some(context.session_id.clone());
+        for message in &mut tool_result_messages {
+            if let MessageContent::ToolResult {
+                image_attachments: Some(images),
+                result_for_assistant,
+                result,
+                ..
+            } = &mut message.content
+            {
+                match crate::agentic::image_analysis::attachments::tool_image_references(
+                    images,
+                    &image_context,
+                )
+                .await
+                {
+                    Ok(references) => message.metadata.tool_image_references = references,
+                    Err(error) => {
+                        warn!(
+                            "Failed to save tool image snapshots: message_id={}, error={error}",
+                            message.id
+                        );
+                        if result_for_assistant
+                            .as_deref()
+                            .is_none_or(|text| text.trim().is_empty())
+                        {
+                            *result_for_assistant = Some(result.to_string());
+                        }
+                        if let Some(text) = result_for_assistant {
+                            text.push_str("\n[The runtime could not save an image snapshot for later inspection.]");
+                        }
+                    }
+                }
+            }
+        }
 
         let has_more_rounds = !tool_result_messages.is_empty();
 
@@ -2858,6 +2947,42 @@ pub(super) mod tests {
         // The resolver ignores this value, so the pin must ignore it too.
         context_vars.insert(strategy_key.to_string(), "unreadable".to_string());
         assert!(!commit_point_invocation_pinned(&context_vars));
+    }
+
+    #[test]
+    fn permission_history_keeps_latest_five_inputs_in_order_without_results() {
+        use crate::util::types::Message as AIMessage;
+        let calls = (0..7)
+            .map(|index| openbitfun_core_types::ToolCall {
+                id: format!("id-{index}"),
+                name: format!("tool-{index}"),
+                arguments: json!({"index":index}),
+                raw_arguments: None,
+            })
+            .collect::<Vec<_>>();
+        let mut first = AIMessage::assistant("assistant text must be excluded".into());
+        first.tool_calls = Some(calls[..4].to_vec());
+        first.reasoning_content = Some("reasoning must be excluded".into());
+        let mut second = AIMessage::assistant("".into());
+        second.tool_calls = Some(calls[4..].to_vec());
+        second.tool_calls.as_mut().unwrap()[2].name = "CallDeferredTool".into();
+        second.tool_calls.as_mut().unwrap()[2].arguments = json!({
+            "tool_name":"ActualTool", "args":{"nested":{"flag":true}}
+        });
+        let mut result = AIMessage::assistant("execution result must be excluded".into());
+        result.role = "tool".into();
+        result.tool_calls = Some(calls.clone());
+        let history = super::permission_tool_history(&[first, result, second]);
+        assert_eq!(history.len(), 5);
+        for (offset, call) in history[..4].iter().enumerate() {
+            assert_eq!(call.tool, format!("tool-{}", offset + 2));
+            assert_eq!(call.arguments, json!({"index":offset + 2}));
+        }
+        assert_eq!(history[4].tool, "ActualTool");
+        assert_eq!(history[4].arguments, json!({"nested":{"flag":true}}));
+        let encoded = serde_json::to_string(&history).unwrap();
+        assert!(!encoded.contains("must be excluded"));
+        assert!(super::permission_tool_history(&[]).is_empty());
     }
 
     #[test]
@@ -3425,11 +3550,25 @@ pub(super) mod tests {
                     image_attachments: None,
                 })
                 .into();
+            let mut followup = super::AIMessage::user("Continue from that result".into());
+            if manual {
+                // The primary's text calibration must not reject pixels on
+                // the selected backup before its transport is reached.
+                context.model_request_context.minimum_non_image_input_tokens = 64_000;
+                let image = crate::agentic::image_analysis::attachments::test_image();
+                followup.content = Some(
+                    json!([
+                        {"type": "text", "text": "Inspect the result"},
+                        {"type": "image_url", "image_url": {"url": image.data_url.unwrap()}}
+                    ])
+                    .to_string(),
+                );
+            }
             let history = vec![
                 super::AIMessage::user("Save the file".into()),
                 previous,
                 tool,
-                super::AIMessage::user("Continue from that result".into()),
+                followup,
             ];
             let before = serde_json::to_value(&history).unwrap();
             let mut lifecycle = ModelRoundLifecycle::new();
@@ -3476,6 +3615,9 @@ pub(super) mod tests {
                 assert_eq!(primary.requests.lock().unwrap().len(), usize::from(!manual));
                 assert_eq!(backup.requests.lock().unwrap().len(), 1);
                 let body = backup.requests.lock().unwrap()[0].to_string();
+                if manual {
+                    assert!(body.contains("data:image/png;base64,"));
+                }
                 assert!(
                     body.contains("channel-fixture"),
                     "complete tool history must reach {format}: {body}"

@@ -1,13 +1,13 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "778506ae9a8c979c4cea4de5c575be1bde0517def6ee5854dba203665098fa29",
-  "commandCount": 714,
+  "catalogDigest": "6a6de5f67359bdd2aead1692c4afd1b748e601045004dc140dd73b92342dd2bc",
+  "commandCount": 713,
   "coverage": {
-    "commandCount": 714,
+    "commandCount": 713,
     "documentedCommandCount": 638,
-    "implementationCommandCount": 76,
-    "implementationDigest": "5ffcf87ce37ecc156bd3996357263e8e99bb0eb5ff1f22d6d5dd4104ea112194"
+    "implementationCommandCount": 75,
+    "implementationDigest": "8f0de54af082fe2f57c58736a530b35ce41a404ab69fbe2f74eca4ec5a74300e"
   },
   "commands": [
     {
@@ -849,7 +849,7 @@
       "visibility": "documented",
       "rustPath": "api::insights_api::cancel_insights_generation",
       "sourceFile": "src/apps/desktop/src/api/insights_api.rs",
-      "signature": "fn cancel_insights_generation() -> Result<(), String>",
+      "signature": "fn cancel_insights_generation( request: Option<CancelInsightsRequest>, ) -> Result<(), String>",
       "remoteWorkspacePolicy": "LocalOnly"
     },
     {
@@ -1073,6 +1073,22 @@
       "sourceFile": "src/apps/desktop/src/api/external_sources_api.rs",
       "signature": "fn choose_external_subagent_conflict_command( request: ChooseExternalSubagentConflictRequest, ) -> ExternalSourceOperationResult<ExternalSourceSnapshotResponse>",
       "remoteWorkspacePolicy": "RemoteUnsupported"
+    },
+    {
+      "id": "clean_snapshot_storage",
+      "moduleId": "snapshot_service",
+      "capabilityId": "setting.data.storage",
+      "capabilityIds": [
+        "setting.data.storage"
+      ],
+      "documentedItemIds": [
+        "setting.data.storage:clean"
+      ],
+      "visibility": "documented",
+      "rustPath": "clean_snapshot_storage",
+      "sourceFile": "src/apps/desktop/src/api/snapshot_service.rs",
+      "signature": "fn clean_snapshot_storage( runtime: State<'_, DesktopRuntimeContext>, request: CleanSnapshotStorageRequest, ) -> Result<CleanupResult, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
       "id": "cleanup_invalid_workspaces",
@@ -1700,7 +1716,7 @@
       "visibility": "documented",
       "rustPath": "api::agentic_api::create_session",
       "sourceFile": "src/apps/desktop/src/api/agentic_api.rs",
-      "signature": "fn create_session( coordinator: State<'_, Arc<ConversationCoordinator>>, app_state: State<'_, AppState>, runtime: State<'_, DesktopRuntimeContext>, mut request: CreateSessionRequest, ) -> Result<CreateSessionResponse, String>",
+      "signature": "fn create_session( coordinator: State<'_, Arc<ConversationCoordinator>>, app_state: State<'_, AppState>, runtime: State<'_, DesktopRuntimeContext>, request: CreateSessionRequest, ) -> Result<CreateSessionResponse, String>",
       "remoteWorkspacePolicy": "LegacyUnaudited"
     },
     {
@@ -2140,6 +2156,22 @@
       "remoteWorkspacePolicy": "LocalOnly"
     },
     {
+      "id": "desktop_external_control",
+      "moduleId": "external_control",
+      "capabilityId": "setting.tools.desktop-control",
+      "capabilityIds": [
+        "setting.tools.desktop-control"
+      ],
+      "documentedItemIds": [
+        "setting.tools.desktop-control:external-control"
+      ],
+      "visibility": "documented",
+      "rustPath": "external_control::desktop_external_control",
+      "sourceFile": "src/apps/desktop/src/external_control.rs",
+      "signature": "fn desktop_external_control( webview: tauri::Webview, app: AppHandle, request: ControllerSettingsRequest, ) -> Result<Value, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
       "id": "dispatch_answer",
       "moduleId": "dispatch",
       "capabilityId": "feature.detached-dispatch",
@@ -2204,54 +2236,6 @@
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
-      "id": "dispatch_install_cli_cancel",
-      "moduleId": "dispatch",
-      "capabilityId": "feature.detached-dispatch",
-      "capabilityIds": [
-        "feature.detached-dispatch"
-      ],
-      "documentedItemIds": [
-        "feature.detached-dispatch:provision"
-      ],
-      "visibility": "documented",
-      "rustPath": "api::dispatch_api::dispatch_install_cli_cancel",
-      "sourceFile": "src/apps/desktop/src/api/dispatch_api.rs",
-      "signature": "fn dispatch_install_cli_cancel( state: State<'_, AppState>, request: DispatchConnectionRequest, ) -> Result<(), String>",
-      "remoteWorkspacePolicy": "WorkspaceAgnostic"
-    },
-    {
-      "id": "dispatch_install_cli_poll",
-      "moduleId": "dispatch",
-      "capabilityId": "feature.detached-dispatch",
-      "capabilityIds": [
-        "feature.detached-dispatch"
-      ],
-      "documentedItemIds": [
-        "feature.detached-dispatch:provision"
-      ],
-      "visibility": "documented",
-      "rustPath": "api::dispatch_api::dispatch_install_cli_poll",
-      "sourceFile": "src/apps/desktop/src/api/dispatch_api.rs",
-      "signature": "fn dispatch_install_cli_poll( state: State<'_, AppState>, request: DispatchInstallPollRequest, ) -> Result<DispatchInstallPoll, String>",
-      "remoteWorkspacePolicy": "WorkspaceAgnostic"
-    },
-    {
-      "id": "dispatch_install_cli_start",
-      "moduleId": "dispatch",
-      "capabilityId": "feature.detached-dispatch",
-      "capabilityIds": [
-        "feature.detached-dispatch"
-      ],
-      "documentedItemIds": [
-        "feature.detached-dispatch:provision"
-      ],
-      "visibility": "documented",
-      "rustPath": "api::dispatch_api::dispatch_install_cli_start",
-      "sourceFile": "src/apps/desktop/src/api/dispatch_api.rs",
-      "signature": "fn dispatch_install_cli_start( state: State<'_, AppState>, request: DispatchInstallStartRequest, ) -> Result<DispatchInstallStart, String>",
-      "remoteWorkspacePolicy": "WorkspaceAgnostic"
-    },
-    {
       "id": "dispatch_list_jobs",
       "moduleId": "dispatch",
       "capabilityId": "feature.detached-dispatch",
@@ -2313,22 +2297,6 @@
       "rustPath": "api::dispatch_api::dispatch_probe_target",
       "sourceFile": "src/apps/desktop/src/api/dispatch_api.rs",
       "signature": "fn dispatch_probe_target( state: State<'_, AppState>, request: DispatchProbeTargetRequest, ) -> Result<DispatchSshProbe, String>",
-      "remoteWorkspacePolicy": "WorkspaceAgnostic"
-    },
-    {
-      "id": "dispatch_provision_target",
-      "moduleId": "dispatch",
-      "capabilityId": "feature.detached-dispatch",
-      "capabilityIds": [
-        "feature.detached-dispatch"
-      ],
-      "documentedItemIds": [
-        "feature.detached-dispatch:provision"
-      ],
-      "visibility": "documented",
-      "rustPath": "api::dispatch_api::dispatch_provision_target",
-      "sourceFile": "src/apps/desktop/src/api/dispatch_api.rs",
-      "signature": "fn dispatch_provision_target( state: State<'_, AppState>, request: DispatchConnectionRequest, ) -> Result<DispatchProvisionTargetResult, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
@@ -2738,20 +2706,6 @@
       "sourceFile": "src/apps/desktop/src/frontend_workbench.rs",
       "signature": "fn frontend_update_candidate_ready( state: tauri::State<'_, Arc<FrontendWorkbenchManager>>, webview: tauri::Webview, request: FrontendUpdateDecisionRequest, ) -> Result<Value, String>",
       "remoteWorkspacePolicy": "LocalOnly"
-    },
-    {
-      "id": "gen_ui_provider_call",
-      "moduleId": "generative_ui",
-      "capabilityId": "feature.generative-ui",
-      "capabilityIds": [
-        "feature.generative-ui"
-      ],
-      "documentedItemIds": [],
-      "visibility": "implementation",
-      "rustPath": "api::generative_ui_api::gen_ui_provider_call",
-      "sourceFile": "src/apps/desktop/src/api/generative_ui_api.rs",
-      "signature": "fn gen_ui_provider_call(request: GenUIProviderRequest) -> Result<Value, String>",
-      "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
       "id": "generate_commit_message",
@@ -5203,6 +5157,22 @@
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
+      "id": "inspect_snapshot_storage",
+      "moduleId": "snapshot_service",
+      "capabilityId": "setting.data.storage",
+      "capabilityIds": [
+        "setting.data.storage"
+      ],
+      "documentedItemIds": [
+        "setting.data.storage:clean"
+      ],
+      "visibility": "documented",
+      "rustPath": "inspect_snapshot_storage",
+      "sourceFile": "src/apps/desktop/src/api/snapshot_service.rs",
+      "signature": "fn inspect_snapshot_storage( request: InspectSnapshotStorageRequest, ) -> Result<StorageOverview, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
       "id": "install_acp_client_cli",
       "moduleId": "acp_client",
       "capabilityId": "setting.tools.acp",
@@ -7546,6 +7516,22 @@
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
+      "id": "remote_connect_set_allowed",
+      "moduleId": "remote_connect",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:device-control-permission"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_connect_api::remote_connect_set_allowed",
+      "sourceFile": "src/apps/desktop/src/api/remote_connect_api.rs",
+      "signature": "fn remote_connect_set_allowed(request: SetRemoteControlRequest) -> Result<(), String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
       "id": "remote_connect_set_bot_verbose_mode",
       "moduleId": "remote_connect",
       "capabilityId": "feature.remote-connect",
@@ -9702,12 +9688,14 @@
     {
       "id": "speech_get_realtime_config",
       "moduleId": "speech",
-      "capabilityId": "feature.voice-input",
+      "capabilityId": null,
       "capabilityIds": [
-        "feature.voice-input"
+        "feature.voice-input",
+        "setting.application.pet"
       ],
       "documentedItemIds": [
-        "feature.voice-input:realtime-assistant-config"
+        "feature.voice-input:realtime-assistant-config",
+        "setting.application.pet:realtime-voice-call"
       ],
       "visibility": "documented",
       "rustPath": "speech_get_realtime_config",
@@ -9734,12 +9722,14 @@
     {
       "id": "speech_save_realtime_config",
       "moduleId": "speech",
-      "capabilityId": "feature.voice-input",
+      "capabilityId": null,
       "capabilityIds": [
-        "feature.voice-input"
+        "feature.voice-input",
+        "setting.application.pet"
       ],
       "documentedItemIds": [
-        "feature.voice-input:realtime-assistant-config"
+        "feature.voice-input:realtime-assistant-config",
+        "setting.application.pet:realtime-voice-call"
       ],
       "visibility": "documented",
       "rustPath": "speech_save_realtime_config",

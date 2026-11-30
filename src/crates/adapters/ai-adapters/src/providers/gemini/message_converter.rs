@@ -377,59 +377,22 @@ impl GeminiMessageConverter {
             return Vec::new();
         }
 
-        let parsed = match serde_json::from_str::<Value>(content) {
-            Ok(parsed) if parsed.is_array() => parsed,
-            _ => return vec![json!({ "text": content })],
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(content) else {
+            return vec![json!({ "text": content })];
         };
-
-        let mut parts = Vec::new();
-
-        if let Some(items) = parsed.as_array() {
-            for item in items {
-                let item_type = item.get("type").and_then(Value::as_str);
-                match item_type {
-                    Some("text") | Some("input_text") | Some("output_text") => {
-                        if let Some(text) = item.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                parts.push(json!({ "text": text }));
-                            }
-                        }
-                    }
-                    Some("image_url") if !is_model_role => {
-                        if let Some(url) = item.get("image_url").and_then(|value| {
-                            value
-                                .get("url")
-                                .and_then(Value::as_str)
-                                .or_else(|| value.as_str())
-                        }) {
-                            if let Some(part) = Self::convert_image_url_to_part(url) {
-                                parts.push(part);
-                            }
-                        }
-                    }
-                    Some("image") if !is_model_role => {
-                        let source = item.get("source");
-                        let mime_type = source
-                            .and_then(|value| value.get("media_type"))
-                            .and_then(Value::as_str);
-                        let data = source
-                            .and_then(|value| value.get("data"))
-                            .and_then(Value::as_str);
-
-                        if let (Some(mime_type), Some(data)) = (mime_type, data) {
-                            parts.push(json!({
-                                "inlineData": {
-                                    "mimeType": mime_type,
-                                    "data": data,
-                                }
-                            }));
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        if !Self::is_content_parts(&items, is_model_role) {
+            return vec![json!({ "text": content })];
         }
-
+        let parts: Vec<_> = items
+            .iter()
+            .filter_map(|item| {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    return (!text.is_empty()).then(|| json!({ "text": text }));
+                }
+                let (mime, data) = Self::inline_image_payload(item)?;
+                Some(json!({"inlineData": {"mimeType": mime, "data": data}}))
+            })
+            .collect();
         if parts.is_empty() {
             vec![json!({ "text": content })]
         } else {
@@ -437,25 +400,79 @@ impl GeminiMessageConverter {
         }
     }
 
-    fn convert_image_url_to_part(url: &str) -> Option<Value> {
-        let prefix = "data:";
-        if !url.starts_with(prefix) {
-            warn!("Gemini currently supports inline data URLs for image parts; skipping unsupported image URL");
-            return None;
-        }
+    pub(crate) fn is_user_content_parts(items: &[Value]) -> bool {
+        Self::is_content_parts(items, false)
+    }
 
-        let rest = &url[prefix.len()..];
-        let (mime_type, data) = rest.split_once(";base64,")?;
-        if mime_type.is_empty() || data.is_empty() {
-            return None;
-        }
+    fn is_content_parts(items: &[Value], is_model_role: bool) -> bool {
+        // A bare array of objects with a text property can be ordinary user JSON.
+        items
+            .iter()
+            .any(|item| item.get("type").is_some() || Self::inline_image_payload(item).is_some())
+            && items.iter().all(|item| {
+                let Some(fields) = item.as_object() else {
+                    return false;
+                };
+                let kind = item["type"].as_str();
+                let text = match kind {
+                    Some("text" | "input_text" | "output_text") => fields.len() == 2,
+                    None if !is_model_role => fields.len() == 1,
+                    _ => false,
+                } && item["text"].is_string();
+                text || (!is_model_role && Self::inline_image_payload(item).is_some())
+            })
+    }
 
-        Some(json!({
-            "inlineData": {
-                "mimeType": mime_type,
-                "data": data,
+    fn inline_image_payload(item: &Value) -> Option<(&str, &str)> {
+        let fields = item.as_object()?;
+        let kind = item.get("type");
+        let payload = match kind {
+            None if fields.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "inlineData" | "inline_data" | "mediaResolution" | "media_resolution"
+                )
+            }) =>
+            {
+                item.get("inlineData").or_else(|| item.get("inline_data"))?
             }
-        }))
+            Some(kind) if kind == "image" && fields.len() == 2 => item.get("source")?,
+            Some(kind)
+                if (kind == "image_url" || kind == "input_image")
+                    && fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "type" | "image_url" | "detail")) =>
+            {
+                let value = item.get("image_url")?;
+                let url = value.as_str().or_else(|| {
+                    let fields = value.as_object()?;
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "url" | "detail"))
+                        .then(|| value["url"].as_str())
+                        .flatten()
+                })?;
+                let (mime, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+                return (!mime.is_empty() && !data.is_empty()).then_some((mime, data));
+            }
+            _ => return None,
+        };
+        let fields = payload.as_object()?;
+        if !fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "mimeType" | "mime_type" | "media_type" | "data"
+            ) || (kind.is_some() && key == "type" && payload["type"] == "base64")
+        }) {
+            return None;
+        }
+        let mime = payload
+            .get("mimeType")
+            .or_else(|| payload.get("mime_type"))
+            .or_else(|| payload.get("media_type"))?
+            .as_str()?;
+        let data = payload["data"].as_str()?;
+        (!mime.is_empty() && !data.is_empty()).then_some((mime, data))
     }
 
     fn parse_tool_response(content: Option<&str>) -> Value {
@@ -488,13 +505,31 @@ impl GeminiMessageConverter {
                                 Value::Object(
                                     properties
                                         .into_iter()
-                                        .map(|(name, schema)| {
-                                            (name, Self::strip_unsupported_schema_fields(schema))
+                                        .filter_map(|(name, schema)| match schema {
+                                            // JSON Schema boolean forms: `true` accepts any
+                                            // value, `false` forbids the property.
+                                            Value::Bool(true) => Some((name, json!({}))),
+                                            Value::Bool(false) => None,
+                                            schema => Some((
+                                                name,
+                                                Self::strip_unsupported_schema_fields(schema),
+                                            )),
                                         })
                                         .collect(),
                                 ),
                             );
                         }
+                        continue;
+                    }
+
+                    if key == "items" {
+                        // Gemini only accepts a single item schema. Tuple (`items: [...]`)
+                        // and boolean forms become an unconstrained element schema.
+                        let items = match value {
+                            Value::Object(_) => Self::strip_unsupported_schema_fields(value),
+                            _ => json!({}),
+                        };
+                        sanitized.insert(key, items);
                         continue;
                     }
 
@@ -523,6 +558,23 @@ impl GeminiMessageConverter {
                     }
                     sanitized.insert("type".to_string(), Value::String(schema_type));
                 }
+                if !sanitized.contains_key("type") {
+                    // JSON Schema allows untyped schemas whose `properties` / `items`
+                    // only constrain matching instances, but Gemini only accepts those
+                    // keywords on OBJECT / ARRAY schemas. Infer the structural type.
+                    if sanitized.contains_key("properties") {
+                        sanitized.insert("type".to_string(), json!("object"));
+                    } else if sanitized.contains_key("items") {
+                        sanitized.insert("type".to_string(), json!("array"));
+                    } else if sanitized
+                        .get("enum")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| values.iter().all(Value::is_string))
+                    {
+                        sanitized.insert("type".to_string(), json!("string"));
+                    }
+                }
+                Self::drop_keywords_incompatible_with_type(&mut sanitized);
                 if nullable {
                     sanitized.insert("nullable".to_string(), Value::Bool(true));
                 }
@@ -536,6 +588,83 @@ impl GeminiMessageConverter {
                     .collect(),
             ),
             other => other,
+        }
+    }
+
+    /// Gemini validates schema keywords against the schema `type` and rejects a request
+    /// that carries, for example, `items` on a STRING or `properties` on an ARRAY.
+    /// Mixed-type unions and `type` arrays collapse to a single type here, so drop the
+    /// keywords that the selected type cannot carry. This only loosens constraints.
+    fn drop_keywords_incompatible_with_type(schema: &mut Map<String, Value>) {
+        let Some(schema_type) = schema
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+        else {
+            if schema
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|values| !values.iter().all(Value::is_string))
+            {
+                schema.remove("enum");
+            }
+            return;
+        };
+        let is_number = matches!(schema_type.as_str(), "number" | "integer");
+
+        if schema_type == "object" {
+            let property_names: Option<Vec<String>> = schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|properties| properties.keys().cloned().collect());
+            // Gemini rejects `required` entries that are not declared in `properties`.
+            match (schema.get_mut("required"), property_names) {
+                (Some(Value::Array(required)), Some(names)) => {
+                    required.retain(|name| {
+                        name.as_str()
+                            .is_some_and(|name| names.iter().any(|known| known == name))
+                    });
+                    if required.is_empty() {
+                        schema.remove("required");
+                    }
+                }
+                (Some(_), _) => {
+                    schema.remove("required");
+                }
+                (None, _) => {}
+            }
+        } else {
+            schema.remove("properties");
+            schema.remove("required");
+        }
+        if schema_type != "array" {
+            schema.remove("items");
+            schema.remove("minItems");
+            schema.remove("maxItems");
+        }
+        if schema_type != "string" {
+            schema.remove("minLength");
+            schema.remove("maxLength");
+            schema.remove("pattern");
+        }
+        if !is_number {
+            schema.remove("minimum");
+            schema.remove("maximum");
+        }
+
+        if let Some(values) = schema.get_mut("enum") {
+            // Gemini only accepts string enums on STRING schemas.
+            let keep = schema_type == "string"
+                && match values {
+                    Value::Array(values) => {
+                        values.retain(Value::is_string);
+                        !values.is_empty()
+                    }
+                    _ => false,
+                };
+            if !keep {
+                schema.remove("enum");
+            }
         }
     }
 
@@ -774,6 +903,42 @@ mod tests {
     }
 
     #[test]
+    fn native_user_images_stay_in_order_with_text_on_the_gemini_wire() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1j8AAAAASUVORK5CYII=";
+        let message = Message::user(
+            json!([
+                {"inline_data": {"mime_type": "image/png", "data": png}},
+                {"text": "Compare the two images"},
+                {"inlineData": {"mimeType": "image/png", "data": png}},
+                {"text": "Report the differences"}
+            ])
+            .to_string(),
+        );
+        let (_, contents) = GeminiMessageConverter::convert_messages(vec![message], "gemini");
+        assert_eq!(
+            contents,
+            vec![json!({"role": "user", "parts": [
+                {"inlineData": {"mimeType": "image/png", "data": png}},
+                {"text": "Compare the two images"},
+                {"inlineData": {"mimeType": "image/png", "data": png}},
+                {"text": "Report the differences"}
+            ]})]
+        );
+
+        for literal in [
+            r#"[{"text":"example JSON"}]"#,
+            r#"[{"type":"text","text":""}]"#,
+            r#"[{"id":7,"text":"first item"},{"inlineData":{"reference":"attachment-1"}}]"#,
+        ] {
+            let (_, contents) = GeminiMessageConverter::convert_messages(
+                vec![Message::user(literal.into())],
+                "gemini",
+            );
+            assert_eq!(contents[0]["parts"], json!([{"text": literal}]));
+        }
+    }
+
+    #[test]
     fn converts_data_url_images_to_inline_data() {
         let messages = vec![Message {
             role: "user".to_string(),
@@ -902,6 +1067,101 @@ mod tests {
             schema["properties"]["typed_array"]["items"]["type"],
             json!("string")
         );
+    }
+
+    #[test]
+    fn infers_structural_type_for_untyped_properties_and_items() {
+        let schema = GeminiMessageConverter::sanitize_schema(json!({
+            "type": "object",
+            "properties": {
+                "paragraphs": {
+                    "type": "array",
+                    "items": {
+                        "description": "String or paragraph object.",
+                        "properties": { "text": { "type": "string" } },
+                        "additionalProperties": true
+                    }
+                },
+                "rows": {
+                    "description": "2-D array or integer.",
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "properties": {
+                                "value": {},
+                                "formula": { "type": "string" }
+                            }
+                        }
+                    }
+                },
+                "untyped_leaf": { "description": "Anything." }
+            }
+        }));
+
+        let props = &schema["properties"];
+        assert_eq!(props["paragraphs"]["items"]["type"], json!("object"));
+        assert_eq!(props["rows"]["type"], json!("array"));
+        assert_eq!(props["rows"]["items"]["type"], json!("array"));
+        assert_eq!(props["rows"]["items"]["items"]["type"], json!("object"));
+        assert!(props["untyped_leaf"].get("type").is_none());
+        assert!(props["rows"]["items"]["items"]["properties"]["value"]
+            .get("type")
+            .is_none());
+    }
+
+    #[test]
+    fn drops_keywords_that_conflict_with_the_collapsed_union_type() {
+        let schema = GeminiMessageConverter::sanitize_schema(json!({
+            "type": "object",
+            "properties": {
+                "string_or_list": {
+                    "anyOf": [
+                        { "type": "string", "minLength": 1 },
+                        { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+                    ]
+                },
+                "list_or_string": {
+                    "type": ["array", "string"],
+                    "items": { "type": "string" },
+                    "maxLength": 10
+                },
+                "level": { "type": "integer", "enum": [1, 2, 3], "minimum": 1 },
+                "mode": { "type": ["string", "null"], "enum": ["fast", "slow", null] },
+                "untyped_choice": { "enum": ["a", "b"] },
+                "untyped_numeric_choice": { "enum": [1, 2] },
+                "tuple": { "type": "array", "items": [{ "type": "string" }, { "type": "integer" }] },
+                "any_value": true,
+                "never": false
+            },
+            "required": ["string_or_list", "never", "missing"]
+        }));
+
+        let props = &schema["properties"];
+        assert_eq!(props["string_or_list"]["type"], json!("string"));
+        assert_eq!(props["string_or_list"]["minLength"], json!(1));
+        assert!(props["string_or_list"].get("items").is_none());
+        assert!(props["string_or_list"].get("minItems").is_none());
+
+        assert_eq!(props["list_or_string"]["type"], json!("array"));
+        assert_eq!(props["list_or_string"]["items"]["type"], json!("string"));
+        assert!(props["list_or_string"].get("maxLength").is_none());
+
+        assert_eq!(props["level"]["type"], json!("integer"));
+        assert_eq!(props["level"]["minimum"], json!(1));
+        assert!(props["level"].get("enum").is_none());
+
+        assert_eq!(props["mode"]["type"], json!("string"));
+        assert_eq!(props["mode"]["nullable"], json!(true));
+        assert_eq!(props["mode"]["enum"], json!(["fast", "slow"]));
+
+        assert_eq!(props["untyped_choice"]["type"], json!("string"));
+        assert!(props["untyped_numeric_choice"].get("enum").is_none());
+        assert!(props["untyped_numeric_choice"].get("type").is_none());
+
+        assert_eq!(props["tuple"]["items"], json!({}));
+        assert_eq!(props["any_value"], json!({}));
+        assert!(props.get("never").is_none());
+        assert_eq!(schema["required"], json!(["string_or_list"]));
     }
 
     #[test]

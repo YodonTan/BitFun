@@ -101,7 +101,9 @@ describe('PeerConnectionManager attach', () => {
             session_trajectory_v1: true,
             btw_initial_model_selection_v1: true,
             btw_model_pool_selection_v1: true,
+            btw_model_defaults_v1: true,
             magpie_discovery_v1: true,
+            subagent_model_override_policy_v1: true,
           },
         },
       }),
@@ -121,6 +123,8 @@ describe('PeerConnectionManager attach', () => {
     expect(caps.sessionTrajectoryV1).toBe(true);
     expect(caps.btwInitialModelSelectionV1).toBe(true);
     expect(caps.btwModelPoolSelectionV1).toBe(true);
+    expect(caps.btwModelDefaultsV1).toBe(true);
+    expect(caps.subagentModelOverridePolicyV1).toBe(true);
     expect(caps.magpieDiscoveryV1).toBe(true);
   });
 
@@ -154,6 +158,7 @@ describe('PeerConnectionManager attach', () => {
     expect(desktop.getState().capabilities.sessionTrajectoryV1).toBe(false);
     expect(desktop.getState().capabilities.btwInitialModelSelectionV1).toBe(false);
     expect(desktop.getState().capabilities.btwModelPoolSelectionV1).toBe(false);
+    expect(desktop.getState().capabilities.btwModelDefaultsV1).toBe(false);
     expect(desktop.getState().capabilities.magpieDiscoveryV1).toBe(false);
     expect(desktop.getState().capabilities.chatMcpCatalogV1).toBe(false);
 
@@ -492,6 +497,16 @@ describe('PeerConnectionManager host readiness and attachment status', () => {
     expect(rpc.commands.filter(call => call.command === 'peer_control_attach')).toHaveLength(2);
     expect(reattached).toHaveBeenCalledExactlyOnceWith('peer-1');
     expect(manager.get('peer-1')?.getState().health).toBe('ready');
+  });
+
+  it('restores a controller-only attachment after a legacy host publishes its roster', async () => {
+    const rpc = pingRpc(() => ({ host_type: 'cli', capabilities: {} }));
+    const manager = createManager(rpc.deviceRpc);
+    await manager.connect('peer-1', 'Studio');
+    manager.reportPresence(['peer-1'], true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rpc.commands.filter(call => call.command === 'peer_control_attach')).toHaveLength(2);
+    expect(manager.list()[0].health).toBe('ready');
   });
 
   it('ignores caller_attached from a host that does not advertise the capability', async () => {
@@ -1104,7 +1119,10 @@ describe('PeerConnectionManager recovery races', () => {
     expect(connection.getState().health).toBe('ready');
   });
 
-  it('re-attaches when presence drops during an already running keepalive', async () => {
+  it.each([
+    { name: 'the peer drops offline', online: [] as string[], controllerOnly: false },
+    { name: 'a legacy peer refreshes a controller-only roster', online: ['peer-1'], controllerOnly: true },
+  ])('re-attaches when $name during an already running keepalive', async ({ online, controllerOnly }) => {
     const rpc = createRpc();
     const ping = deferred<string>();
     let pingCount = 0;
@@ -1114,7 +1132,7 @@ describe('PeerConnectionManager recovery races', () => {
     }));
     const connection = await manager.connect('peer-1', 'Studio');
     await vi.advanceTimersByTimeAsync(KEEPALIVE_MS);
-    manager.reportPresence([]);
+    manager.reportPresence(online, controllerOnly);
     ping.resolve(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: { host_type: 'desktop', capabilities: {} } }));
     await vi.advanceTimersByTimeAsync(0);
     expect(connection.getState().health).toBe('ready');
