@@ -18,6 +18,13 @@
 //!   command, never as an eligible scope and never by naming a partition;
 //! - disabling is a compare-and-swap: a stale generation is refused, and the owner of the
 //!    scope releases it after the pass this call triggers;
+//! - an OFF switch keeps the partition and the decision the enable committed, a governance
+//!    pass over that scope writes nothing into the partition, and turning the workspace back
+//!    on costs a fresh preparation plus a fresh check of the legacy source;
+//! - a sibling workspace of the same project reads exactly what it read before while another
+//!    one is switched on and off, keeps no control record of its own, and the shared legacy
+//!    source stays byte-identical;
+//! - a decision that defers recall is visible in the projected assignment counts;
 //! - a host that stopped reports the surface as unavailable instead of pretending;
 //! - the status declares the three P3 delivery profiles this build wired, in declaration
 //!    order, whichever host state it reports.
@@ -37,6 +44,8 @@ use openbitfun_services_core::workspace_intelligence_store::{
     ControlFieldUpdate, ControlGenerationExpectation, WorkspaceIntelligenceControlPatch,
     WorkspaceIntelligenceStore,
 };
+
+use sha2::{Digest, Sha256};
 
 use crate::infrastructure::PathManager;
 use crate::service::workspace_intelligence::host::WorkspaceIntelligenceHost;
@@ -235,6 +244,36 @@ fn partitions(paths: &PathManager) -> usize {
         .count()
 }
 
+/// SHA-256 over every file of every cognition partition, in name order.
+///
+/// A test that claims a governance pass wrote nothing into a partition compares this
+/// value across the pass. It is a whole-store digest on purpose: a cursor advance and a
+/// new entry are the same failure for a scope that reads off, and both change bytes.
+fn partition_digest(paths: &PathManager) -> String {
+    let mut files: Vec<std::path::PathBuf> =
+        std::fs::read_dir(paths.workspace_intelligence_cognition_dir())
+        .map(|entries| {
+            entries
+                .map(|entry| entry.expect("readable entry").path())
+                .filter(|path| path.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut hasher = Sha256::new();
+    hasher.update((files.len() as u64).to_le_bytes());
+    for file in files {
+        hasher.update(
+            file.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        hasher.update(std::fs::read(&file).expect("the partition file must be readable"));
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 /// The stable fingerprint of the current legacy source, as a surface would echo it back.
 fn fingerprint_of(paths: &PathManager) -> FingerprintDto {
     let preview = read_legacy_preview(&paths.memories_database_file(), &paths.memories_root_dir());
@@ -259,6 +298,17 @@ fn decision_input(paths: &PathManager) -> MigrationDecisionInput {
             key: "legacy-thread-0".to_owned(),
             workspace: None,
         }],
+    }
+}
+
+/// The same submitted decision under another idempotency key, against the current source.
+///
+/// A second enable of one workspace is a new decision, not a replay of the first one: the
+/// stored key decides whether a confirmation replays an enable or conflicts with it.
+fn decision_input_for(paths: &PathManager, idempotency_key: &str) -> MigrationDecisionInput {
+    MigrationDecisionInput {
+        idempotency_key: idempotency_key.to_owned(),
+        ..decision_input(paths)
     }
 }
 
@@ -1227,4 +1277,313 @@ async fn measure_app_status_cost_by_scope_count() {
         drop(host);
         drop(temp);
     }
+}
+
+/// The OFF switch keeps the partition and everything the enable committed, and switching
+/// the workspace back on costs a fresh source and authority check.
+///
+/// Regression this catches: an OFF path that deletes, truncates or rewrites the cognition
+/// partition (rolling back content the user already committed), a governance pass that keeps
+/// writing a cursor or an entry into a scope that reads off, a `confirm_enable` that can be
+/// replayed straight after a disable without a new preparation, and a re-enable that
+/// accepts a preview taken against a source that has since moved.
+#[tokio::test]
+async fn a_disabled_workspace_keeps_its_partition_and_a_re_enable_rechecks_the_source() {
+    const SECOND_DECISION_KEY: &str = "decision-2";
+
+    let fixture = fixture(2).await;
+    let host = host_of(&fixture).await;
+    let app = host.app();
+
+    // ON: one confirmation stores the decision, switches the scope on and opens one partition.
+    app.prepare_enable(WORKSPACE_ID)
+        .await
+        .expect("the preparation must succeed");
+    let enabled = app
+        .confirm_enable(WORKSPACE_ID, decision_input(&fixture.paths))
+        .await
+        .expect("the confirmation must succeed");
+    assert_eq!(enabled.outcome, "enabled");
+    let enabled_generation = enabled.generation.expect("a confirmed enable reports its generation");
+    assert_eq!(partitions(&fixture.paths), 1);
+
+    // OFF: the partition survives, the committed decision stays readable, and this host now
+    // reports the scope as off under the generation the disable wrote.
+    let disabled = app
+        .disable(WORKSPACE_ID, enabled_generation)
+        .await
+        .expect("the disable must succeed");
+    assert!(disabled.changed);
+    assert_eq!(partitions(&fixture.paths), 1, "OFF never deletes the partition");
+    let row = app
+        .scope_status(WORKSPACE_ID)
+        .await
+        .expect("a disabled workspace must stay projectable");
+    assert_eq!(row.tier, "off");
+    assert_eq!(row.availability, "available");
+    assert_eq!(row.generation, Some(disabled.generation));
+    let committed = row
+        .migration
+        .expect("the decision the enable committed is not rolled back by OFF");
+    assert_eq!(committed.idempotency_key, DECISION_KEY);
+    assert_eq!(committed.assignment_counts.keep_shared, 1);
+
+    // A governance pass over a workspace that reads off writes nothing into its partition:
+    // no cursor advance and no new entry. The digest is the whole store, so either would
+    // change it.
+    let digest_after_off = partition_digest(&fixture.paths);
+    host.evaluate_for_tests().await;
+    host.evaluate_for_tests().await;
+    assert_eq!(
+        partition_digest(&fixture.paths),
+        digest_after_off,
+        "a pass over an off scope must write nothing into its partition"
+    );
+    let still_off = app
+        .scope_status(WORKSPACE_ID)
+        .await
+        .expect("a disabled workspace must stay projectable");
+    assert_eq!(still_off.tier, "off");
+
+    // Restoring the switch is not a toggle: the OFF left nothing prepared, so a confirmation
+    // without a fresh preparation is refused instead of reusing the old one.
+    let unprepared = app
+        .confirm_enable(
+            WORKSPACE_ID,
+            decision_input_for(&fixture.paths, SECOND_DECISION_KEY),
+        )
+        .await
+        .expect_err("a disabled workspace is not prepared for a confirmation");
+    assert_eq!(unprepared, AppRefusal::NotPrepared);
+    assert_eq!(partition_digest(&fixture.paths), digest_after_off);
+
+    // A fresh preparation plus a preview taken before the legacy source moved is refused,
+    // and the workspace keeps exactly the state OFF left it in.
+    app.prepare_enable(WORKSPACE_ID)
+        .await
+        .expect("the preparation must succeed");
+    let stale = decision_input_for(&fixture.paths, SECOND_DECISION_KEY);
+    append_legacy_row(&fixture.paths.memories_database_file());
+    let moved = app
+        .confirm_enable(WORKSPACE_ID, stale)
+        .await
+        .expect_err("a preview from before the source moved must refuse");
+    assert_eq!(moved, AppRefusal::SourceChanged);
+    let after_refusal = app
+        .scope_status(WORKSPACE_ID)
+        .await
+        .expect("a refused confirmation leaves a projectable workspace");
+    assert_eq!(after_refusal.tier, "off");
+    assert_eq!(after_refusal.generation, Some(disabled.generation));
+    assert_eq!(
+        after_refusal
+            .migration
+            .expect("the refused confirmation kept the previous decision")
+            .idempotency_key,
+        DECISION_KEY
+    );
+    assert_eq!(
+        partition_digest(&fixture.paths),
+        digest_after_off,
+        "a refused confirmation writes nothing"
+    );
+    assert_eq!(partitions(&fixture.paths), 1);
+
+    // The same source, read again through a fresh preview, does confirm: the re-enable
+    // re-observes the source instead of recomputing the stored decision.
+    let _ = app.cancel_enable(WORKSPACE_ID).await;
+    app.prepare_enable(WORKSPACE_ID)
+        .await
+        .expect("a refused confirmation must not keep the scope lease");
+    let reenabled = app
+        .confirm_enable(
+            WORKSPACE_ID,
+            decision_input_for(&fixture.paths, SECOND_DECISION_KEY),
+        )
+        .await
+        .expect("a fresh preview must confirm");
+    assert_eq!(reenabled.outcome, "enabled");
+    assert!(
+        reenabled
+            .generation
+            .expect("a confirmed enable reports its generation")
+            > disabled.generation,
+        "the re-enable writes a strictly newer generation"
+    );
+    assert_eq!(
+        partitions(&fixture.paths),
+        1,
+        "the re-enable reuses the partition instead of creating a second one"
+    );
+}
+
+/// One workspace of a main project can be switched on and off without its sibling reading
+/// any different and without the legacy source being touched.
+///
+/// Both records name the same project root, which is the shape the design calls "the same
+/// main project": two workspaces over one repository.
+///
+/// Regression this catches: a control write, a partition or a latch that leaks from one
+/// workspace to another of the same project (a second control record or partition where
+/// only the switched workspace may have one), and any enable/disable path that rewrites
+/// the legacy Memory database or attributes another workspace's rows to the sibling. A
+/// record addressed by the project root instead of the scope would simply be invisible
+/// to the sibling's reads, so it is the record count that catches it, not the sibling row.
+#[tokio::test]
+async fn a_sibling_workspace_of_the_same_project_stays_off_and_untouched() {
+    const SIBLING: &str = "workspace-sibling";
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let paths = test_path_manager(&temp.path().join("user"));
+    let root = temp.path().join("workspace");
+    seed_local_workspace(&paths, WORKSPACE_ID, &root)
+        .await
+        .expect("seed this workspace");
+    seed_local_workspace(&paths, SIBLING, &root)
+        .await
+        .expect("seed the sibling workspace over the same project root");
+    seed_legacy_memory_rows(&paths, 1)
+        .await
+        .expect("seed the legacy memory source");
+    // One row names the shared project root, so both workspaces can attribute it and a
+    // changed attribution is observable rather than invisible.
+    insert_legacy_row(
+        &paths.memories_database_file(),
+        "thread-shared",
+        &root.to_string_lossy(),
+    );
+    let legacy_bytes = std::fs::read(paths.memories_database_file())
+        .expect("the legacy database must be readable");
+
+    let host = WorkspaceIntelligenceHost::bootstrap(
+        Arc::clone(&paths),
+        None,
+        WorkspaceIntelligenceHostSurface::Desktop,
+        RuntimeDeployment::Embedded,
+    )
+    .await;
+    let app = host.app();
+    let sibling_before = app
+        .preview_legacy(SIBLING)
+        .await
+        .expect("the sibling preview must be readable");
+    assert_eq!(
+        sibling_before.attributed.len(),
+        1,
+        "the shared row is attributed to the sibling as well"
+    );
+    assert_eq!(sibling_before.attributed[0].thread_id, "thread-shared");
+
+    // Switch this workspace on and off again, end to end through the facade.
+    app.prepare_enable(WORKSPACE_ID)
+        .await
+        .expect("the preparation must succeed");
+    let enabled = app
+        .confirm_enable(WORKSPACE_ID, decision_input(&paths))
+        .await
+        .expect("the confirmation must succeed");
+    let disabled = app
+        .disable(
+            WORKSPACE_ID,
+            enabled.generation.expect("a confirmed enable reports its generation"),
+        )
+        .await
+        .expect("the disable must succeed");
+    assert!(disabled.changed);
+
+    // The sibling never gained a switch of its own: it has no control record at all, so
+    // nothing is left behind for it to read, and its projection stays OFF with no authority.
+    let sibling_scope = scope_key_of(&paths, SIBLING).await;
+    let sibling_record = control_store(&paths)
+        .read(&sibling_scope)
+        .await
+        .expect("the control root must stay readable");
+    assert!(
+        sibling_record.is_none(),
+        "one workspace's switch stores no record for its sibling"
+    );
+    let sibling_row = app
+        .scope_status(SIBLING)
+        .await
+        .expect("the sibling must stay projectable");
+    assert_eq!(sibling_row.tier, "off");
+    assert_eq!(sibling_row.availability, "available");
+    assert_eq!(sibling_row.generation, None);
+    assert_eq!(sibling_row.migration, None);
+
+    // It also reads exactly what it read before this workspace was touched, and the legacy
+    // source those rows come from is byte-identical.
+    let sibling_after = app
+        .preview_legacy(SIBLING)
+        .await
+        .expect("the sibling preview must still be readable");
+    assert_eq!(
+        sibling_after, sibling_before,
+        "the sibling's projection of the shared legacy source is unchanged"
+    );
+    assert_eq!(
+        std::fs::read(paths.memories_database_file()).expect("read the legacy database back"),
+        legacy_bytes,
+        "switching one workspace on and off never rewrites the legacy source"
+    );
+    // Exactly one partition and one control record exist in this user-data root, and both
+    // belong to the workspace that was switched on: a write keyed on the shared project
+    // root would show up here as a second record.
+    assert_eq!(partitions(&paths), 1);
+    assert_eq!(control_records(&paths), 1);
+}
+
+/// A decision that defers recall is visible in the projection a surface renders.
+///
+/// Regression this catches: a `defer_recall` assignment that is validated and stored but
+/// counted nowhere (so the page cannot say "this content is not recalled yet"), and the
+/// camel-case wire key a surface reads disappearing from the status payload.
+#[tokio::test]
+async fn a_deferred_recall_decision_is_visible_in_the_projected_counts() {
+    let fixture = fixture(2).await;
+    let host = host_of(&fixture).await;
+    let app = host.app();
+    app.prepare_enable(WORKSPACE_ID)
+        .await
+        .expect("the preparation must succeed");
+    let mut decision = decision_input(&fixture.paths);
+    decision.assignments = vec![
+        AssignmentInput {
+            kind: "keep_shared".to_owned(),
+            key: "legacy-thread-0".to_owned(),
+            workspace: None,
+        },
+        AssignmentInput {
+            kind: "defer_recall".to_owned(),
+            key: "legacy-thread-1".to_owned(),
+            workspace: None,
+        },
+    ];
+    let report = app
+        .confirm_enable(WORKSPACE_ID, decision)
+        .await
+        .expect("a decision that defers recall must confirm");
+    assert_eq!(report.outcome, "enabled");
+
+    let row = app
+        .scope_status(WORKSPACE_ID)
+        .await
+        .expect("the enabled workspace must be projectable");
+    let migration = row.migration.expect("the confirmation stored a decision");
+    assert_eq!(migration.assignment_counts.keep_shared, 1);
+    assert_eq!(migration.assignment_counts.assign_to, 0);
+    assert_eq!(
+        migration.assignment_counts.defer_recall, 1,
+        "a deferred assignment must be counted"
+    );
+
+    // The batch projection carries the same counts, under the key a surface reads.
+    let status = app.status().await;
+    let projected = row_of(&status, WORKSPACE_ID)
+        .migration
+        .clone()
+        .expect("the pass projects the stored decision");
+    assert_eq!(projected.assignment_counts.defer_recall, 1);
+    let json = serde_json::to_string(&status).expect("the status must serialize");
+    assert!(json.contains("\"deferRecall\":1"), "{json}");
 }

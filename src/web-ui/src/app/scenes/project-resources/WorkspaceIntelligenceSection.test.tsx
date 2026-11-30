@@ -785,3 +785,34 @@ it('reports any other OFF refusal with the localized reason and its technical de
   expect(part('tier')).toBeNull();
   expect(part('disableNotice')).toBeNull();
 });
+
+/** A second project of the same page, with the row a fresh OFF workspace projects. */
+const otherWorkspace: WorkspaceInfo = { ...workspace, id: 'project-b', name: 'Project B', rootPath: '/b' };
+const otherRow: WorkspaceIntelligenceScopeStatus = { workspaceId: 'project-b', tier: 'off',
+  availability: 'available', controlFault: null, degraded: false, hostState: 'disabled', block: null,
+  bindingReviewRequired: false, migration: null, generation: null };
+
+it('keeps a late answer read for the previous project out of the project that replaced it', async () => {
+  // Regression: a card that fenced a settled read by "still mounted and this surface is still
+  // current" would paint the previous project's row in the next project's card, because both
+  // checks stay true across a project switch on one surface. Only the per-read order drops it.
+  let settlePrevious!: (value: unknown) => void;
+  mocks.status.mockReturnValueOnce(new Promise(resolve => { settlePrevious = resolve; }));
+  await render();
+  mocks.status.mockResolvedValue(status({ scopes: [otherRow] }));
+  await act(async () => { root.render(<WorkspaceIntelligenceSection workspace={otherWorkspace}
+    scope={getActiveSurfaceScope()} isActive onEnableRequested={enableRequested} />); });
+  await flush();
+  expect(part('tier')?.textContent).toBe('intelligence.tier.off');
+  expect(part('migration')).toBeNull();
+
+  await act(async () => { settlePrevious(status()); });
+  await flush();
+  // The late answer for the first project carried an intelligent tier, a migration summary, a
+  // degraded availability and a control fault. None of them may appear under the second one.
+  expect(part('tier')?.textContent).toBe('intelligence.tier.off');
+  expect(part('migration')).toBeNull();
+  expect(part('degraded')).toBeNull();
+  expect(part('controlFault')).toBeNull();
+  expect(mocks.listEntries).toHaveBeenLastCalledWith('project-b');
+});

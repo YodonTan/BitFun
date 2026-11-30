@@ -261,3 +261,36 @@ it('treats an already enabled workspace as an accepted confirmation instead of a
   expect(button('retry')).toBeNull();
   expect(mocks.cancel).not.toHaveBeenCalled();
 });
+
+it('moves the focus into the open dialog and hands it back when the page closes it', async () => {
+  // Regression: a dialog that opens without moving the focus leaves the keyboard on the page
+  // behind it, so the first Tab and the Escape that has to cancel this dialog never reach it;
+  // and one that closes without restoring the focus drops the user back to the document body
+  // instead of the control they opened it from.
+  mocks.preview.mockResolvedValue(legacyPreview);
+  const trigger = document.createElement('button');
+  trigger.textContent = 'intelligence.enable.action';
+  document.body.append(trigger);
+  trigger.focus();
+  expect(document.activeElement).toBe(trigger);
+
+  await render();
+  const surface = document.querySelector('[role="dialog"]');
+  expect(surface).not.toBeNull();
+  expect(surface!.contains(document.activeElement)).toBe(true);
+  expect(document.activeElement).not.toBe(trigger);
+
+  // Escape cancels the open decisions from inside the dialog, so nothing is prepared.
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  await flush();
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(mocks.prepare).not.toHaveBeenCalled();
+
+  // The page takes the dialog away, and the trigger it was opened from has the focus again.
+  await act(async () => { root.render(<span />); });
+  await flush();
+  expect(document.activeElement).toBe(trigger);
+  trigger.remove();
+});
