@@ -379,6 +379,24 @@ async fn an_incomplete_observation_reports_its_gap_and_writes_no_cursor() {
         "the report names the stage and the scope: {}",
         reported[0]
     );
+
+    // An incomplete observation writes no cursor, so it also remembers nothing about this
+    // root: the next pass has to reach the same bound again instead of answering from the
+    // fingerprint. That is the whole forget invariant — a remembered bound would report the
+    // gap once and then hide it — so the second warning is the evidence.
+    cursor.host.evaluate_for_tests().await;
+    assert_eq!(
+        cursor.recorded(),
+        before,
+        "the repeated pass still advances no cursor"
+    );
+    assert_eq!(cursor.token(), token, "and writes no other partition field");
+    let repeated = diagnostics::after(mark, "code=file_limit_exceeded");
+    assert_eq!(
+        repeated.len(),
+        2,
+        "every pass that still hits the bound reports it: {repeated:?}"
+    );
 }
 
 #[tokio::test]
@@ -562,10 +580,16 @@ async fn a_policy_change_during_the_cursor_stage_refuses_the_advance() {
     cursor
         .fixture()
         .patch_policy_same_generation(cursor.scope.bound_policy.clone());
+    let observed = observed_reads(cursor.sessions_root()).0;
     cursor.host.evaluate_for_tests().await;
     assert!(
         cursor.recorded().is_some(),
         "the authority is read again next pass instead of being given up"
+    );
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).0,
+        observed + 1,
+        "the refused advance forgot its entry, so the retry reads the root in full"
     );
 }
 
@@ -599,4 +623,325 @@ async fn a_host_with_no_enabled_scope_runs_no_cursor_stage() {
         !sessions_root.exists(),
         "no claim means no Session observation either"
     );
+}
+
+// ---- the cheap root fingerprint of the cursor stage -------------------
+//
+// The stage reads its Session root in full once, and answers from a `stat`-only root
+// fingerprint afterwards. The two reads are counted per observed root
+// (`session_source::observation_counts`), so every case below states which of them the
+// pass it drives actually paid. The saving is invisible in the durable cursor column on
+// purpose: a short-circuited pass is a duplicate observation, so it writes nothing.
+
+/// The forced observation interval, mirrored from the ledger.
+///
+/// The ledger lives in a private module of `pass.rs`, so the value is restated here to pin
+/// it: a silent retune of the interval has to fail this case.
+const FORCED_FULL_PASSES: u32 = 16;
+
+/// How many full observations and how many cheap fingerprint reads the stage paid for `root`.
+fn observed_reads(root: &Path) -> (u64, u64) {
+    (
+        session_source::observation_counts::full(root),
+        session_source::observation_counts::fingerprint(root),
+    )
+}
+
+/// The marker the conflict case writes behind its parked pass.
+///
+/// A valid marker of the Session snapshot source, so the scope still holds a recorded cursor
+/// of this source: the parked observation is stale at its compare-and-swap, which is the
+/// conflict arm, while a value this source did not write would be a foreign record instead.
+const BEHIND_THE_PASS: &str = "s1-usable-0-0-written-behind-the-pass";
+
+#[tokio::test]
+async fn an_unchanged_root_skips_the_full_observation() {
+    let cursor = CursorFixture::enabled().await;
+    let recorded = cursor.recorded();
+    let token = cursor.token();
+    assert!(recorded.is_some(), "the bootstrap pass recorded a marker");
+    let (full, fingerprints) = observed_reads(cursor.sessions_root());
+    assert!(full >= 1, "the bootstrap pass observed the root in full");
+
+    cursor.host.evaluate_for_tests().await;
+
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).0,
+        full,
+        "an unchanged root is not read in full a second time"
+    );
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).1,
+        fingerprints + 1,
+        "the skipped pass paid exactly one cheap stat read instead"
+    );
+    assert_eq!(cursor.recorded(), recorded, "the short circuit writes no cursor");
+    assert_eq!(
+        cursor.token(),
+        token,
+        "and advances no incarnation token either"
+    );
+}
+
+#[tokio::test]
+async fn a_new_session_directory_invalidates_the_fingerprint() {
+    let cursor = CursorFixture::enabled().await;
+    // The pass that must be skipped: nothing changed since bootstrap.
+    cursor.host.evaluate_for_tests().await;
+    let observed = observed_reads(cursor.sessions_root()).0;
+    let before = cursor.marker();
+
+    save_session(cursor.sessions_root(), "session-a", 10).await;
+    cursor.host.evaluate_for_tests().await;
+
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).0,
+        observed + 1,
+        "a new Session directory moves the root, so the pass reads it in full"
+    );
+    let after = cursor.marker();
+    assert_ne!(after, before, "one more Session changes the marker");
+    assert!(
+        after.starts_with("s1-usable-1-0-"),
+        "the owner-written index is usable: {after}"
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_cognition_partition_forces_a_full_observation() {
+    let cursor = CursorFixture::enabled().await;
+    save_session(cursor.sessions_root(), "session-a", 10).await;
+    cursor.host.evaluate_for_tests().await;
+    let marker = cursor.marker();
+    assert!(marker.starts_with("s1-usable-1-0-"), "{marker}");
+    // One unchanged pass, so the pass after the deletion would answer from the fingerprint.
+    cursor.host.evaluate_for_tests().await;
+    let observed = observed_reads(cursor.sessions_root()).0;
+
+    for path in cursor.fixture().sqlite_files() {
+        std::fs::remove_file(&path).expect("the partition is not held open");
+    }
+    assert_eq!(cursor.recorded(), None, "the marker went with the partition");
+
+    // The first pass cannot prove tenure against the missing partition; a later one claims
+    // again, and that claim recreates the partition with no cursor in it.
+    let mut reclaimed = false;
+    for _ in 0..4 {
+        cursor.host.evaluate_for_tests().await;
+        if cursor.recorded().is_some() {
+            reclaimed = true;
+            break;
+        }
+    }
+    assert!(reclaimed, "the scope was never claimed again");
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).0,
+        observed + 1,
+        "a partition without a marker forces one full observation, however unchanged the root is"
+    );
+    assert_eq!(cursor.marker(), marker, "the rewritten marker names the same bytes");
+}
+
+#[tokio::test]
+async fn a_changed_index_bytes_invalidate_the_fingerprint() {
+    let cursor = CursorFixture::enabled().await;
+    save_session(cursor.sessions_root(), "session-a", 10).await;
+    cursor.host.evaluate_for_tests().await;
+    let recorded = cursor.recorded();
+    // The pass that must be skipped: nothing changed since the full read above.
+    cursor.host.evaluate_for_tests().await;
+    let observed = observed_reads(cursor.sessions_root()).0;
+
+    // The same document with one more byte: the session set is unchanged, but the file entry
+    // is not, and a `stat` sees that deterministically.
+    let index = cursor.sessions_root().join("index.json");
+    let mut bytes = std::fs::read(&index).expect("the owner wrote an index");
+    bytes.push(b' ');
+    std::fs::write(&index, &bytes).expect("rewrite the index");
+
+    cursor.host.evaluate_for_tests().await;
+
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).0,
+        observed + 1,
+        "a moved index stamp forces the full read"
+    );
+    assert_eq!(
+        cursor.recorded(),
+        recorded,
+        "the full read finds the same marker, so nothing is written"
+    );
+
+    // That pass ended in the duplicate arm, which is the observation the ledger remembers:
+    // an unchanged root is answered by its fingerprint from here on, so the measurement also
+    // pins that the `Nothing` arm records the full observation it just paid for.
+    let full = observed_reads(cursor.sessions_root()).0;
+    let fingerprints = observed_reads(cursor.sessions_root()).1;
+    cursor.host.evaluate_for_tests().await;
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).0,
+        full,
+        "the remembered observation answers the next unchanged pass"
+    );
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).1,
+        fingerprints + 1,
+        "which paid exactly one cheap stat read instead of a full observation"
+    );
+    assert_eq!(cursor.recorded(), recorded, "and wrote no cursor again");
+}
+
+#[tokio::test]
+async fn the_forced_full_observation_interval_is_bounded() {
+    let cursor = CursorFixture::enabled().await;
+    let root = cursor.sessions_root();
+    let recorded = cursor.recorded();
+    // The bootstrap pass is the first pass of the scope and it observed the root in full.
+    let observed = observed_reads(root).0;
+    let fingerprints = observed_reads(root).1;
+    assert_eq!(observed, 1, "the bootstrap pass is the only full read so far");
+
+    // Every pass of the interval answers from the fingerprint: the full observation of pass one
+    // covers passes two to sixteen.
+    for pass in 1..FORCED_FULL_PASSES {
+        cursor.host.evaluate_for_tests().await;
+        assert_eq!(
+            observed_reads(root).0,
+            observed,
+            "pass {} of the interval still answers from the fingerprint",
+            pass + 1
+        );
+        assert_eq!(
+            observed_reads(root).1,
+            fingerprints + u64::from(pass),
+            "each of those passes paid exactly one cheap read"
+        );
+    }
+
+    // The sixteenth pass since the last full observation must read the root again, however
+    // unchanged it is.
+    cursor.host.evaluate_for_tests().await;
+
+    assert_eq!(
+        observed_reads(root).0,
+        observed + 1,
+        "the interval forces exactly one full observation"
+    );
+    assert_eq!(
+        cursor.recorded(),
+        recorded,
+        "the forced read finds the same marker, so the cursor does not move"
+    );
+}
+
+/// A conflict at the compare-and-swap is retried by a full observation, never by the
+/// fingerprint.
+///
+/// The conflict arm is the one that can only be reached with the scope's marker already
+/// recorded: the parked pass observes a moved root in full, and a cursor written behind it
+/// leaves that observation stale at the pass's own compare-and-swap. The next pass then has
+/// the same recorded marker and the same fingerprint as the pass before, so only forgetting
+/// the entry makes it read the root again — a remembered conflict would answer from the
+/// fingerprint and leave the stale cursor in place.
+///
+/// Two hosts run over one user root: the pause fires on the first cursor stage that reaches
+/// it, so the marker and the remembered observation have to exist before the paused host is
+/// built.
+#[tokio::test]
+async fn a_conflicted_cursor_advance_forces_the_next_pass_to_observe_in_full() {
+    // The marker the conflict arm has to keep, and the full observation the ledger remembers
+    // for the root as it is now.
+    let cursor = CursorFixture::enabled().await;
+    save_session(cursor.sessions_root(), "session-a", 10).await;
+    cursor.host.evaluate_for_tests().await;
+    let first = cursor.marker();
+    assert!(first.starts_with("s1-usable-1-0-"), "{first}");
+    let after_first_host = observed_reads(cursor.sessions_root()).0;
+    assert_eq!(
+        cursor.host.shutdown().await.drain(),
+        WorkspaceIntelligenceHostDrain::Drained,
+        "the first host has to release the scope the second one claims"
+    );
+
+    // The paused host. The pause is installed before it is built, because the core reads the
+    // registry of pause points while it constructs.
+    let (pause, mut entered) = HostPause::new();
+    let _registration = super::super::pauses::register(
+        cursor.fixture().paths.user_root_dir(),
+        super::super::pauses::PausePoint::AfterCursorObserve,
+        pause.clone(),
+    );
+    let host = WorkspaceIntelligenceHost::bootstrap_with_options(
+        Arc::clone(&cursor.fixture().paths),
+        source(),
+        WorkspaceIntelligenceHostSurface::Desktop,
+        RuntimeDeployment::Embedded,
+        options(sleeping()),
+    )
+    .await;
+    assert_eq!(
+        host.status().await.scope_state("workspace-a"),
+        Some(WorkspaceIntelligenceHostScopeState::Active),
+        "the second host owns the scope the first one released"
+    );
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).0,
+        after_first_host,
+        "its bootstrap pass inherited the marker and the fingerprint, so it read nothing"
+    );
+
+    // A new Session moves the root, so this pass reads it in full and parks before it decides
+    // and advances.
+    save_session(cursor.sessions_root(), "session-b", 20).await;
+    let mark = diagnostics::mark();
+    let pass = tokio::spawn({
+        let host = host.clone();
+        async move { host.evaluate_for_tests().await }
+    });
+    tokio::time::timeout(DEADLINE, entered.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // The cursor written behind the parked pass. It is a valid envelope of this source, so the
+    // scope keeps a recorded marker: only the compare-and-swap of the parked observation is
+    // stale, which is the conflict arm and not a refusal.
+    let stale = cursor.recorded().expect("the first host left a marker");
+    let behind = format!(
+        "{{\"v\":1,\"source\":\"session_snapshot\",\"marker\":\"{BEHIND_THE_PASS}\"}}"
+    );
+    assert_ne!(behind, stale, "the stale snapshot has to differ from the pass");
+    WorkspaceIntelligenceCognitionStore::new(cursor.fixture().cognition_dir())
+        .commit_entries_with_cursor(cursor.scope_id(), Some(&stale), Some(&behind), &[], &[])
+        .expect("a cursor can be written behind the parked pass");
+    pause.release();
+    pass.await.unwrap();
+
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).0,
+        after_first_host + 1,
+        "the parked pass paid one full observation for the moved root"
+    );
+    assert_eq!(
+        cursor.recorded().as_deref(),
+        Some(behind.as_str()),
+        "a stale snapshot writes nothing"
+    );
+    let conflicts = diagnostics::after(mark, "detected a stale cursor snapshot");
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "the advance was refused as a conflict: {conflicts:?}"
+    );
+
+    // The conflict is retried on the next pass, which only happens while that pass reads the
+    // root in full instead of answering from the fingerprint.
+    host.evaluate_for_tests().await;
+    assert_eq!(
+        observed_reads(cursor.sessions_root()).0,
+        after_first_host + 2,
+        "the conflicted scope is observed in full again"
+    );
+    let recovered = cursor.marker();
+    assert!(recovered.starts_with("s1-usable-2-0-"), "{recovered}");
+    assert_ne!(recovered, first, "the retry advanced the cursor it found stale");
 }

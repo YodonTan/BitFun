@@ -22,7 +22,9 @@ use crate::service::workspace_intelligence::cursor::SourceId;
 use crate::service::workspace_intelligence::cursor_consumer::{
     self, ConsumerAction, SESSION_SNAPSHOT_SOURCE,
 };
-use crate::service::workspace_intelligence::cursor_record::{CursorRecord, CursorRecordRefusal};
+use crate::service::workspace_intelligence::cursor_record::{
+    CursorRecord, CursorRecordRefusal, RecordedCursor,
+};
 use crate::service::workspace_intelligence::host_binding::{
     self, BindingState, ExecutionBinding,
 };
@@ -808,6 +810,12 @@ impl HostCore {
     /// a sessions directory, never repairs or rebuilds an index, and writes nothing at all
     /// under the Session root.
     ///
+    /// Every scope pays one cheap `stat` fingerprint of its Session root before the observation
+    /// and reads that root in full only when the fingerprint is not the one its last full
+    /// observation left behind; see [`full_observation_ledger`]. The short circuit changes no
+    /// write: a skipped pass behaves exactly like the `Nothing` arm below, which records no
+    /// cursor, advances no incarnation token and counts no conflict.
+    ///
     /// Nothing here decides admission: a scope reaches this stage only after its claim was
     /// published, and every write goes back through that claim's own governed fence. A
     /// drain that starts mid-stage may still complete the advance, which is safe: writing
@@ -850,29 +858,10 @@ impl HostCore {
                     continue;
                 }
             };
-            let observed_root = sessions_root;
-            let observation = match tokio::task::spawn_blocking(move || {
-                session_source::observe_sessions_snapshot(&observed_root)
-            })
-            .await
-            {
-                Ok(Ok(observation)) => observation,
-                Ok(Err(error)) => {
-                    warn!(
-                        "Workspace intelligence host could not observe the Session snapshot: workspace={} code={}",
-                        label,
-                        error.as_str()
-                    );
-                    continue;
-                }
-                Err(_) => {
-                    warn!(
-                        "Workspace intelligence host could not observe the Session snapshot: workspace={} code=cursor_stage_blocking_task_failed",
-                        label
-                    );
-                    continue;
-                }
-            };
+            // The recorded cursor is read before the Session root, because it decides whether
+            // the cheap fingerprint may stand in for the full read below. It is the same single
+            // partition read this stage has always paid; it now happens first so a partition
+            // that holds no marker of this source still forces a full observation.
             let store = WorkspaceIntelligenceCognitionStore::new(self.cognition_root.clone());
             let read_scope = scope_id.clone();
             let read = tokio::task::spawn_blocking(move || store.read(&read_scope)).await;
@@ -895,13 +884,6 @@ impl HostCore {
                     continue;
                 }
             };
-            #[cfg(test)]
-            if let Some(pause) = self.after_cursor_observe.as_ref() {
-                // Test-only: the snapshot and the recorded cursor are both observed and
-                // nothing is written yet, which is the window a concurrent writer, a
-                // control change or a drain can race.
-                pause.wait().await;
-            }
             let source_id = SourceId::parse(SESSION_SNAPSHOT_SOURCE)
                 .expect("the Session snapshot source identifier is valid");
             let record = CursorRecord::new(&source_id);
@@ -923,6 +905,74 @@ impl HostCore {
                     continue;
                 }
             };
+            // The cheap half of the stage: a `stat` of the root, its entry type and the index,
+            // on a blocking thread like every other filesystem read here. It reads no file
+            // content, so this is the per-pass cost a root that did not move has to pay.
+            let fingerprinted_root = sessions_root.clone();
+            let fingerprint = match tokio::task::spawn_blocking(move || {
+                session_source::sessions_root_fingerprint(&fingerprinted_root)
+            })
+            .await
+            {
+                Ok(fingerprint) => fingerprint,
+                Err(_) => {
+                    warn!(
+                        "Workspace intelligence host could not fingerprint the Session root: workspace={} code=cursor_stage_blocking_task_failed",
+                        label
+                    );
+                    continue;
+                }
+            };
+            // An unchanged root would end in the `Nothing` arm below after a read that is
+            // linear in the Session count, so the fingerprint answers it instead: nothing is
+            // written, no incarnation token advances and no conflict is counted, exactly as
+            // that arm. Only a marker this source already recorded may be skipped over; the
+            // `false` below covers a partition that holds none, which must observe in full
+            // because that observation is what produces its marker.
+            if full_observation_ledger::plan(
+                scope_id,
+                &sessions_root,
+                &fingerprint,
+                matches!(recorded, RecordedCursor::Parsed { .. }),
+            ) == full_observation_ledger::ObservationPlan::Skip
+            {
+                continue;
+            }
+            let observed_root = sessions_root.clone();
+            let observation = match tokio::task::spawn_blocking(move || {
+                session_source::observe_sessions_snapshot(&observed_root)
+            })
+            .await
+            {
+                Ok(Ok(observation)) => observation,
+                Ok(Err(error)) => {
+                    warn!(
+                        "Workspace intelligence host could not observe the Session snapshot: workspace={} code={}",
+                        label,
+                        error.as_str()
+                    );
+                    // A failed read leaves the observation of this scope pending, so the next
+                    // pass has to pay it again instead of answering from the fingerprint.
+                    full_observation_ledger::forget(scope_id);
+                    continue;
+                }
+                Err(_) => {
+                    warn!(
+                        "Workspace intelligence host could not observe the Session snapshot: workspace={} code=cursor_stage_blocking_task_failed",
+                        label
+                    );
+                    // Same as above: the blocking read never produced an observation.
+                    full_observation_ledger::forget(scope_id);
+                    continue;
+                }
+            };
+            #[cfg(test)]
+            if let Some(pause) = self.after_cursor_observe.as_ref() {
+                // Test-only: the snapshot and the recorded cursor are both observed and
+                // nothing is written yet, which is the window a concurrent writer, a
+                // control change or a drain can race.
+                pause.wait().await;
+            }
             let action = match cursor_consumer::decide(
                 &source_id,
                 recorded,
@@ -955,6 +1005,18 @@ impl HostCore {
                             label,
                             reason.as_str()
                         );
+                        // An incomplete observation is never remembered: the bound may still
+                        // be there on the next pass, and it must stay visible instead of
+                        // being hidden behind the fingerprint.
+                        full_observation_ledger::forget(scope_id);
+                    } else {
+                        // The observation is complete and repeated, so the cheap fingerprint it
+                        // was read from now answers this scope on the next pass.
+                        full_observation_ledger::record_full(
+                            scope_id,
+                            &sessions_root,
+                            &fingerprint,
+                        );
                     }
                     continue;
                 }
@@ -963,6 +1025,9 @@ impl HostCore {
                         "Workspace intelligence host left a foreign source cursor: workspace={} code=cursor_source_mismatch",
                         label
                     );
+                    // The next pass has to read the root again: this one left the cursor
+                    // untouched.
+                    full_observation_ledger::forget(scope_id);
                     continue;
                 }
                 ConsumerAction::SourceRefused(refusal) => {
@@ -971,6 +1036,7 @@ impl HostCore {
                         label,
                         refusal.as_str()
                     );
+                    full_observation_ledger::forget(scope_id);
                     continue;
                 }
             };
@@ -982,6 +1048,7 @@ impl HostCore {
                         label,
                         error.code()
                     );
+                    full_observation_ledger::forget(scope_id);
                     continue;
                 }
             };
@@ -1029,6 +1096,9 @@ impl HostCore {
                             conflicts: 0,
                         },
                     );
+                    // This observation is now the recorded state of the scope, so its cheap
+                    // fingerprint may answer the next pass.
+                    full_observation_ledger::record_full(scope_id, &sessions_root, &fingerprint);
                 }
                 Ok(CursorAttempt::Conflict) => {
                     let progress = cursors.entry(scope_id.clone()).or_default();
@@ -1037,6 +1107,9 @@ impl HostCore {
                         "Workspace intelligence host detected a stale cursor snapshot: workspace={} conflicts={}",
                         label, progress.conflicts
                     );
+                    // A conflict is retried on the next pass, which only happens while that
+                    // pass reads the root instead of answering from the fingerprint.
+                    full_observation_ledger::forget(scope_id);
                 }
                 Ok(CursorAttempt::Refused(refusal)) => {
                     warn!(
@@ -1044,6 +1117,7 @@ impl HostCore {
                         label,
                         refusal.code()
                     );
+                    full_observation_ledger::forget(scope_id);
                 }
                 Err(error) => {
                     warn!(
@@ -1051,8 +1125,354 @@ impl HostCore {
                         label,
                         claim_error_code(&error)
                     );
+                    full_observation_ledger::forget(scope_id);
                 }
             }
         }
+    }
+}
+
+/// Volatile memory of the cursor stage: the last full Session observation of every scope, and
+/// how long ago it ran.
+///
+/// The stage asks [`session_source::sessions_root_fingerprint`] for a `stat`-only identity of one
+/// scope's Session root before it reads any Session byte. When that identity is the one this
+/// ledger remembers for the scope, the pass answers what a full read would have answered for an
+/// unchanged root — the `Nothing` arm — without paying a read that is linear in the Session
+/// count. The ledger can only skip a read: every cursor, token and conflict write stays in
+/// [`HostCore::advance_cursors`] and is reached exactly as before.
+///
+/// # Placement, lifetime and sharing
+///
+/// The host's own state lives in the tenure module, so this memory is kept here, with the stage
+/// that uses it, and is keyed by the scope key. That key already embeds the host identity, the
+/// execution domain and the storage-namespace anchor, so an entry never crosses a user-data root
+/// and never crosses two fixtures. Two hosts of one user-data root in one process would share the
+/// entry of a scope, which costs nothing: only one of them can hold that scope's owner claim, and
+/// an entry can only ever skip a read. The Session root the observation read is remembered beside
+/// the fingerprint as well, so an entry that belonged to another root — a scope key reused under a
+/// different user-data root in one process — is observed in full instead of being compared against
+/// a `stat` identity of a directory it never described.
+///
+/// Nothing is persisted and nothing is written to any file, so a restarted process starts with an
+/// empty ledger and observes its first pass in full. A second process writing the same root is not
+/// a fact this ledger can read: it is visible only through the `stat` inputs, and a write it makes
+/// inside an existing Session directory is not visible at all.
+/// [`FULL_OBSERVATION_INTERVAL_AGE`] exists for exactly those cases, together with an in-place
+/// rewrite of a `metadata.json` or a `turn-catalog.json`.
+///
+/// # What the ledger is not
+///
+/// It is not authority and not a marker. The stage consults it only after it has read the
+/// cognition partition, and it never lets a matching fingerprint stand in for a missing marker: a
+/// scope whose partition holds no cursor of this source is always observed in full, because that
+/// observation is what produces the marker. The same holds for every arm that leaves work pending:
+/// a refused, conflicted or failed advance, a foreign cursor and an observation that failed or hit
+/// a bound all forget their entry, so the re-read those arms answer with is what happens on the
+/// next pass instead of being skipped over by the fingerprint.
+mod full_observation_ledger {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    use crate::service::workspace_intelligence::session_source::RootFingerprint;
+
+    /// Passes one scope may go between two full observations, counting the full one.
+    ///
+    /// One cheap fingerprint per pass replaces one full observation until this bound is reached,
+    /// so a full observation runs at least once every `FULL_OBSERVATION_INTERVAL_PASSES` passes of
+    /// a scope. The standby floor doubles from 250 ms to 30 s, so this is about 4 s of a host
+    /// that stays busy and about 8 minutes of an idle one; the age bound below owns the idle
+    /// case, and this bound keeps the per-pass cost bounded on a busy host. Sixteen is a reviewed
+    /// starting value, not a measurement optimum: one full observation of a 10 000-Session root
+    /// costs about 5 s, so there is no reason to widen the staleness window further than this.
+    pub(super) const FULL_OBSERVATION_INTERVAL_PASSES: u32 = 16;
+
+    /// Age after which the full observation runs even though the fingerprint did not move.
+    ///
+    /// This is the bound for everything the fingerprint cannot see: an in-place rewrite inside an
+    /// existing Session directory and a write another process made. Ten minutes keeps a small
+    /// Session root cheap while an unnoticed change cannot outlive a coffee break.
+    pub(super) const FULL_OBSERVATION_INTERVAL_AGE: Duration = Duration::from_secs(600);
+
+    /// Largest number of scope entries this ledger keeps.
+    ///
+    /// An entry can outlive the scope that created it, so the map is bounded here rather than
+    /// grown without a limit. The bound is far above the number of scopes one user-data root
+    /// publishes, so it is a safety valve: clearing the ledger can only cost one full observation
+    /// per scope, never a wrong answer.
+    const MAX_SCOPES: usize = 4_096;
+
+    /// What one scope's last full observation left behind.
+    #[derive(Debug, Clone)]
+    struct Entry {
+        /// The Session root the observation read.
+        root: PathBuf,
+        /// The `stat` identity the observation was read from.
+        fingerprint: RootFingerprint,
+        /// When that observation ran.
+        last_full_at: Instant,
+        /// Consecutive passes that answered [`ObservationPlan::Skip`] since `last_full_at`.
+        skipped: u32,
+    }
+
+    static LEDGER: Mutex<BTreeMap<String, Entry>> = Mutex::new(BTreeMap::new());
+
+    fn ledger() -> MutexGuard<'static, BTreeMap<String, Entry>> {
+        // A panic elsewhere must not turn every later cheap path into a panic of its own: the
+        // ledger is a saving, and losing it costs one full observation.
+        LEDGER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// What the cursor stage may do with one scope after it read the cheap fingerprint.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ObservationPlan {
+        /// The fingerprint is the one the last full observation of this scope left behind.
+        Skip,
+        /// The Session root must be read in full.
+        Full,
+    }
+
+    /// Decides one scope, and arms the next pass when the answer is [`ObservationPlan::Skip`].
+    ///
+    /// `root` is the Session root this pass read the fingerprint of, and it has to be the root the
+    /// remembered observation described: an entry of another root states nothing about this one.
+    /// `recorded` is the stage's own fact: whether the partition already holds a marker of this
+    /// source. A scope that records none is always observed in full — a partition that was
+    /// deleted and recreated, or one holding a value this source did not write, is exactly that
+    /// state, and answering "skip" would leave it without a marker until the forced interval.
+    pub(super) fn plan(
+        scope_key: &str,
+        root: &Path,
+        observed: &RootFingerprint,
+        recorded: bool,
+    ) -> ObservationPlan {
+        let mut ledger = ledger();
+        let Some(entry) = ledger.get_mut(scope_key) else {
+            // The first pass of this scope in this process has nothing to compare against.
+            return ObservationPlan::Full;
+        };
+        if !recorded
+            || entry.root != root
+            || entry.fingerprint != *observed
+            || entry.skipped + 1 >= FULL_OBSERVATION_INTERVAL_PASSES
+            || entry.last_full_at.elapsed() >= FULL_OBSERVATION_INTERVAL_AGE
+        {
+            return ObservationPlan::Full;
+        }
+        entry.skipped = entry.skipped.saturating_add(1);
+        ObservationPlan::Skip
+    }
+
+    /// Remembers one full observation that terminated the stage for its scope.
+    pub(super) fn record_full(scope_key: &str, root: &Path, observed: &RootFingerprint) {
+        let mut ledger = ledger();
+        if !ledger.contains_key(scope_key) && ledger.len() >= MAX_SCOPES {
+            ledger.clear();
+        }
+        ledger.insert(
+            scope_key.to_owned(),
+            Entry {
+                root: root.to_path_buf(),
+                fingerprint: observed.clone(),
+                last_full_at: Instant::now(),
+                skipped: 0,
+            },
+        );
+    }
+
+    /// Forgets one scope, so the next pass observes it in full.
+    ///
+    /// Every arm that leaves work pending for the next pass uses this: a retry only happens while
+    /// that pass reads the root instead of answering from the fingerprint.
+    pub(super) fn forget(scope_key: &str) {
+        ledger().remove(scope_key);
+    }
+
+    /// Test-only: ages the recorded full observation so a fixture can reach the age bound.
+    #[cfg(test)]
+    pub(super) fn backdate_for_tests(scope_key: &str, age: Duration) {
+        let mut ledger = ledger();
+        let Some(entry) = ledger.get_mut(scope_key) else {
+            return;
+        };
+        if let Some(backdated) = Instant::now().checked_sub(age) {
+            entry.last_full_at = backdated;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::full_observation_ledger::{
+        self, ObservationPlan, FULL_OBSERVATION_INTERVAL_AGE, FULL_OBSERVATION_INTERVAL_PASSES,
+    };
+    use crate::service::workspace_intelligence::session_source::{
+        IndexFingerprint, RootFingerprint,
+    };
+
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    /// The Session root every observation below is stated to belong to.
+    ///
+    /// These cases are about the ledger's own bookkeeping, so the root only has to be one stable
+    /// value; no filesystem is touched.
+    fn root() -> &'static Path {
+        Path::new("pass::tests::sessions")
+    }
+
+    /// A second Session root, for an entry that states nothing about [`root`].
+    fn other_root() -> &'static Path {
+        Path::new("pass::tests::sessions-elsewhere")
+    }
+
+    /// One directory root whose index stamp is `(len, seconds)`.
+    fn directory(len: u64, seconds: u64) -> RootFingerprint {
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        RootFingerprint::Directory {
+            root_modified: stamp,
+            index: IndexFingerprint::Stamped {
+                len,
+                modified: stamp,
+            },
+        }
+    }
+
+    #[test]
+    fn a_scope_without_a_remembered_observation_is_observed_in_full() {
+        let scope = "pass::tests::unremembered";
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &directory(1, 1), true),
+            ObservationPlan::Full
+        );
+    }
+
+    #[test]
+    fn a_matching_fingerprint_skips_until_the_pass_bound() {
+        let scope = "pass::tests::pass_bound";
+        let observed = directory(1, 1);
+        full_observation_ledger::record_full(scope, root(), &observed);
+
+        // The first pass after a full observation may skip, and so may every pass up to one
+        // before the interval: the full observation has to run again on the N-th pass.
+        for skipped in 1..FULL_OBSERVATION_INTERVAL_PASSES {
+            assert_eq!(
+                full_observation_ledger::plan(scope, root(), &observed, true),
+                ObservationPlan::Skip,
+                "pass {skipped} of {FULL_OBSERVATION_INTERVAL_PASSES} still skips"
+            );
+        }
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &observed, true),
+            ObservationPlan::Full,
+            "the interval forces one full observation"
+        );
+    }
+
+    #[test]
+    fn a_moved_fingerprint_is_observed_in_full() {
+        let scope = "pass::tests::moved";
+        full_observation_ledger::record_full(scope, root(), &directory(1, 1));
+
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &directory(2, 1), true),
+            ObservationPlan::Full,
+            "a longer index moves the fingerprint"
+        );
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &directory(1, 2), true),
+            ObservationPlan::Full,
+            "a newer index or directory time moves the fingerprint"
+        );
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &RootFingerprint::RootAbsent, true),
+            ObservationPlan::Full,
+            "a root that disappeared moves the fingerprint"
+        );
+        assert_eq!(
+            full_observation_ledger::plan(
+                scope,
+                root(),
+                &RootFingerprint::NotShortCircuitable,
+                true
+            ),
+            ObservationPlan::Full,
+            "a root the cheap read refuses is observed in full"
+        );
+    }
+
+    #[test]
+    fn an_entry_of_another_root_is_observed_in_full() {
+        let scope = "pass::tests::other_root";
+        let observed = directory(1, 1);
+        full_observation_ledger::record_full(scope, other_root(), &observed);
+
+        // A scope key can be reused under another user-data root in one process, so the
+        // remembered root has to agree too: an identity of a directory this entry never
+        // described states nothing about this one.
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &observed, true),
+            ObservationPlan::Full,
+            "an entry of another Session root never answers for this one"
+        );
+        assert_eq!(
+            full_observation_ledger::plan(scope, other_root(), &observed, true),
+            ObservationPlan::Skip,
+            "the entry still answers for the root it was recorded for"
+        );
+    }
+
+    #[test]
+    fn a_scope_without_a_recorded_marker_is_observed_in_full() {
+        let scope = "pass::tests::no_recorded_marker";
+        let observed = directory(1, 1);
+        full_observation_ledger::record_full(scope, root(), &observed);
+
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &observed, false),
+            ObservationPlan::Full,
+            "a partition that holds no cursor of this source must produce one"
+        );
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &observed, true),
+            ObservationPlan::Skip,
+            "the refused pass did not arm anything"
+        );
+    }
+
+    #[test]
+    fn the_age_bound_forces_a_full_observation() {
+        let scope = "pass::tests::age_bound";
+        let observed = directory(1, 1);
+        full_observation_ledger::record_full(scope, root(), &observed);
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &observed, true),
+            ObservationPlan::Skip
+        );
+
+        full_observation_ledger::backdate_for_tests(scope, FULL_OBSERVATION_INTERVAL_AGE);
+
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &observed, true),
+            ObservationPlan::Full,
+            "the age bound forces the full observation the fingerprint cannot justify"
+        );
+    }
+
+    #[test]
+    fn a_forgotten_scope_is_observed_in_full() {
+        let scope = "pass::tests::forgotten";
+        let observed = directory(1, 1);
+        full_observation_ledger::record_full(scope, root(), &observed);
+        full_observation_ledger::forget(scope);
+
+        assert_eq!(
+            full_observation_ledger::plan(scope, root(), &observed, true),
+            ObservationPlan::Full
+        );
     }
 }

@@ -76,6 +76,19 @@
 //! nor a link is `entry_not_directory`; only a real symlink, junction or reparse point is
 //! `linked_entry`. Neither kind is ever followed.
 //!
+//! # The cheap root fingerprint
+//!
+//! [`sessions_root_fingerprint`] is the one read in this module that touches no file content: it
+//! stats the root, the root's entry type and `index.json`, so a caller can answer "did this root
+//! move" without paying the linear cost of [`observe_sessions_snapshot`]. It is only an input to
+//! that decision. It is not a marker, it is never persisted and it never replaces an observation:
+//! a caller that skips the full read because of it must treat the pass exactly as it treats a
+//! repeated observation, and it must still observe in full whenever the cheap value could be
+//! stale. Bounding that staleness belongs to the caller, because this module has no clock. Two
+//! blind spots are stated here because they are properties of the inputs: an in-place rewrite of
+//! an existing Session's `metadata.json` or `turn-catalog.json`, and a write made by another
+//! process, are both invisible to a `stat` of the root and of the index.
+//!
 //! # Calling
 //!
 //! Every read here is synchronous, bounded and lock-free. A future asynchronous host caller must
@@ -83,6 +96,7 @@
 //! awaiting it on a runtime worker.
 
 use std::path::Path;
+use std::time::SystemTime;
 
 use openbitfun_services_core::session::types::StoredSessionMetadataFile;
 use openbitfun_services_core::session::SessionStorageLayout;
@@ -284,6 +298,107 @@ pub(crate) fn observe_sessions_snapshot(
     observe_with_limits(sessions_root, MAX_SESSIONS, MAX_FILE_BYTES)
 }
 
+/// Cheap identity of one Session root, built from `stat` results only.
+///
+/// This is the value a caller compares before it decides whether to read the root in full. It
+/// never reads a file: it stats the root, the root's own entry type and `index.json`, which is
+/// what turns a per-pass cost that is linear in the Session count into a constant one for a root
+/// that did not move.
+///
+/// # What it can see
+///
+/// - A direct child added, removed or renamed under the root moves the root directory's own
+///   modified time, so a created or deleted Session directory is visible here.
+/// - A rewritten or replaced `index.json` moves its length or its modified time, so a changed
+///   session set is visible here.
+///
+/// # What it cannot see
+///
+/// - An in-place rewrite of an existing Session's `metadata.json` or `turn-catalog.json` that
+///   leaves the root directory and the index alone. Reading those files is exactly the cost this
+///   value avoids, so a caller must re-read the root after a bounded interval instead of trusting
+///   this value forever.
+/// - Which process wrote the root: a second process's write is bounded by the same interval, not
+///   by this value.
+///
+/// # It is never a substitute for the observation
+///
+/// [`RootFingerprint::NotShortCircuitable`] means "the cheap path must not answer for this root".
+/// It covers a root that is a file, a symlink, a junction or another reparse point, a root whose
+/// entry type or times could not be read, and a root whose `index.json` could not be stat'ed. The
+/// caller runs the full observation in that case, so a typed [`SourceReadError`] and the degraded
+/// index states stay the only report of those states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RootFingerprint {
+    /// The Session root does not exist.
+    RootAbsent,
+    /// The root exists in a shape only the full observation may report.
+    NotShortCircuitable,
+    /// The root is a real directory.
+    Directory {
+        /// Modified time of the root directory, the signal for an added or removed entry.
+        root_modified: SystemTime,
+        /// Cheap identity of `index.json`.
+        index: IndexFingerprint,
+    },
+}
+
+/// Cheap identity of the `index.json` of one Session root, again from `stat` results only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IndexFingerprint {
+    /// `index.json` does not exist.
+    Missing,
+    /// `index.json` exists: the length and modified time of the entry as they were read.
+    Stamped {
+        /// Length in bytes.
+        len: u64,
+        /// Modified time of the entry.
+        modified: SystemTime,
+    },
+}
+
+/// Observes the cheap identity of one Session root without reading a single byte of content.
+///
+/// Every failure is conservative: a `stat` that fails for any reason other than "the entry does
+/// not exist", and a modified time the platform does not report, answer
+/// [`RootFingerprint::NotShortCircuitable`], so the caller observes the root in full instead of
+/// treating an unknown root as an unchanged one. The function writes nothing and follows no link.
+pub(crate) fn sessions_root_fingerprint(sessions_root: &Path) -> RootFingerprint {
+    #[cfg(test)]
+    observation_counts::record_fingerprint(sessions_root);
+
+    let root = match std::fs::symlink_metadata(sessions_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return RootFingerprint::RootAbsent
+        }
+        Err(_) => return RootFingerprint::NotShortCircuitable,
+    };
+    // A file, a link, a junction or a reparse point at the root is the full observation's
+    // `RootNotDirectory` to report, so this cheap read must not answer for it.
+    if !root.is_dir() || entry_is_linked(&root) {
+        return RootFingerprint::NotShortCircuitable;
+    }
+    let layout = SessionStorageLayout::new(sessions_root);
+    let index = match std::fs::symlink_metadata(layout.index_path()) {
+        Ok(metadata) => match metadata.modified() {
+            Ok(modified) => IndexFingerprint::Stamped {
+                len: metadata.len(),
+                modified,
+            },
+            Err(_) => return RootFingerprint::NotShortCircuitable,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => IndexFingerprint::Missing,
+        // The root is a directory, so a failing child stat is a transient refusal rather than a
+        // state this value may call unchanged.
+        Err(_) => return RootFingerprint::NotShortCircuitable,
+    };
+    match root.modified() {
+        Ok(root_modified) => RootFingerprint::Directory { root_modified, index },
+        Err(_) => RootFingerprint::NotShortCircuitable,
+    }
+}
+
 /// The step this observation offers to the cursor contract, or `None` when it is incomplete.
 ///
 /// A complete observation always declares [`ReplayCapability::SnapshotOnly`]: a Session
@@ -363,6 +478,9 @@ fn observe_with_limits(
     max_sessions: usize,
     max_file_bytes: u64,
 ) -> Result<SessionSnapshotObservation, SourceReadError> {
+    #[cfg(test)]
+    observation_counts::record_full(sessions_root);
+
     let root_metadata = match std::fs::symlink_metadata(sessions_root) {
         Ok(metadata) => metadata,
         // A Session root that was never created is a legitimate empty observation: no
@@ -722,6 +840,64 @@ fn hex_digest(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// Test-only counters of the two reads one root can cost: a full observation and a cheap
+/// fingerprint.
+///
+/// The cursor stage's saving is exactly "one cheap read replaced one full read", so a fixture
+/// has to count both calls. The counters are keyed by the observed root instead of being one
+/// process-wide number, because this crate's fixtures run in parallel and several of them drive
+/// real passes over their own Session roots: a single shared number could not attribute an
+/// observation to the fixture that caused it, and a case asserting "the second pass read nothing"
+/// would be measured against every other case in the binary. Nothing here is compiled into a
+/// production build.
+#[cfg(test)]
+pub(crate) mod observation_counts {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard};
+
+    /// `(full, fingerprint)` read counts per observed root.
+    static COUNTS: Mutex<BTreeMap<PathBuf, (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+    fn counts() -> MutexGuard<'static, BTreeMap<PathBuf, (u64, u64)>> {
+        // A panic elsewhere must not turn a fixture's own cheap read into a panic of
+        // its own: a lost count only costs an assertion its evidence.
+        COUNTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn bump(root: &Path, fingerprint: bool) {
+        let mut counts = counts();
+        let entry = counts.entry(root.to_path_buf()).or_insert((0, 0));
+        if fingerprint {
+            entry.1 += 1;
+        } else {
+            entry.0 += 1;
+        }
+    }
+
+    /// Full observations of `root` so far.
+    pub(crate) fn full(root: &Path) -> u64 {
+        counts().get(root).map_or(0, |counts| counts.0)
+    }
+
+    /// Cheap fingerprint reads of `root` so far.
+    pub(crate) fn fingerprint(root: &Path) -> u64 {
+        counts().get(root).map_or(0, |counts| counts.1)
+    }
+
+    /// Records one full observation of `root`.
+    pub(crate) fn record_full(root: &Path) {
+        bump(root, false);
+    }
+
+    /// Records one cheap fingerprint read of `root`.
+    pub(crate) fn record_fingerprint(root: &Path) {
+        bump(root, true);
+    }
 }
 
 #[cfg(test)]
@@ -1538,6 +1714,83 @@ mod tests {
 
         assert_eq!(error, SourceReadError::RootNotDirectory);
         assert_eq!(error.as_str(), "root_not_directory");
+    }
+
+    #[test]
+    fn the_cheap_fingerprint_separates_the_root_states() {
+        let temp = temp_root();
+        let absent = root_path(&temp).join("sessions");
+
+        let no_root = sessions_root_fingerprint(&absent);
+        assert_eq!(no_root, RootFingerprint::RootAbsent);
+        assert_eq!(
+            no_root,
+            sessions_root_fingerprint(&absent),
+            "two reads of one unchanged state agree"
+        );
+        assert!(!absent.exists(), "the cheap read creates nothing");
+
+        // A real directory the owner never wrote an index into.
+        let directory = root_path(&temp).join("bare");
+        std::fs::create_dir_all(&directory).expect("create the Session root");
+        let bare = sessions_root_fingerprint(&directory);
+        assert_eq!(bare, sessions_root_fingerprint(&directory));
+        match &bare {
+            RootFingerprint::Directory { index, .. } => {
+                assert_eq!(*index, IndexFingerprint::Missing)
+            }
+            other => panic!("a directory root fingerprints as a directory, got {other:?}"),
+        }
+        assert_ne!(bare, no_root, "a present root is not an absent one");
+
+        // The same directory once a production-shaped index exists.
+        write_session(&directory, "session-a", 10);
+        write_index(&directory, &["session-a"], 1);
+        let indexed = sessions_root_fingerprint(&directory);
+        assert_eq!(indexed, sessions_root_fingerprint(&directory));
+        match &indexed {
+            RootFingerprint::Directory {
+                index: IndexFingerprint::Stamped { len, .. },
+                ..
+            } => assert_eq!(
+                *len,
+                std::fs::metadata(directory.join("index.json"))
+                    .expect("the fixture index is present")
+                    .len()
+            ),
+            other => panic!("an indexed root stamps the index, got {other:?}"),
+        }
+        assert_ne!(indexed, bare, "an index appearing moves the fingerprint");
+
+        // A plain file at the root path is never short-circuitable: the full observation is what
+        // reports `root_not_directory`.
+        let file_root = root_path(&temp).join("plain-file");
+        std::fs::write(&file_root, b"not a directory").expect("write a file root");
+        assert_eq!(
+            sessions_root_fingerprint(&file_root),
+            RootFingerprint::NotShortCircuitable
+        );
+
+        // A link at the root path is refused the same way, and it is refused without being
+        // followed: the directory behind it is a different value.
+        let outside_temp = temp_root();
+        let outside = outside_temp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("create the outside directory");
+        let linked = root_path(&temp).join("linked-root");
+        assert!(
+            link_directory(&outside, &linked),
+            "this machine cannot create a directory link without elevation, so the linked-root \
+             path was not evaluated: the precondition of this test does not hold"
+        );
+        assert_eq!(
+            sessions_root_fingerprint(&linked),
+            RootFingerprint::NotShortCircuitable
+        );
+        assert_ne!(
+            sessions_root_fingerprint(&outside),
+            RootFingerprint::NotShortCircuitable,
+            "the directory behind the link is itself a plain observable root"
+        );
     }
 
     #[test]
