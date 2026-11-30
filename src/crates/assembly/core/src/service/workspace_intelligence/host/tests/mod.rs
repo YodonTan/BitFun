@@ -485,11 +485,18 @@ async fn save_registry(paths: &PathManager, records: Vec<Value>) {
 }
 
 /// Waits for a cross-process marker file and returns its text.
+///
+/// A marker is complete only once it has content: the child creates the file and then
+/// writes it, and a read that lands between the two sees an empty file. On Windows that
+/// window is real, so an empty read keeps waiting under the same deadline instead of
+/// returning a text no marker ever carries.
 async fn await_marker(path: &Path) -> String {
     let deadline = tokio::time::Instant::now() + DEADLINE;
     loop {
         if let Ok(text) = tokio::fs::read_to_string(path).await {
-            return text;
+            if !text.is_empty() {
+                return text;
+            }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
