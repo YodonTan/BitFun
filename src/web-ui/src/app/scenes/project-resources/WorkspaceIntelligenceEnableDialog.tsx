@@ -309,16 +309,19 @@ export function WorkspaceIntelligenceEnableDialog({ workspaceId, workspaceName, 
       {sourceChanged && <Alert tone="warning" data-intelligence-enable-part="sourceChanged"
         message={t('intelligence.enable.sourceChanged')} />}
       {snapshot.status === 'previewing' && <div className="project-intelligence-enable__load" role="status"
-        data-intelligence-enable-part="previewing">
+        data-intelligence-enable-part="previewing" data-openbitfun-scene="project-resources"
+        data-openbitfun-part="intelligenceEnablePreview">
         <Spinner size="sm" /><span>{t('intelligence.enable.previewing')}</span>
       </div>}
       {snapshot.status === 'failed' && <>
-        <div className="project-intelligence-enable__load" role="alert">
+        <div className="project-intelligence-enable__load" role="alert"
+          data-openbitfun-scene="project-resources" data-openbitfun-part="intelligenceEnableFailure">
           <span data-intelligence-enable-part="failureReason">{snapshot.kind === 'unsupported_remote'
             ? t('intelligence.unsupportedRemote')
             : t('intelligence.enable.failed', { reason: snapshot.reason })}</span>
         </div>
-        {snapshot.message && <details className="project-intelligence-enable__details" data-intelligence-enable-part="failureDetails">
+        {snapshot.message && <details className="project-intelligence-enable__details" data-intelligence-enable-part="failureDetails"
+          data-openbitfun-scene="project-resources" data-openbitfun-part="intelligenceEnableDetails">
           <summary>{t('intelligence.technicalDetails')}</summary>
           <dl className="project-intelligence-enable__facts">
             <div>
@@ -329,14 +332,16 @@ export function WorkspaceIntelligenceEnableDialog({ workspaceId, workspaceName, 
         </details>}
       </>}
       {preview && <>
-        <p className="project-intelligence-enable__summary" data-intelligence-enable-part="attributedSummary">
+        <p className="project-intelligence-enable__summary" data-intelligence-enable-part="attributedSummary"
+          data-openbitfun-scene="project-resources" data-openbitfun-part="intelligenceEnableSummary">
           {t('intelligence.enable.attributed', { count: formatNumber(preview.attributed.length) })}
         </p>
         {preview.unattributed.length > 0 && <>
           <p className="project-intelligence-enable__hint" data-intelligence-enable-part="unattributedHint">
             {t('intelligence.enable.unattributedHint')}
           </p>
-          <ul className="project-intelligence-enable__rows">
+          <ul className="project-intelligence-enable__rows"
+            data-openbitfun-scene="project-resources" data-openbitfun-part="intelligenceEnableChoices">
             {preview.unattributed.map((row, index) => {
               const headId = `${groupId}-row-${index}`;
               return <li className="project-intelligence-enable__row" key={`${index}-${row.key}`}
