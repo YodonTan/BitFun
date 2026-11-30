@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, Card, Spinner, StatusPill } from '@openbitfun/ui';
+import { Button, Card, Icon, Spinner, StatusPill } from '@openbitfun/ui';
 import { useI18n } from '@/infrastructure/i18n';
-import type { SurfaceScope } from '@/infrastructure/peer-device/deviceSurface';
+import { isLocalSurface, type SurfaceScope } from '@/infrastructure/peer-device/deviceSurface';
 import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntelligenceRefusalKind,
   type WorkspaceIntelligenceRefusalKind,
   type WorkspaceIntelligenceScopeStatus } from '@/infrastructure/api/service-api/WorkspaceIntelligenceAPI';
@@ -26,6 +26,12 @@ import './WorkspaceIntelligenceSection.scss';
  * this workspace stores and withdraws one under a confirmed, revision-checked delete.
  * It renders only once the state block has a host to speak for, so a missing capability
  * hides both and neither block writes when the host cannot answer.
+ *
+ * The card's one write entry point for the switch itself is the Enable action in the
+ * section header. It appears only on a local surface whose tier is `off`, is disabled
+ * with its localized reason when the row cannot be enabled, and asks the page to open
+ * the enable dialog instead of reading a preview here; the page then bumps `reloadToken`
+ * so this card re-reads the state the host now holds.
  */
 type Snapshot =
   | { status: 'loading' }
@@ -45,14 +51,25 @@ const AVAILABILITY_KEYS: Record<string, string> = {
   control_unreadable: 'intelligence.availability.control_unreadable',
 };
 
-export function WorkspaceIntelligenceSection({ workspace, scope, isActive }: {
+export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEnableRequested, reloadToken = 0,
+  partitionPending = false }: {
   workspace: WorkspaceInfo; scope: SurfaceScope; isActive: boolean;
+  /**
+   * The page owns the enable flow, so this action only asks for it: the dialog runs the
+   * preview, the decisions and the confirmation, and this card reads nothing itself.
+   */
+  onEnableRequested: () => void;
+  /** A confirmed enable bumps this token so the card reads the state the host now holds. */
+  reloadToken?: number;
+  /** The last confirmed enable answered `enabled_partition_pending`. */
+  partitionPending?: boolean;
 }) {
   const { t, formatNumber } = useI18n('scenes/project-resources');
   const [snapshot, setSnapshot] = useState<Snapshot>({ status: 'loading' });
   const [revision, setRevision] = useState(0);
   const generation = useRef(0);
   const workspaceId = workspace.id;
+  const local = isLocalSurface(scope.surfaceId);
 
   useEffect(() => {
     const order = generation.current + 1;
@@ -83,16 +100,28 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive }: {
       }
     })();
     return () => { generation.current = order + 1; };
-  }, [isActive, scope, workspaceId, revision]);
+  }, [isActive, scope, workspaceId, revision, reloadToken]);
 
   if (snapshot.status === 'hidden') return null;
   const ready = snapshot.status === 'ready' ? snapshot : undefined;
   const row = ready?.scopeStatus;
   const label = (keys: Record<string, string>, code: string) => keys[code] ? t(keys[code]) : code;
   const retry = () => setRevision(value => value + 1);
+  // Enable exists only where the host can do the work: a local surface whose switch is
+  // off. A row that cannot be enabled keeps the action, disabled, and says why — an
+  // unavailable host is never hidden behind a silent no-op.
+  const showsEnable = row !== undefined && local && row.tier === 'off';
+  const enableBlocker = row === undefined || !showsEnable ? undefined
+    : row.availability !== 'available' ? label(AVAILABILITY_KEYS, row.availability)
+      : row.controlFault ?? undefined;
+  const blocked = showsEnable && enableBlocker !== undefined;
   return <section className="project-resources__section" data-openbitfun-scene="project-resources"
     data-openbitfun-part="intelligence" aria-label={t('intelligence.title')} aria-busy={snapshot.status === 'loading'}>
-    <ProjectResourceSectionHeader title={t('intelligence.title')} />
+    <ProjectResourceSectionHeader title={t('intelligence.title')} actions={showsEnable
+      ? <Button className="project-resources__section-action" variant="text" size="sm" disabled={blocked}
+        leadingIcon={<Icon name="spark" size="sm" />} data-intelligence-part="enable"
+        onClick={() => { if (!blocked) onEnableRequested(); }}>{t('intelligence.enable.action')}</Button>
+      : undefined} />
     {snapshot.status === 'loading' && <div className="project-resources__load" role="status">
       <Spinner size="sm" /><span>{t('loading')}</span>
     </div>}
@@ -126,7 +155,13 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive }: {
           {row.controlFault && <code className="project-intelligence__code" data-intelligence-part="controlFault">{row.controlFault}</code>}
         </div>
       </div>
-      {(row.bindingReviewRequired || row.migration) && <div className="project-intelligence__statuses">
+      {(blocked || partitionPending || row.bindingReviewRequired || row.migration) && <div className="project-intelligence__statuses">
+        {blocked && <p className="project-intelligence__status" role="status" data-intelligence-part="enableBlocked">
+          {t('intelligence.enable.unavailable', { reason: enableBlocker })}
+        </p>}
+        {partitionPending && <p className="project-intelligence__status" role="status" data-intelligence-part="partitionPending">
+          <StatusPill tone="info">{t('intelligence.enable.partitionPending')}</StatusPill>
+        </p>}
         {row.bindingReviewRequired && <p className="project-intelligence__status" role="status" data-intelligence-part="bindingReview">
           <StatusPill tone="info">{t('intelligence.bindingReviewRequired')}</StatusPill>
         </p>}

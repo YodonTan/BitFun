@@ -57,6 +57,37 @@
         "action": "Action",
         "gap": "Gap"
       }
+    },
+    "enable": {
+      "action": "Enable…",
+      "unavailable": "Enable is unavailable: {{reason}}",
+      "title": "Enable workspace intelligence in {{name}}",
+      "description": "Enabling reads the legacy memory source once. Nothing is written until you confirm.",
+      "previewing": "Reading the legacy memory source…",
+      "failed": "Unable to enable workspace intelligence: {{reason}}",
+      "attributed": "{{count}} legacy memory rows already belong to this project and stay with it.",
+      "unattributedHint": "These items belong to no workspace. Decide each one before enabling.",
+      "confirm": "Enable",
+      "cancel": "Cancel",
+      "close": "Close",
+      "confirmTitle": "Enable workspace intelligence in {{name}}?",
+      "confirmMessage": "No legacy memory needs a decision. Enabling turns the switch on for this project.",
+      "sourceChanged": "The legacy memory source changed while you were deciding. The preview was read again, so choose again.",
+      "partitionPending": "Enabled; the partition is created on the next pass",
+      "kind": {
+        "legacy_row": "Legacy memory row",
+        "ad_hoc_note": "Legacy note"
+      },
+      "reason": {
+        "unnormalizable_path": "Its path no longer resolves to a workspace",
+        "no_workspace_field": "It never recorded a workspace"
+      },
+      "choice": {
+        "keep_shared": "Keep shared",
+        "defer_recall": "Defer recall",
+        "assign_to": "Assign to a workspace",
+        "assignToLater": "Available in a later version"
+      }
     }
   },
   "localDevice": "This device",

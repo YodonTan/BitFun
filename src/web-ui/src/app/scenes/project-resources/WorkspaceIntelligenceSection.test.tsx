@@ -42,12 +42,14 @@ const entry = (overrides: Partial<WorkspaceIntelligenceEntryReport> = {}): Works
 });
 let container: HTMLDivElement;
 let root: Root;
+const enableRequested = vi.fn();
 const part = (name: string) => container.querySelector(`[data-intelligence-part="${name}"]`);
 const all = (name: string) => [...container.querySelectorAll(`[data-intelligence-part="${name}"]`)];
 const flush = () => act(async () => { for (let tick = 0; tick < 6; tick += 1) await Promise.resolve(); });
-async function render(isActive = true) {
+async function render(isActive = true, extra: { reloadToken?: number; partitionPending?: boolean } = {}) {
   const scope = getActiveSurfaceScope();
-  await act(async () => { root.render(<WorkspaceIntelligenceSection workspace={workspace} scope={scope} isActive={isActive} />); });
+  await act(async () => { root.render(<WorkspaceIntelligenceSection workspace={workspace} scope={scope} isActive={isActive}
+    onEnableRequested={enableRequested} reloadToken={extra.reloadToken} partitionPending={extra.partitionPending} />); });
   await flush();
 }
 async function click(control: Element | null | undefined) {
@@ -325,4 +327,65 @@ it('never reads entries when the host holds no surface or the surface is a peer'
   expect(mocks.listEntries).not.toHaveBeenCalled();
   expect(part('entriesUnsupportedRemote')?.textContent).toBe('intelligence.unsupportedRemote');
   expect(part('entry')).toBeNull();
+});
+
+it('offers the enable action on a local surface whose switch is off and asks the page for the dialog', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...row, tier: 'off', availability: 'available',
+    controlFault: null, degraded: false, bindingReviewRequired: false, migration: null }] }));
+  await render();
+  const action = part('enable') as HTMLButtonElement;
+  expect(action.textContent).toBe('intelligence.enable.action');
+  expect(action.disabled).toBe(false);
+  expect(part('enableBlocked')).toBeNull();
+  await click(action);
+  expect(enableRequested).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the enable action disabled with its reason and hides it where the host cannot enable', async () => {
+  const off = (overrides: Record<string, unknown> = {}) => status({ scopes: [{ ...row, tier: 'off',
+    availability: 'available', controlFault: null, bindingReviewRequired: false, migration: null, ...overrides }] });
+  // A different row only paints on a fresh read, so each case mounts the section again.
+  const remount = async (value: unknown) => {
+    await act(async () => { root.render(<span />); });
+    mocks.status.mockResolvedValue(value);
+    await render();
+  };
+  await remount(off({ availability: 'model_ref_unresolved' }));
+  const blocked = part('enable') as HTMLButtonElement;
+  expect(blocked.disabled).toBe(true);
+  expect(part('enableBlocked')?.textContent)
+    .toBe('intelligence.enable.unavailable(intelligence.availability.model_ref_unresolved)');
+  await click(blocked);
+  expect(enableRequested).not.toHaveBeenCalled();
+
+  // A control fault explains itself with its own stable code.
+  await remount(off({ controlFault: 'control_record_corrupt' }));
+  expect((part('enable') as HTMLButtonElement).disabled).toBe(true);
+  expect(part('enableBlocked')?.textContent).toBe('intelligence.enable.unavailable(control_record_corrupt)');
+
+  // A tier that is not `off` has nothing to switch on.
+  await remount(status({ scopes: [{ ...row, tier: 'intelligent' }] }));
+  expect(part('enable')).toBeNull();
+  expect(part('enableBlocked')).toBeNull();
+
+  // A peer surface never offers the local-only commands behind this action.
+  await act(async () => { root.render(<span />); });
+  await act(async () => { activateSurface('peer:second'); });
+  mocks.status.mockResolvedValue(off());
+  await render();
+  expect(part('enable')).toBeNull();
+  expect(part('enableBlocked')).toBeNull();
+});
+
+it('repeats the partition-pending outcome and re-reads when the page reports a confirmed enable', async () => {
+  await render(true, { partitionPending: true });
+  expect(part('partitionPending')?.textContent).toBe('intelligence.enable.partitionPending');
+  expect(mocks.status).toHaveBeenCalledTimes(1);
+  // The page bumps the token after a confirmed enable, so the card reads the host again
+  // instead of deriving a tier of its own from the report.
+  await render(true, { reloadToken: 1, partitionPending: true });
+  expect(mocks.status).toHaveBeenCalledTimes(2);
+  expect(part('partitionPending')?.textContent).toBe('intelligence.enable.partitionPending');
+  await render(true, { reloadToken: 1 });
+  expect(part('partitionPending')).toBeNull();
 });

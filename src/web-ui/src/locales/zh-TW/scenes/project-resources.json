@@ -57,6 +57,37 @@
         "action": "操作",
         "gap": "缺口"
       }
+    },
+    "enable": {
+      "action": "啟用…",
+      "unavailable": "無法啟用：{{reason}}",
+      "title": "在「{{name}}」中啟用工作區智慧化",
+      "description": "啟用前會先讀取一次舊版記憶資料來源；確認之前不會寫入任何內容。",
+      "previewing": "正在讀取舊版記憶資料來源…",
+      "failed": "無法啟用工作區智慧化：{{reason}}",
+      "attributed": "{{count}} 筆舊版記憶已屬於本專案，仍會留在本專案內。",
+      "unattributedHint": "以下項目不屬於任何工作區，請先逐項選擇處理方式。",
+      "confirm": "確認啟用",
+      "cancel": "取消",
+      "close": "關閉",
+      "confirmTitle": "在「{{name}}」中啟用工作區智慧化？",
+      "confirmMessage": "沒有需要處理的舊版記憶，啟用只會開啟本專案的這項開關。",
+      "sourceChanged": "舊版記憶資料來源在檢視期間有所變動，已重新預覽，請重新選擇。",
+      "partitionPending": "已啟用；分區將於下一輪處理中建立",
+      "kind": {
+        "legacy_row": "舊版記憶紀錄",
+        "ad_hoc_note": "舊版筆記"
+      },
+      "reason": {
+        "unnormalizable_path": "原有路徑已無法對應到工作區",
+        "no_workspace_field": "該項目從未記錄所屬工作區"
+      },
+      "choice": {
+        "keep_shared": "維持共用",
+        "defer_recall": "暫不召回",
+        "assign_to": "指定工作區",
+        "assignToLater": "後續版本提供"
+      }
     }
   },
   "localDevice": "此裝置",

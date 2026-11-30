@@ -57,6 +57,37 @@
         "action": "操作",
         "gap": "缺口"
       }
+    },
+    "enable": {
+      "action": "启用…",
+      "unavailable": "无法启用：{{reason}}",
+      "title": "在「{{name}}」中启用工作区智能化",
+      "description": "启用前会先读取一次旧版记忆数据源；确认之前不会写入任何内容。",
+      "previewing": "正在读取旧版记忆数据源…",
+      "failed": "无法启用工作区智能化：{{reason}}",
+      "attributed": "{{count}} 条旧版记忆已属于本项目，仍留在本项目内。",
+      "unattributedHint": "以下条目不属于任何工作区，请先逐条选择处理方式。",
+      "confirm": "确认启用",
+      "cancel": "取消",
+      "close": "关闭",
+      "confirmTitle": "在「{{name}}」中启用工作区智能化？",
+      "confirmMessage": "没有需要处理的旧版记忆，启用只会打开本项目的这项开关。",
+      "sourceChanged": "旧版记忆数据源在查看期间发生了变化，已重新预览，请重新选择。",
+      "partitionPending": "已启用；分区将在下一轮处理中建立",
+      "kind": {
+        "legacy_row": "旧版记忆记录",
+        "ad_hoc_note": "旧版笔记"
+      },
+      "reason": {
+        "unnormalizable_path": "原有路径已无法对应到工作区",
+        "no_workspace_field": "该条目从未记录所属工作区"
+      },
+      "choice": {
+        "keep_shared": "保持共享",
+        "defer_recall": "暂不召回",
+        "assign_to": "指定工作区",
+        "assignToLater": "后续版本提供"
+      }
     }
   },
   "localDevice": "此设备",
