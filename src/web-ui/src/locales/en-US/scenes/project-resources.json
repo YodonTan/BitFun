@@ -28,7 +28,36 @@
     "hostState": "Host state",
     "scopeHostState": "Workspace state",
     "scopeBlock": "Blocked at",
-    "generation": "Generation"
+    "generation": "Generation",
+    "entries": {
+      "title": "Human entries",
+      "empty": "No entries yet",
+      "observedAt": "Recorded {{date}}",
+      "delete": "Delete",
+      "deleteAria": "Delete entry: {{statement}}",
+      "deleteTitle": "Delete this entry?",
+      "deleteMessage": "The entry is withdrawn and stays in the list, marked as withdrawn. It cannot be restored here.",
+      "deleteConfirm": "Delete",
+      "changed": "This entry changed while you were reviewing it. The list was refreshed, so review it again.",
+      "state": {
+        "active": "Active",
+        "pending": "Pending",
+        "conflict": "Conflict",
+        "superseded": "Superseded",
+        "invalidated": "Invalidated",
+        "expired": "Expired",
+        "withdrawn": "Withdrawn",
+        "unknown_retained": "Unrecognized"
+      },
+      "kind": {
+        "goal": "Goal",
+        "knowledge": "Knowledge",
+        "relation": "Relation",
+        "commitment": "Commitment",
+        "action": "Action",
+        "gap": "Gap"
+      }
+    }
   },
   "localDevice": "This device",
   "peerDevice": "Connected device",

@@ -7,20 +7,25 @@ import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntell
   type WorkspaceIntelligenceScopeStatus } from '@/infrastructure/api/service-api/WorkspaceIntelligenceAPI';
 import type { WorkspaceInfo } from '@/shared/types';
 import { ProjectResourceSectionHeader } from './ProjectResourceSectionHeader';
+import { WorkspaceIntelligenceEntries } from './WorkspaceIntelligenceEntries';
 import './WorkspaceIntelligenceSection.scss';
 
 /**
- * Read-only workspace intelligence state for the browsed project.
+ * Workspace intelligence state for the browsed project, plus its human entries.
  *
- * The section reads one host status, then the row the host enumerated for this
- * workspace, and falls back to the one-workspace projection when the host's last
- * pass enumerated nothing. It never writes, never polls, and never falls back to
- * another workspace: a host that answers `surfaceAvailable = false` has no
- * capability to show, which is not an error, while a refused or failed read shows
- * the refusing reason instead of the local host's state. A refusal from the
- * connected device answers the localized unsupported copy, and the transport's
- * own refusal text stays inside the technical-details disclosure rather than
- * being inlined into the localized sentence.
+ * The state block reads one host status, then the row the host enumerated for this
+ * workspace, and falls back to the one-workspace projection when the host's last pass
+ * enumerated nothing. It never polls and never falls back to another workspace: a host
+ * that answers `surfaceAvailable = false` has no capability to show, which is not an
+ * error, while a refused or failed read shows the refusing reason instead of the local
+ * host's state. A refusal from the connected device answers the localized unsupported
+ * copy, and the transport's own refusal text stays inside the technical-details
+ * disclosure rather than being inlined into the localized sentence.
+ *
+ * The entries block below it is the section's only mutation: it lists the human entries
+ * this workspace stores and withdraws one under a confirmed, revision-checked delete.
+ * It renders only once the state block has a host to speak for, so a missing capability
+ * hides both and neither block writes when the host cannot answer.
  */
 type Snapshot =
   | { status: 'loading' }
@@ -145,6 +150,7 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive }: {
           {typeof row.generation === 'number' && <div><dt>{t('intelligence.generation')}</dt><dd>{formatNumber(row.generation)}</dd></div>}
         </dl>
       </details>
+      <WorkspaceIntelligenceEntries workspaceId={workspaceId} scope={scope} isActive={isActive} />
     </Card>}
   </section>;
 }

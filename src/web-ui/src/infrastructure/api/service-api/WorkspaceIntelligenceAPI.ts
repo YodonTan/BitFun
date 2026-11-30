@@ -10,6 +10,13 @@ import { api } from './ApiClient';
  * `(string & {})` arm keeps the type open, and a surface localizes only the
  * values it knows instead of narrowing what a newer host may answer.
  *
+ * Seven of the nine belong to the scope lifecycle and its legacy preview; the other two
+ * are the human-entry pair, `workspace_intelligence_list_entries` (a read) and
+ * `workspace_intelligence_delete_entry` (a withdrawal that leaves the row listed).
+ * All nine are `Unsupported` / `OperatorOnly` in the Product Operation Registry, so
+ * a Peer or remote host refuses every one of them and no surface may treat a remote
+ * answer as local state.
+ *
  * Each method performs one `api.invoke`. No method retries, caches, deduplicates
  * or decides policy: the caller owns the surface fence and the retry entry.
  */
@@ -139,6 +146,54 @@ export interface WorkspaceIntelligenceDisableReport {
 /** Whether the queued preparation was really revoked. */
 export interface WorkspaceIntelligenceCancelEnableResponse {
   cancelled: boolean;
+}
+
+/**
+ * One stored human entry of one workspace, as a surface renders it.
+ *
+ * Only the columns a surface needs travel: the statement, the two open codes, the
+ * revision the delete compares and the observation time. A withdrawal is visible
+ * through `state` and the revision bump, never through a second timestamp, because
+ * the store keeps one observation time and no update time.
+ */
+export interface WorkspaceIntelligenceEntryReport {
+  /** Stable identity of the stored record, as `deleteEntry` names it. */
+  entryId: string;
+  /**
+   * Stored kind code. This build writes `goal`; the value stays open, so a surface
+   * localizes the kinds it knows and renders every other code as its raw text.
+   */
+  kind: string;
+  /**
+   * Stored lifecycle state code, verbatim. This build writes `active` for a new
+   * human entry and `withdrawn` for a deleted one; another build may store any
+   * other code the cognition contract defines, so a surface localizes the codes it
+   * knows, renders the rest as their raw text and offers a delete only for the
+   * states a withdrawal may actually leave ({@link isDeletableEntryState}).
+   */
+  state: string;
+  /** Stored revision, which `deleteEntry` compares exactly. */
+  revision: number;
+  /** The statement the user entered, stored verbatim. */
+  statement: string;
+  /** Observation time of the stored row, in Unix milliseconds. */
+  observedAtUnixMs: number;
+}
+
+/**
+ * The three stored states a withdrawal may leave (`retire_human_entry` in Core
+ * refuses every other state as `already_terminal`).
+ *
+ * The comparison is exact and fails closed: the store answers `state` verbatim, so
+ * an unknown code — or a known code this build does not spell that way — is not
+ * deletable. A destructive affordance must never appear for a row the host would
+ * refuse to withdraw.
+ */
+const DELETABLE_ENTRY_STATES = new Set(['active', 'pending', 'conflict']);
+
+/** Whether this stored state permits the delete affordance. */
+export function isDeletableEntryState(state: string): boolean {
+  return DELETABLE_ENTRY_STATES.has(state);
 }
 
 /**
@@ -328,6 +383,34 @@ export class WorkspaceIntelligenceAPI {
   disable(workspaceId: string, expectedGeneration: number): Promise<WorkspaceIntelligenceDisableReport> {
     return api.invoke<WorkspaceIntelligenceDisableReport>('workspace_intelligence_disable', {
       request: { workspaceId, expectedGeneration },
+    });
+  }
+
+  /**
+   * Lists the human entries of one workspace, withdrawn ones included.
+   *
+   * A workspace with no anchor or no partition answers an empty array rather than an
+   * error, so an empty list means "nothing stored", never "the read failed".
+   */
+  listEntries(workspaceId: string): Promise<WorkspaceIntelligenceEntryReport[]> {
+    return api.invoke<WorkspaceIntelligenceEntryReport[]>('workspace_intelligence_list_entries', {
+      request: { workspaceId },
+    });
+  }
+
+  /**
+   * Withdraws one human entry under the revision the caller read.
+   *
+   * The command answers void, not the withdrawn row: the host stores `withdrawn`, the
+   * revision the caller handed back plus one and the stable reason `user_deleted`,
+   * and keeps the statement and observation time untouched. A caller that must render
+   * the withdrawn row therefore projects that transition itself or lists again; a
+   * stored revision that moved answers `revision_conflict` and writes nothing, and a
+   * state a withdrawal cannot leave answers `already_terminal`.
+   */
+  deleteEntry(workspaceId: string, entryId: string, expectedRevision: number): Promise<void> {
+    return api.invoke<void>('workspace_intelligence_delete_entry', {
+      request: { workspaceId, entryId, expectedRevision },
     });
   }
 }

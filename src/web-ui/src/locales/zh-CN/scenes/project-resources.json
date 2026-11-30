@@ -28,7 +28,36 @@
     "hostState": "主机状态",
     "scopeHostState": "工作区状态",
     "scopeBlock": "阻塞环节",
-    "generation": "控制代次"
+    "generation": "控制代次",
+    "entries": {
+      "title": "人工条目",
+      "empty": "暂无条目",
+      "observedAt": "记录于 {{date}}",
+      "delete": "删除",
+      "deleteAria": "删除条目：{{statement}}",
+      "deleteTitle": "删除该条目？",
+      "deleteMessage": "该条目将被撤回，并留在列表中标记为已撤回；此处无法恢复。",
+      "deleteConfirm": "删除",
+      "changed": "该条目在查看期间已变化，列表已刷新，请重新确认。",
+      "state": {
+        "active": "生效中",
+        "pending": "待确认",
+        "conflict": "冲突",
+        "superseded": "已被取代",
+        "invalidated": "已失效",
+        "expired": "已过期",
+        "withdrawn": "已撤回",
+        "unknown_retained": "无法识别"
+      },
+      "kind": {
+        "goal": "目标",
+        "knowledge": "知识",
+        "relation": "关系",
+        "commitment": "承诺",
+        "action": "操作",
+        "gap": "缺口"
+      }
+    }
   },
   "localDevice": "此设备",
   "peerDevice": "已连接设备",

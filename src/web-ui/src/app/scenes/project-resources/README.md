@@ -100,7 +100,7 @@ edited, reordered, discarded and explicitly saved through the existing APIs. Clo
 the list or reactivating the tab preserves drafts; changing project or device isolates
 them. Unavailable hosts show retryable errors.
 
-Workspace intelligence follows the permission section and is read-only. One host
+Workspace intelligence follows the permission section. One host
 status read selects the browsed workspace's row, and a workspace the host did not
 enumerate is read through its single-workspace projection instead. The card keeps
 the tier and the availability in two columns, so "off" is never confused with "not
@@ -121,6 +121,30 @@ native technical-details disclosure with no actionable control; the control-faul
 code is also visible beside the availability column, and the section renders no
 workspace identifier. The page offers no enable, migration, model-reference or AI
 placeholder entry.
+
+The state card also lists the workspace's human entries; withdrawing one is the only
+mutation the workspace-intelligence card performs. The block reads the host's entry projection once per
+activation and renders one row per entry: the stored statement leads, the kind and
+the state follow as the localized labels this build knows, and the observation time
+uses the shared i18n date helper. Only human-authority rows travel, so a derived
+record is neither listed nor deletable. A workspace with no anchor or no partition
+answers an empty list, which shows one muted empty line and keeps the block itself
+visible. Every code is rendered verbatim: a state or kind this build does not know
+stays its raw text, and no code blanks a row or fails the block. Delete is a
+withdrawal, so the row keeps its place and is listed as withdrawn afterwards; the
+command answers void, and the block applies exactly the transition the host stores —
+the same statement and time, the withdrawn state, and the revision it handed back
+plus one. Only the three states a withdrawal may leave (`active`, `pending`,
+`conflict`) carry the delete action; `withdrawn`, `superseded` and every unknown
+code render without one. Deleting confirms first through the same anchored confirm
+dialog that directory removal uses, and a dismissed confirmation writes nothing. A
+withdrawal whose stored revision or partition cursor moved while the user was
+reading lists again and says once that the entry changed, instead of retrying a
+write the user has not seen the state of; any other refusal shows the localized
+reason with retry and keeps the raw refusal text inside the technical-details
+disclosure. Both entry commands are registered local-only, so a host with no
+intelligence surface and any Peer surface list no entries and offer no delete, and
+the block never falls back to this computer's entries.
 
 Scheduled tasks follow directories and use the same split layout, with total and
 enabled/paused counts. Their summary and full list both target workspace-owned jobs.
@@ -180,6 +204,7 @@ pnpm run i18n:audit
 
 The fixtures exercise explicit project ownership, simulated SSH and Peer scoping,
 old/unsupported host errors, refused intelligence reads, stale response isolation,
-and workspace intelligence command payloads. They do not establish
+workspace intelligence command payloads, and the entry list and withdrawal
+requests. They do not establish
 live remote-workspace, Remote Control, Peer Device or Detached Dispatch behavior,
 or native visual fidelity. Browser control is not required for verification.

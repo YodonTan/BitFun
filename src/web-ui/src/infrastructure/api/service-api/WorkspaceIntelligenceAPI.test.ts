@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntelligenceRefusalKind }
+import { isDeletableEntryState, workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntelligenceRefusalKind }
   from './WorkspaceIntelligenceAPI';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -64,6 +64,35 @@ describe('workspace intelligence command boundary', () => {
     expect(invoke).toHaveBeenCalledExactlyOnceWith('workspace_intelligence_disable', {
       request: { workspaceId: 'workspace-a', expectedGeneration: 7 },
     });
+  });
+
+  it('lists one workspace entries as a workspace-scoped request', async () => {
+    await workspaceIntelligenceAPI.listEntries('workspace-a');
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('workspace_intelligence_list_entries', {
+      request: { workspaceId: 'workspace-a' },
+    });
+  });
+
+  it('deletes one entry under the exact revision the caller read', async () => {
+    await workspaceIntelligenceAPI.deleteEntry('workspace-a', 'entry-1', 3);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('workspace_intelligence_delete_entry', {
+      request: { workspaceId: 'workspace-a', entryId: 'entry-1', expectedRevision: 3 },
+    });
+  });
+});
+
+describe('workspace intelligence entry deletion gate', () => {
+  // The store answers the state verbatim, so the gate is exact and fails closed:
+  // a destructive control appears only for the states a withdrawal may leave.
+  it('offers deletion only for the three states a withdrawal may leave', () => {
+    for (const state of ['active', 'pending', 'conflict']) {
+      expect(isDeletableEntryState(state), state).toBe(true);
+    }
+    for (const state of ['withdrawn', 'superseded', 'invalidated', 'expired', 'unknown_retained', 'unknown', '']) {
+      expect(isDeletableEntryState(state), state).toBe(false);
+    }
+    expect(isDeletableEntryState('Active')).toBe(false);
+    expect(isDeletableEntryState(' active')).toBe(false);
   });
 });
 
