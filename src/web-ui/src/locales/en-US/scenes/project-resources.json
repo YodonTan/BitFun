@@ -36,6 +36,41 @@
       "cli": "CLI",
       "server": "Server"
     },
+    "cursor": {
+      "label": "Saved cognition cursor",
+      "persisted": "this workspace's cognition record holds a stored cursor value.",
+      "absent": "no cursor value is stored for this workspace. This is not a reset, and nothing is recovered or replayed here.",
+      "unavailable": "the stored cursor could not be read.",
+      "notReported": "this host does not report whether a cursor is stored."
+    },
+    "policy": {
+      "label": "Saved enhancement settings (read-only)",
+      "defaultsOnly": "No enhancement settings are saved; every domain reads off by default (read-only)",
+      "notReported": "this host does not report the saved enhancement settings.",
+      "unreadable": "the saved enhancement settings could not be read, so no domain state and no approval mode are shown.",
+      "notInEffect": "These enhancement settings are saved, but this workspace reads off, so nothing applies them."
+    },
+    "domain": {
+      "memory": "Memory",
+      "cron": "Scheduled work",
+      "collaboration": "Collaboration",
+      "off": "Off",
+      "active": "On in the saved settings",
+      "unreadable": "Unreadable"
+    },
+    "autonomy": {
+      "recommend": "suggestions only",
+      "low_risk_auto": "low-risk automatic allowed",
+      "preauthorized_auto": "pre-authorized automatic allowed"
+    },
+    "approval": {
+      "label": "Saved approval mode",
+      "off": "Off",
+      "recommend": "suggestions only",
+      "auto_timeout": "automatic after a timeout",
+      "unreadable": "Unreadable",
+      "notExecuted": "The saved mode is kept, and this version does not execute automatic approval."
+    },
     "entries": {
       "title": "Human entries",
       "empty": "No entries yet",

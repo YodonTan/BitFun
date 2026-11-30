@@ -36,6 +36,41 @@
       "cli": "命令列介面",
       "server": "伺服器"
     },
+    "cursor": {
+      "label": "已儲存的認知游標",
+      "persisted": "此工作區的認知紀錄中已儲存游標值。",
+      "absent": "此工作區沒有儲存的游標值。這不代表重設，此處也不會還原或重播任何內容。",
+      "unavailable": "無法讀取已儲存的游標。",
+      "notReported": "此主機未回報是否儲存了游標。"
+    },
+    "policy": {
+      "label": "已儲存的增強設定（唯讀）",
+      "defaultsOnly": "沒有儲存增強設定，各領域依預設關閉讀取（唯讀）",
+      "notReported": "此主機未回報已儲存的增強設定。",
+      "unreadable": "已儲存的增強設定無法讀取，因此不顯示各領域狀態與核准模式。",
+      "notInEffect": "這些增強設定已儲存，但此工作區目前為關閉，因此沒有任何設定生效。"
+    },
+    "domain": {
+      "memory": "記憶",
+      "cron": "排程工作",
+      "collaboration": "協同",
+      "off": "關閉",
+      "active": "已在儲存的設定中開啟",
+      "unreadable": "無法讀取"
+    },
+    "autonomy": {
+      "recommend": "僅提供建議",
+      "low_risk_auto": "允許低風險自動執行",
+      "preauthorized_auto": "允許預先授權自動執行"
+    },
+    "approval": {
+      "label": "已儲存的核准模式",
+      "off": "關閉",
+      "recommend": "僅提供建議",
+      "auto_timeout": "逾時後自動處理",
+      "unreadable": "無法讀取",
+      "notExecuted": "已儲存的模式會保留；本版本不執行自動核准。"
+    },
     "entries": {
       "title": "人工條目",
       "empty": "尚無條目",

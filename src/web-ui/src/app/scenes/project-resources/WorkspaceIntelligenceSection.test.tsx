@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { activateSurface, getActiveSurfaceScope, resetDeviceSurfaceForTest } from '@/infrastructure/peer-device/deviceSurface';
 import { WorkspaceKind, WorkspaceType, type WorkspaceInfo } from '@/shared/types';
 import type { WorkspaceIntelligenceEntryReport,
+  WorkspaceIntelligenceSavedPolicy,
   WorkspaceIntelligenceScopeStatus } from '@/infrastructure/api/service-api/WorkspaceIntelligenceAPI';
 import { WorkspaceIntelligenceSection } from './WorkspaceIntelligenceSection';
 
@@ -927,3 +928,183 @@ it('keeps a late answer read for the previous project out of the project that re
   expect(part('controlFault')).toBeNull();
   expect(mocks.listEntries).toHaveBeenLastCalledWith('project-b');
 });
+
+// The saved policy one scope's control record may carry, built from the host's own codes.
+// `present` and every state here describe stored configuration, never running state.
+const savedPolicy = (overrides: Partial<WorkspaceIntelligenceSavedPolicy> = {}): WorkspaceIntelligenceSavedPolicy => ({
+  present: true,
+  domains: [
+    { domain: 'memory', state: 'off', autonomy: null, fault: null },
+    { domain: 'cron', state: 'off', autonomy: null, fault: null },
+    { domain: 'collaboration', state: 'off', autonomy: null, fault: null },
+  ],
+  approval: { mode: 'off', fault: null },
+  ...overrides,
+});
+/** Mounts the section again with another host answer, so a new row paints on a fresh read. */
+async function remountScope(value: unknown) {
+  await act(async () => { root.render(<span />); });
+  mocks.status.mockResolvedValue(value);
+  await render();
+}
+
+it('reports an absent persisted cursor as a saved-state fact without claiming a partition', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, cursor: { state: 'absent', fault: null } }] }));
+  await render();
+  const line = part('cursor');
+  expect(line?.tagName).toBe('P');
+  expect(line?.getAttribute('data-cursor-state')).toBe('absent');
+  expect(line?.textContent).toBe('intelligence.cursor.labelintelligence.cursor.absent');
+  // Nothing is stored, so there is no code to show and no value to invent either.
+  expect(line?.querySelector('code')).toBeNull();
+});
+
+it('reports a persisted cursor as a state and never as a value', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, cursor: { state: 'persisted', fault: null } }] }));
+  await render();
+  const line = part('cursor');
+  expect(line?.getAttribute('data-cursor-state')).toBe('persisted');
+  expect(line?.textContent).toBe('intelligence.cursor.labelintelligence.cursor.persisted');
+  // The DTO carries no cursor text, path or partition key, so none can be rendered.
+  expect(line?.querySelector('code')).toBeNull();
+});
+
+it('names the stable fault code beside a cursor this host could not read', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable,
+    cursor: { state: 'unavailable', fault: 'cursor_record_corrupt' } }] }));
+  await render();
+  const line = part('cursor');
+  expect(line?.getAttribute('data-cursor-state')).toBe('unavailable');
+  expect(line?.textContent).toBe('intelligence.cursor.labelintelligence.cursor.unavailablecursor_record_corrupt');
+  const code = line?.querySelector('code');
+  expect(code?.textContent).toBe('cursor_record_corrupt');
+  expect(code?.className).toBe('project-intelligence__code');
+});
+
+it('reports a host that sends no cursor field as not reported instead of inventing a state', async () => {
+  // `switchable` is what a host built before the cursor read existed sends: no field at all.
+  await render();
+  const line = part('cursor');
+  expect(line?.getAttribute('data-cursor-state')).toBe('not_reported');
+  expect(line?.textContent).toBe('intelligence.cursor.labelintelligence.cursor.notReported');
+  expect(line?.querySelector('code')).toBeNull();
+  // Neither state the host did not answer is painted in its place.
+  expect(line?.textContent).not.toContain('intelligence.cursor.persisted');
+  expect(line?.textContent).not.toContain('intelligence.cursor.absent');
+  expect(line?.textContent).not.toContain('intelligence.cursor.unavailable');
+});
+
+it('lists the saved domains in the host order with their state and autonomy localized', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, policy: savedPolicy({
+    domains: [
+      { domain: 'memory', state: 'active', autonomy: 'recommend', fault: null },
+      { domain: 'cron', state: 'off', autonomy: null, fault: null },
+      { domain: 'collaboration', state: 'active', autonomy: 'preauthorized_auto', fault: null },
+    ],
+    approval: { mode: 'recommend', fault: null },
+  }) }] }));
+  await render();
+  const block = part('policy');
+  expect(block?.tagName).toBe('DL');
+  expect(block?.getAttribute('data-policy-present')).toBe('true');
+  // The header says these are saved settings; it never says that anything runs.
+  expect(part('policyLabel')?.textContent).toBe('intelligence.policy.label');
+  const rows = all('domain');
+  expect(rows.map(node => node.getAttribute('data-domain'))).toEqual(['memory', 'cron', 'collaboration']);
+  expect(rows.map(node => node.querySelector('dt')?.textContent)).toEqual([
+    'intelligence.domain.memory', 'intelligence.domain.cron', 'intelligence.domain.collaboration',
+  ]);
+  expect(rows.map(node => node.querySelector('dd')?.textContent)).toEqual([
+    'intelligence.domain.active · intelligence.autonomy.recommend',
+    'intelligence.domain.off',
+    'intelligence.domain.active · intelligence.autonomy.preauthorized_auto',
+  ]);
+  // The approval row states its saved mode alone, with no "not executed" line for this mode.
+  expect(part('approval')?.getAttribute('data-approval-mode')).toBe('recommend');
+  expect(part('approval')?.textContent).toBe('intelligence.approval.labelintelligence.approval.recommend');
+  expect(part('policyNotInEffect')).toBeNull();
+});
+
+it('renders the saved auto-timeout mode with the not-executed line and no duration', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable,
+    policy: savedPolicy({ approval: { mode: 'auto_timeout', fault: null } }) }] }));
+  await render();
+  const approval = part('approval');
+  expect(approval?.getAttribute('data-approval-mode')).toBe('auto_timeout');
+  expect(approval?.textContent).toBe(
+    'intelligence.approval.labelintelligence.approval.auto_timeout · intelligence.approval.notExecuted',
+  );
+  // The host projects no duration, so nothing here renders a number the payload does not carry.
+  const text = approval?.textContent ?? '';
+  expect(text).not.toMatch(/\d/);
+  expect(approval?.querySelector('code')).toBeNull();
+});
+
+it('shows a saved policy this host could not project as neither domains nor approval modes', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, policy: null }] }));
+  await render();
+  const block = part('policy');
+  expect(block?.getAttribute('data-policy-present')).toBe('unreadable');
+  expect(block?.textContent).toBe('intelligence.policy.labelintelligence.policy.unreadable');
+  // `null` is not the closed policy: no domain row and no approval row is invented for it.
+  expect(part('policyLabel')).toBeNull();
+  expect(all('domain')).toHaveLength(0);
+  expect(part('approval')).toBeNull();
+  expect(part('policyNotInEffect')).toBeNull();
+  expect(block?.textContent).not.toContain('intelligence.domain.');
+});
+
+it('reports a host that sends no policy field as not reported instead of a closed policy', async () => {
+  await render();
+  const block = part('policy');
+  expect(block?.getAttribute('data-policy-present')).toBe('not_reported');
+  expect(block?.textContent).toBe('intelligence.policy.labelintelligence.policy.notReported');
+  expect(part('policyLabel')).toBeNull();
+  expect(all('domain')).toHaveLength(0);
+  expect(part('approval')).toBeNull();
+  expect(block?.textContent).not.toContain('intelligence.domain.');
+});
+
+it('says a saved active domain is not in effect only while the scope reads off', async () => {
+  const activePolicy = savedPolicy({
+    domains: [
+      { domain: 'memory', state: 'active', autonomy: 'low_risk_auto', fault: null },
+      { domain: 'cron', state: 'off', autonomy: null, fault: null },
+      { domain: 'collaboration', state: 'off', autonomy: null, fault: null },
+    ],
+  });
+  await remountScope(status({ scopes: [{ ...switchable, tier: 'off', policy: activePolicy }] }));
+  expect(part('policyNotInEffect')?.textContent).toBe('intelligence.policy.notInEffect');
+  // The saved rows still render: the line adds one fact, it does not replace them.
+  expect(all('domain')).toHaveLength(3);
+  expect(all('domain')[0].querySelector('dd')?.textContent)
+    .toBe('intelligence.domain.active · intelligence.autonomy.low_risk_auto');
+  // The same saved policy under a tier that is not off carries no such line.
+  await remountScope(status({ scopes: [{ ...switchable, tier: 'baseline', policy: activePolicy }] }));
+  expect(part('policyNotInEffect')).toBeNull();
+  expect(all('domain')).toHaveLength(3);
+});
+
+it('renders the cursor and policy facts with no control of any kind', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable,
+    cursor: { state: 'unavailable', fault: 'cursor_record_corrupt' },
+    policy: savedPolicy({
+      domains: [
+        { domain: 'memory', state: 'active', autonomy: 'recommend', fault: null },
+        { domain: 'cron', state: 'unreadable', autonomy: null, fault: 'domain_state_unknown' },
+        { domain: 'collaboration', state: 'off', autonomy: null, fault: null },
+      ],
+      approval: { mode: 'unreadable', fault: 'approval_mode_unknown' },
+    }) }] }));
+  await render();
+  const interactive = 'button, input, select, textarea, a, details, summary,'
+    + ' [role="switch"], [role="checkbox"], [role="slider"]';
+  for (const name of ['cursor', 'policy']) {
+    const node = part(name);
+    expect(node).not.toBeNull();
+    expect(node!.querySelectorAll(interactive)).toHaveLength(0);
+  }
+  // The two fault codes are the only raw text the block adds, and they are plain code.
+  expect(part('policy')?.querySelectorAll('code')).toHaveLength(2);
+});
+

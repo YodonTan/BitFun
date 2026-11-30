@@ -36,6 +36,41 @@
       "cli": "命令行界面",
       "server": "服务器"
     },
+    "cursor": {
+      "label": "已保存的认知游标",
+      "persisted": "此工作区的认知记录中已保存游标值。",
+      "absent": "此工作区没有保存的游标值。这不代表重置，此处也不会恢复或重放任何内容。",
+      "unavailable": "无法读取已保存的游标。",
+      "notReported": "此主机未报告是否保存了游标。"
+    },
+    "policy": {
+      "label": "已保存的增强配置（只读）",
+      "defaultsOnly": "没有保存增强配置，各领域按默认关闭读取（只读）",
+      "notReported": "此主机未报告已保存的增强配置。",
+      "unreadable": "已保存的增强配置无法读取，因此不显示各领域状态和审批模式。",
+      "notInEffect": "这些增强配置已保存，但此工作区当前为关闭，因此没有任何配置生效。"
+    },
+    "domain": {
+      "memory": "记忆",
+      "cron": "定时任务",
+      "collaboration": "协作",
+      "off": "关闭",
+      "active": "已在保存的配置中开启",
+      "unreadable": "无法读取"
+    },
+    "autonomy": {
+      "recommend": "仅提供建议",
+      "low_risk_auto": "允许低风险自动执行",
+      "preauthorized_auto": "允许预授权自动执行"
+    },
+    "approval": {
+      "label": "已保存的审批模式",
+      "off": "关闭",
+      "recommend": "仅提供建议",
+      "auto_timeout": "超时后自动处理",
+      "unreadable": "无法读取",
+      "notExecuted": "已保存的模式会保留；本版本不执行自动审批。"
+    },
     "entries": {
       "title": "人工条目",
       "empty": "暂无条目",

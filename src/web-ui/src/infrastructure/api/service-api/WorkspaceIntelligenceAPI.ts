@@ -66,6 +66,77 @@ export interface WorkspaceIntelligenceProfileDeclaration {
   wiring: WorkspaceIntelligenceProfileWiring;
 }
 
+/**
+ * Whether one exact scope currently holds a persisted cognition cursor.
+ *
+ * It is a state, never a value: the cursor text, the incarnation token, the cognition
+ * root, the record path and the partition key never leave the core, so a surface that
+ * renders this reports only that a cursor is (or is not) stored and no more.
+ *
+ * `absent` states only that this read observed no cursor value. It is deliberately not
+ * proof of an accepted close, of a reset or a delete, of recovery after a restart, and not
+ * even proof that a partition exists. `unavailable` names the store's own stable fault
+ * code, never a path or an error message.
+ */
+export interface WorkspaceIntelligencePersistedCursor {
+  /** `persisted`, `absent` or `unavailable`. */
+  state: 'persisted' | 'absent' | 'unavailable' | (string & {});
+  /** Stable code of why the cursor could not be read, when it could not. */
+  fault: string | null;
+}
+
+/** One enhancement domain's SAVED configuration, as the host projected it. */
+export interface WorkspaceIntelligenceDomainPolicy {
+  /** Stable policy key: `memory`, `cron` or `collaboration`. */
+  domain: 'memory' | 'cron' | 'collaboration' | (string & {});
+  /**
+   * Saved state: `off`, `active` or `unreadable`. `off` is a real stored state here, not
+   * the fail-closed placeholder the scope's `tier` uses, and a domain this build cannot
+   * interpret reads `unreadable` with its own diagnostic code.
+   */
+  state: 'off' | 'active' | 'unreadable' | (string & {});
+  /**
+   * The configured autonomy upper bound, and only while `state` is `active`. It says what
+   * the stored setting permits, never that anything ran under it.
+   */
+  autonomy: 'recommend' | 'low_risk_auto' | 'preauthorized_auto' | (string & {}) | null;
+  /** Stable policy diagnostic code, and only while `state` is `unreadable`. */
+  fault: string | null;
+}
+
+/** The approval block's SAVED configuration, as the host projected it. */
+export interface WorkspaceIntelligenceApprovalPolicy {
+  /**
+   * `off`, `recommend`, `auto_timeout` or `unreadable`. The stored `auto_timeout`
+   * duration is deliberately not projected, so no countdown and no timer semantics can
+   * reach a surface.
+   */
+  mode: 'off' | 'recommend' | 'auto_timeout' | 'unreadable' | (string & {});
+  /** Stable policy diagnostic code, and only while `mode` is `unreadable`. */
+  fault: string | null;
+}
+
+/**
+ * The saved policy of one scope's control record, projected.
+ *
+ * Every field describes saved configuration, never running state: no row carries an
+ * "in effect" flag, because whether a configured row is in effect today is a fact of the
+ * scope's own `tier` and is derived by the surface from it. Nothing here says that an
+ * agent acts, that a domain runs or that an approval happened.
+ */
+export interface WorkspaceIntelligenceSavedPolicy {
+  /**
+   * True when the record carries a policy payload at all. A record without one is the
+   * legacy and closed shape rather than a fault: its three domains and its approval block
+   * are all `off`.
+   */
+  present: boolean;
+  /** The three domains, always in the stable memory/cron/collaboration order. */
+  domains: WorkspaceIntelligenceDomainPolicy[];
+  /** The approval block of the same record. */
+  approval: WorkspaceIntelligenceApprovalPolicy;
+}
+
 /** One workspace's projection: the tier and the availability are two columns. */
 export interface WorkspaceIntelligenceScopeStatus {
   workspaceId: string;
@@ -91,6 +162,31 @@ export interface WorkspaceIntelligenceScopeStatus {
   bindingReviewRequired: boolean;
   migration: WorkspaceIntelligenceMigrationReport | null;
   generation: number | null;
+  /**
+   * Whether this exact scope currently holds a persisted cognition cursor.
+   *
+   * State only: the cursor value, the incarnation token, the cognition root, the record
+   * path and the partition key never travel here, so no surface can render, echo or
+   * reconstruct one from this field.
+   *
+   * Optional because a host built before this read existed sends none. A missing value
+   * means "this host did not report it", which is a different statement from `absent`
+   * (this read observed no cursor) and from `unavailable` (the record could not be read):
+   * a surface reports the field as not reported instead of inventing a state.
+   */
+  cursor?: WorkspaceIntelligencePersistedCursor;
+  /**
+   * The saved policy of this scope's control record, when one could be projected.
+   *
+   * Optional for the same reason `cursor` is: a host built before this projection sends
+   * no field at all, and that absence is not a policy either.
+   *
+   * `null` means no policy could be projected: the scope, its anchor or the catalogue was
+   * refused, or the record exists but this build cannot decode it. It is deliberately NOT
+   * the closed policy, so a surface must never render it as "every domain off" — an
+   * unreadable record is not a switched-off workspace.
+   */
+  policy?: WorkspaceIntelligenceSavedPolicy | null;
 }
 
 /** One host-and-scope snapshot, as a surface renders it. */

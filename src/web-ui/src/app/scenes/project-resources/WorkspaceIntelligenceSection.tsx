@@ -36,6 +36,21 @@ import './WorkspaceIntelligenceSection.scss';
  * It renders only once the state block has a host to speak for, so a missing capability
  * hides both and neither block writes when the host cannot answer.
  *
+ * Between the two columns and the status lines the card also states two read-only facts:
+ * whether this exact workspace holds a persisted cognition cursor — the state only, never
+ * the cursor value, a token, a path or a partition key — and the SAVED enhancement domains
+ * with their autonomy plus the saved approval mode. That second group is labelled as saved
+ * configuration, because none of it says that a domain runs, that an approval happened or
+ * when one would; an `auto_timeout` mode says instead that this version executes no
+ * automatic approval, and no countdown or duration is rendered because the payload carries
+ * none. `off` on a domain is a real stored state here, `unreadable` carries the policy's own
+ * diagnostic code, and a saved domain that is active while the scope reads `off` gets one
+ * extra line saying the saved configuration is not in effect. A `policy` of `null` means the
+ * record could not be projected at all, which is not "every domain off", and a host built
+ * before either field existed reports nothing for it instead of a value this card invents.
+ * Both facts are display-only: the block holds no button, input, select, switch or slider,
+ * and it is not a disclosure.
+ *
  * The section header carries the one switch entry point the tier asks for, and the two
  * are mutually exclusive: a local surface whose tier is `off` asks the page to open the
  * enable dialog instead of reading a preview here (the page then bumps `reloadToken` so
@@ -99,6 +114,49 @@ const PROFILE_KEYS: Record<string, string> = {
   desktop: 'intelligence.profiles.desktop',
   cli: 'intelligence.profiles.cli',
   server: 'intelligence.profiles.server',
+};
+
+/**
+ * The one cursor state this build can name, and how. `absent` and `unavailable` are states
+ * of the same read, never of a running cognition loop, and any other code a newer host
+ * answers is rendered as its raw text instead of being folded into one of these.
+ */
+const CURSOR_STATE_KEYS: Record<string, string> = {
+  persisted: 'intelligence.cursor.persisted',
+  absent: 'intelligence.cursor.absent',
+  unavailable: 'intelligence.cursor.unavailable',
+};
+
+/** The three enhancement domains, with the label this build has for each of them. */
+const DOMAIN_KEYS: Record<string, string> = {
+  memory: 'intelligence.domain.memory',
+  cron: 'intelligence.domain.cron',
+  collaboration: 'intelligence.domain.collaboration',
+};
+
+/** One domain's SAVED state. `off` is a real stored state here, not a fail-closed value. */
+const DOMAIN_STATE_KEYS: Record<string, string> = {
+  off: 'intelligence.domain.off',
+  active: 'intelligence.domain.active',
+  unreadable: 'intelligence.domain.unreadable',
+};
+
+/**
+ * The SAVED autonomy upper bound of an active domain: what the stored setting permits, not
+ * what any agent did under it.
+ */
+const AUTONOMY_KEYS: Record<string, string> = {
+  recommend: 'intelligence.autonomy.recommend',
+  low_risk_auto: 'intelligence.autonomy.low_risk_auto',
+  preauthorized_auto: 'intelligence.autonomy.preauthorized_auto',
+};
+
+/** The SAVED approval mode of the same record, without the stored duration. */
+const APPROVAL_KEYS: Record<string, string> = {
+  off: 'intelligence.approval.off',
+  recommend: 'intelligence.approval.recommend',
+  auto_timeout: 'intelligence.approval.auto_timeout',
+  unreadable: 'intelligence.approval.unreadable',
 };
 
 /** The token a wired profile row renders, beside the stable reason an unwired one does. */
@@ -313,6 +371,18 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
   // folded into it: a resolving reference is not a delivery claim, and a degraded row keeps
   // its own unresolved-reference fact beside this one.
   const aiNotDelivered = !AI_GOVERNANCE_DELIVERED && row !== undefined && row.tier === 'intelligent';
+  // The two read-only facts this card now shows: whether this exact workspace holds a
+  // persisted cognition cursor, and the SAVED enhancement/approval configuration. Both stay
+  // optional in the DTO, so `undefined` means "this host did not report it" and is rendered
+  // as such instead of being read as a state the host never answered.
+  const cursor = row?.cursor;
+  const policy = row?.policy;
+  // A saved domain the record configures as active while the scope itself reads off is the
+  // one combination worth naming: the saved configuration is real, and nothing applies it.
+  // A conforming host always sends the three rows, and a host that sends none must not
+  // break this render, so the list is read as empty instead of as absent.
+  const policyNotInEffect = row !== undefined && row.tier === 'off' && policy != null
+    && (policy.domains ?? []).some(entry => entry.state === 'active');
   return <section className="project-resources__section" data-openbitfun-scene="project-resources"
     data-openbitfun-part="intelligence" aria-label={t('intelligence.title')} aria-busy={snapshot.status === 'loading'}>
     <ProjectResourceSectionHeader title={t('intelligence.title')} actions={showsEnable
@@ -358,6 +428,62 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
           {row.controlFault && <code className="project-intelligence__code" data-intelligence-part="controlFault">{row.controlFault}</code>}
         </div>
       </div>
+      {/* One read-only block: the saved cursor state, then the SAVED enhancement and
+          approval configuration. Nothing here is a control, a countdown or a claim that a
+          domain runs, and no value of the payload is echoed beyond its own stable code. */}
+      <p className="project-intelligence__status" data-intelligence-part="cursor"
+        data-cursor-state={cursor?.state ?? 'not_reported'}>
+        <span>{t('intelligence.cursor.label')}</span>
+        {cursor === undefined
+          ? <span>{t('intelligence.cursor.notReported')}</span>
+          : CURSOR_STATE_KEYS[cursor.state]
+            ? <span>{t(CURSOR_STATE_KEYS[cursor.state])}</span>
+            : <code className="project-intelligence__code">{cursor.state}</code>}
+        {cursor !== undefined && cursor.state === 'unavailable' && cursor.fault != null
+          && <code className="project-intelligence__code">{cursor.fault}</code>}
+      </p>
+      {policy === undefined && <p className="project-intelligence__status" data-intelligence-part="policy"
+        data-policy-present="not_reported">
+        <span>{t('intelligence.policy.label')}</span>
+        <span>{t('intelligence.policy.notReported')}</span>
+      </p>}
+      {policy === null && <p className="project-intelligence__status" data-intelligence-part="policy"
+        data-policy-present="unreadable">
+        <span>{t('intelligence.policy.label')}</span>
+        <span>{t('intelligence.policy.unreadable')}</span>
+      </p>}
+      {policy && <>
+        <p className="project-intelligence__status" data-intelligence-part="policyLabel">
+          {policy.present ? t('intelligence.policy.label') : t('intelligence.policy.defaultsOnly')}
+        </p>
+        <dl className="project-intelligence__facts" data-intelligence-part="policy"
+          data-policy-present={String(policy.present)}>
+          {(policy.domains ?? []).map(entry => <div key={entry.domain} data-intelligence-part="domain"
+            data-domain={entry.domain}>
+            <dt>{label(DOMAIN_KEYS, entry.domain)}</dt>
+            <dd>
+              {label(DOMAIN_STATE_KEYS, entry.state)}
+              {entry.state === 'active' && entry.autonomy
+                && <> · {label(AUTONOMY_KEYS, entry.autonomy)}</>}
+              {entry.state === 'unreadable' && entry.fault != null
+                && <> · <code className="project-intelligence__code">{entry.fault}</code></>}
+            </dd>
+          </div>)}
+          <div data-intelligence-part="approval" data-approval-mode={policy.approval.mode}>
+            <dt>{t('intelligence.approval.label')}</dt>
+            <dd>
+              {label(APPROVAL_KEYS, policy.approval.mode)}
+              {policy.approval.mode === 'unreadable' && policy.approval.fault != null
+                && <> · <code className="project-intelligence__code">{policy.approval.fault}</code></>}
+              {policy.approval.mode === 'auto_timeout'
+                && <> · {t('intelligence.approval.notExecuted')}</>}
+            </dd>
+          </div>
+        </dl>
+      </>}
+      {policyNotInEffect && <p className="project-intelligence__status" data-intelligence-part="policyNotInEffect">
+        {t('intelligence.policy.notInEffect')}
+      </p>}
       {(baselineNote || aiNotDelivered || blocked || disableBlocked || notice !== null || partitionNotice || row.bindingReviewRequired || row.migration)
         && <div className="project-intelligence__statuses">
         {baselineNote && <p className="project-intelligence__status" data-intelligence-part="baselineNote">

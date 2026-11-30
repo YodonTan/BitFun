@@ -106,8 +106,19 @@ enumerate is read through its single-workspace projection instead. The card keep
 the tier and the availability in two columns, so "off" is never confused with "not
 usable yet"; it adds a degraded marker, the stable control-fault code, the stored
 migration counts in the shared number format, and a binding-review state that this
-page only displays. A host that reports no intelligence surface renders no section
-at all, because a missing capability is not an error. A refused or failed read — a
+page only displays. Below those columns it also states, read-only, whether this exact
+workspace holds a persisted cognition cursor — the state only, never the cursor value, a
+token, a path or a partition key — and the saved enhancement domains with their autonomy
+plus the saved approval mode, explicitly labelled as saved configuration rather than
+anything that runs. An `auto_timeout` approval renders the saved mode with one line
+saying this version executes no automatic approval, and no countdown or duration appears
+because the payload carries none. A saved domain row shows only the stored state, so an
+`off` tier that still stores an active domain says the saved configuration is not in
+effect, while an unreadable policy record states that nothing could be projected instead
+of reading as "everything off". Both facts are absent from a host built before them,
+which reports neither rather than a value this page invents. A host that reports no
+intelligence surface renders no section at all, because a missing capability is not an
+error. A refused or failed read — a
 Peer host that keeps this command, a closing host — shows the refusing reason in
 place of this computer's state, with retry, and never falls back to another
 workspace. A command the connected device keeps shows the localized unsupported
