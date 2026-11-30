@@ -24,6 +24,10 @@ import './WorkspaceIntelligenceSection.scss';
  * copy, and the transport's own refusal text stays inside the technical-details
  * disclosure rather than being inlined into the localized sentence.
  *
+ * A ready workspace whose tier reads baseline carries one explanatory line, because the
+ * tier name alone does not say that no AI governance work runs. Every other tier, and
+ * every state that is still loading, refused or hidden, paints no such line.
+ *
  * The entries block below it is the section's only mutation: it lists the human entries
  * this workspace stores and withdraws one under a confirmed, revision-checked delete.
  * It renders only once the state block has a host to speak for, so a missing capability
@@ -275,6 +279,10 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
   // whether the line still describes this workspace: an off switch has no partition
   // waiting for a pass, and the card must not claim one beside its own Off state.
   const partitionNotice = partitionPending && row !== undefined && row.tier !== 'off';
+  // The tier name alone does not say it, so the baseline row carries the one line that
+  // explains what this tier does not run. It is derived from the row this read answered,
+  // never from a claim: every other tier, and every state without a ready row, has none.
+  const baselineNote = row !== undefined && row.tier === 'baseline';
   return <section className="project-resources__section" data-openbitfun-scene="project-resources"
     data-openbitfun-part="intelligence" aria-label={t('intelligence.title')} aria-busy={snapshot.status === 'loading'}>
     <ProjectResourceSectionHeader title={t('intelligence.title')} actions={showsEnable
@@ -320,8 +328,11 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
           {row.controlFault && <code className="project-intelligence__code" data-intelligence-part="controlFault">{row.controlFault}</code>}
         </div>
       </div>
-      {(blocked || disableBlocked || notice !== null || partitionNotice || row.bindingReviewRequired || row.migration)
+      {(baselineNote || blocked || disableBlocked || notice !== null || partitionNotice || row.bindingReviewRequired || row.migration)
         && <div className="project-intelligence__statuses">
+        {baselineNote && <p className="project-intelligence__status" data-intelligence-part="baselineNote">
+          {t('intelligence.baselineNote')}
+        </p>}
         {notice !== null && <p className="project-intelligence__status" role="status" data-intelligence-part="disableNotice"
           data-disable-notice={notice}>{t(NOTICE_KEYS[notice])}</p>}
         {blocked && <p className="project-intelligence__status" role="status" data-intelligence-part="enableBlocked">

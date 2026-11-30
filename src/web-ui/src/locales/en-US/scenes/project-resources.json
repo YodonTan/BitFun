@@ -16,6 +16,7 @@
       "model_ref_unresolved": "Model reference unresolved",
       "control_unreadable": "Settings unreadable"
     },
+    "baselineNote": "Baseline mode is enabled; no AI governance tasks run right now.",
     "degraded": "Degraded",
     "bindingReviewRequired": "Execution binding needs review",
     "migration": {

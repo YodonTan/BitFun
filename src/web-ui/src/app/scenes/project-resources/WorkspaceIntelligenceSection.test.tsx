@@ -107,6 +107,66 @@ it('shows the tier and the availability as two columns beside the row state', as
   expect(details.querySelectorAll('button, input, select, a')).toHaveLength(0);
 });
 
+it('explains the baseline tier beside the tier columns and for no other tier', async () => {
+  const remount = async (value: unknown) => {
+    await act(async () => { root.render(<span />); });
+    mocks.status.mockResolvedValue(value);
+    await render();
+  };
+  // Baseline is the one tier that runs no governance work, so it carries the line.
+  await remount(status({ scopes: [{ ...switchable, tier: 'baseline' }] }));
+  const note = part('baselineNote');
+  expect(note?.textContent).toBe('intelligence.baselineNote');
+  expect(part('tier')?.textContent).toBe('intelligence.tier.baseline');
+  // The line sits inside the same state card and below the tier it explains.
+  expect(part('tier')!.closest('.project-intelligence')?.contains(note)).toBe(true);
+  expect(part('tier')!.compareDocumentPosition(note!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  // Off and intelligent say nothing about the baseline contract.
+  await remount(status({ scopes: [{ ...switchable, tier: 'off' }] }));
+  expect(part('tier')?.textContent).toBe('intelligence.tier.off');
+  expect(part('baselineNote')).toBeNull();
+  await remount(status({ scopes: [{ ...switchable, tier: 'intelligent' }] }));
+  expect(part('tier')?.textContent).toBe('intelligence.tier.intelligent');
+  expect(part('baselineNote')).toBeNull();
+});
+
+it('keeps the baseline explanation out of a card that is loading, refused or hidden', async () => {
+  // Nothing is claimed while the only read this card makes is still in flight.
+  let settle!: (value: unknown) => void;
+  mocks.status.mockReturnValue(new Promise(resolve => { settle = resolve; }));
+  await render();
+  expect(part('baselineNote')).toBeNull();
+  // The line arrives with the row, not with the request.
+  await act(async () => { settle(status({ scopes: [{ ...switchable, tier: 'baseline' }] })); });
+  await flush();
+  expect(part('baselineNote')?.textContent).toBe('intelligence.baselineNote');
+
+  // A refused read paints the refusing reason instead of a state card, so no tier is explained.
+  await act(async () => { root.render(<span />); });
+  mocks.status.mockRejectedValue({ code: 'COMMAND_FAILED', message: 'drain_timed_out',
+    details: { originalError: { code: 'host_closed', detail: 'drain_timed_out' } } });
+  await render();
+  expect(container.querySelector('[role="alert"]')).not.toBeNull();
+  expect(part('baselineNote')).toBeNull();
+
+  // A Peer refusal answers the localized unsupported copy for the same reason.
+  const message = "command 'workspace_intelligence_get_status' is local-only and cannot run on peer";
+  await act(async () => { root.render(<span />); });
+  mocks.status.mockRejectedValue({ code: 'COMMAND_FAILED', message, details: { originalError: message } });
+  await render();
+  expect(part('unavailableReason')?.textContent).toBe('intelligence.unsupportedRemote');
+  expect(part('baselineNote')).toBeNull();
+
+  // A host that holds no intelligence surface hides the section, so nothing explains it.
+  await act(async () => { root.render(<span />); });
+  mocks.status.mockResolvedValue(status({ surfaceAvailable: false, hostState: 'unavailable',
+    unavailability: 'host_not_compiled', scopes: [] }));
+  await render();
+  expect(container.textContent).toBe('');
+  expect(part('baselineNote')).toBeNull();
+});
+
 it('declares the three delivery profiles in the technical details and shows an unwired reason', async () => {
   // The host declares what this build wired for each profile: three rows in its own order,
   // and the stable reason code for a profile it starts no host for.

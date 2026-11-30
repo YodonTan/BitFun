@@ -16,6 +16,7 @@
       "model_ref_unresolved": "模型參照未解析",
       "control_unreadable": "設定無法讀取"
     },
+    "baselineNote": "基礎模式已啟用；目前不執行 AI 治理任務。",
     "degraded": "已降級",
     "bindingReviewRequired": "執行綁定待複核",
     "migration": {
