@@ -168,26 +168,69 @@ jobs:
           fi
           echo "Building pinned commit ${CHECKOUT_SHA} (unsigned)."
 
+      # The runner image is not a stable source of NSIS: windows-2022 shipped 3.10,
+      # the windows-2025-vs2026 image ships none, and the Chocolatey community feed
+      # has answered 503/504 for the nsis package for hours at a time. Three
+      # sources are tried in order and the first that yields makensis wins: an
+      # existing install, Chocolatey, then the official NSIS zip on SourceForge.
       - name: Install NSIS (Windows)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          choco install nsis -y --no-progress
+          $nsisVersion = '3.10'
           $nsisRoot = "${env:ProgramFiles(x86)}\NSIS"
-          $nsisBin = "${env:ProgramFiles(x86)}\NSIS\Bin"
-          if (Test-Path $nsisRoot) {
-            Add-Content $env:GITHUB_PATH $nsisRoot
+          $nsisBin = Join-Path $nsisRoot 'Bin'
+          $found = $false
+          if (Get-Command makensis -ErrorAction SilentlyContinue) {
+            Write-Host "NSIS already on PATH."
+            $found = $true
+          } elseif (Test-Path (Join-Path $nsisBin 'makensis.exe')) {
+            Write-Host "NSIS found at $nsisRoot."
+            $found = $true
+          } else {
+            Write-Host 'NSIS is not preinstalled on this runner image.'
           }
-          if (Test-Path $nsisBin) {
-            Add-Content $env:GITHUB_PATH $nsisBin
+          if (-not $found) {
+            Write-Host 'Trying Chocolatey...'
+            & choco install nsis -y --no-progress 2>&1 | ForEach-Object { Write-Host $_ }
+            Write-Host "choco exit code: $LASTEXITCODE"
+            if (Test-Path (Join-Path $nsisBin 'makensis.exe')) {
+              Write-Host 'Chocolatey installed NSIS.'
+              $found = $true
+            } else {
+              Write-Host 'Chocolatey did not produce makensis; falling back to the official zip.'
+            }
           }
+          if (-not $found) {
+            $zip = Join-Path $env:RUNNER_TEMP "nsis-$nsisVersion.zip"
+            $url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/$nsisVersion/nsis-$nsisVersion.zip"
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -MaximumRedirection 5
+            $extract = Join-Path $env:RUNNER_TEMP "nsis-$nsisVersion"
+            Expand-Archive -Path $zip -DestinationPath $extract -Force
+            $downloaded = Get-ChildItem -Path $extract -Recurse -Filter 'makensis.exe' | Select-Object -First 1
+            if (-not $downloaded) { throw "The NSIS zip from $url contains no makensis.exe." }
+            $nsisRoot = $downloaded.Directory.Parent.FullName
+            $nsisBin = $downloaded.Directory.FullName
+            Write-Host "NSIS extracted to $nsisRoot."
+          }
+          Add-Content $env:GITHUB_PATH $nsisRoot
+          Add-Content $env:GITHUB_PATH $nsisBin
 
+      # Tauri's bundler (2.11) ships its own NSIS 3.11 toolset for an unsigned
+      # bundle and only looks for a system makensis when it signs, so a missing
+      # system NSIS is reported here instead of failing the build before it starts.
+      # The real NSIS failure, if any, surfaces in the bundle step with its own log.
       - name: Verify NSIS (Windows)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          where.exe makensis
-          makensis /VERSION
+          $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+          if ($makensis) {
+            Write-Host "makensis: $($makensis.Source)"
+            & makensis /VERSION
+          } else {
+            Write-Warning 'No system makensis is available; relying on the NSIS toolset bundled by Tauri.'
+          }
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v5
