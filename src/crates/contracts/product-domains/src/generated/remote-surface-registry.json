@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:a88534917ccbc047",
+  "digest": "fnv1a64:e5ca526490b47348",
   "retiredCommandPrefixes": [
     {
       "prefix": "lsp_",
@@ -8555,6 +8555,18 @@
       }
     },
     {
+      "id": "workspace_intelligence_delete_entry",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteUnsupported",
+      "peer": {
+        "kind": "operator_only"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
       "id": "workspace_intelligence_disable",
       "surface": "tauri_command",
       "remoteWorkspace": "RemoteUnsupported",
@@ -8580,6 +8592,18 @@
     },
     {
       "id": "workspace_intelligence_get_status",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteUnsupported",
+      "peer": {
+        "kind": "operator_only"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
+      "id": "workspace_intelligence_list_entries",
       "surface": "tauri_command",
       "remoteWorkspace": "RemoteUnsupported",
       "peer": {

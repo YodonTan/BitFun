@@ -7,16 +7,16 @@
 //! a lease directly, and no payload carries a scope, a path, a token or an error text.
 //!
 //! The module is compiled unconditionally so `tauri::generate_handler!` and the Product
-//! Operation Registry see the same seven names in every build of this crate. A build without
+//! Operation Registry see the same nine names in every build of this crate. A build without
 //! the `workspace-intelligence-host` feature installs no host, so `get_status` answers the
 //! status that says so (`surfaceAvailable = false`, `unavailability = host_not_compiled`) and
 //! every other command body answers that same code as a failure, before it reads a slot, a
 //! request payload or the filesystem.
 //!
-//! The facade's `preview_legacy` and `confirm_enable` operations are additionally gated on
-//! Core's `agent-runtime` feature. This crate's Core dependency edge always selects
-//! `product-full`, which implies `agent-runtime`, so those two operations are compiled
-//! whenever this crate's own host feature is on.
+//! The facade's `preview_legacy`, `confirm_enable`, `list_entries` and `delete_entry`
+//! operations are additionally gated on Core's `agent-runtime` feature. This crate's Core
+//! dependency edge always selects `product-full`, which implies `agent-runtime`, so those
+//! operations are compiled whenever this crate's own host feature is on.
 
 use crate::api::app_state::AppState;
 use crate::workspace_intelligence::HostUnavailable;
@@ -31,7 +31,7 @@ use openbitfun_core::service::workspace_intelligence::WorkspaceIntelligenceHost;
 #[cfg(feature = "workspace-intelligence-host")]
 use openbitfun_core::service::workspace_intelligence::WorkspaceIntelligenceHostState;
 use openbitfun_core::service::workspace_intelligence::{
-    ConfirmReport, DisableReport, LegacyPreviewReport, MigrationDecisionInput,
+    ConfirmReport, DisableReport, EntryReport, LegacyPreviewReport, MigrationDecisionInput,
     WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceScopeStatus,
 };
 use serde::{Deserialize, Serialize};
@@ -147,6 +147,26 @@ pub struct DisableRequest {
     pub expected_generation: u64,
 }
 
+/// One entry-listing request.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListEntriesRequest {
+    /// Catalogue id of the workspace whose human entries are listed.
+    pub workspace_id: String,
+}
+
+/// One entry deletion request under the caller's expected revision.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteEntryRequest {
+    /// Catalogue id of the workspace the entry belongs to.
+    pub workspace_id: String,
+    /// Identity of the stored entry to withdraw.
+    pub entry_id: String,
+    /// The revision the caller read, which the withdrawal compares exactly.
+    pub expected_revision: i64,
+}
+
 /// Whether the queued preparation was really revoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -230,6 +250,24 @@ pub async fn workspace_intelligence_disable(
     request: DisableRequest,
 ) -> Result<DisableReport, WorkspaceIntelligenceCommandError> {
     resolve_disable(request).await
+}
+
+/// Lists one workspace's human entries, the withdrawn ones included.
+#[tauri::command]
+pub async fn workspace_intelligence_list_entries(
+    _state: State<'_, AppState>,
+    request: ListEntriesRequest,
+) -> Result<Vec<EntryReport>, WorkspaceIntelligenceCommandError> {
+    resolve_list_entries(request).await
+}
+
+/// Withdraws one human entry under the caller's expected revision.
+#[tauri::command]
+pub async fn workspace_intelligence_delete_entry(
+    _state: State<'_, AppState>,
+    request: DeleteEntryRequest,
+) -> Result<(), WorkspaceIntelligenceCommandError> {
+    resolve_delete_entry(request).await
 }
 
 /// The status of the host this process holds, or the status that says it holds none.
@@ -392,6 +430,46 @@ async fn resolve_disable(
     answer
 }
 
+async fn resolve_list_entries(
+    request: ListEntriesRequest,
+) -> Result<Vec<EntryReport>, WorkspaceIntelligenceCommandError> {
+    #[cfg(not(feature = "workspace-intelligence-host"))]
+    let answer = {
+        let _ = &request;
+        Err(WorkspaceIntelligenceCommandError::not_compiled())
+    };
+    #[cfg(feature = "workspace-intelligence-host")]
+    let answer = {
+        let app = installed().await?;
+        app.list_entries(&request.workspace_id)
+            .await
+            .map_err(WorkspaceIntelligenceCommandError::from_refusal)
+    };
+    answer
+}
+
+async fn resolve_delete_entry(
+    request: DeleteEntryRequest,
+) -> Result<(), WorkspaceIntelligenceCommandError> {
+    #[cfg(not(feature = "workspace-intelligence-host"))]
+    let answer = {
+        let _ = &request;
+        Err(WorkspaceIntelligenceCommandError::not_compiled())
+    };
+    #[cfg(feature = "workspace-intelligence-host")]
+    let answer = {
+        let app = installed().await?;
+        app.delete_entry(
+            &request.workspace_id,
+            &request.entry_id,
+            request.expected_revision,
+        )
+        .await
+        .map_err(WorkspaceIntelligenceCommandError::from_refusal)
+    };
+    answer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +616,7 @@ mod tests {
             AppRefusal::SourceUnreadable => "SourceUnreadable",
             AppRefusal::InvalidDecision(_) => "InvalidDecision",
             AppRefusal::Control(_) => "Control",
+            AppRefusal::Entry(_) => "Entry",
             AppRefusal::StaleGeneration => "StaleGeneration",
             AppRefusal::WorkspaceNotFound => "WorkspaceNotFound",
             AppRefusal::Internal => "Internal",
@@ -558,11 +637,12 @@ mod tests {
             AppRefusal::SourceUnreadable,
             AppRefusal::InvalidDecision("blank_key".to_owned()),
             AppRefusal::Control("control_record_missing".to_owned()),
+            AppRefusal::Entry("revision_conflict".to_owned()),
             AppRefusal::StaleGeneration,
             AppRefusal::WorkspaceNotFound,
             AppRefusal::Internal,
         ];
-        assert_eq!(refusals.len(), 13, "one case per variant");
+        assert_eq!(refusals.len(), 14, "one case per variant");
         for refusal in refusals {
             let name = refusal_name(&refusal);
             let error = WorkspaceIntelligenceCommandError::from_refusal(refusal.clone());
@@ -598,6 +678,21 @@ mod tests {
         )
         .expect("the OFF request reads a numeric generation");
         assert_eq!(disable.expected_generation, 7);
+
+        let entries: ListEntriesRequest =
+            serde_json::from_value(json!({ "workspaceId": "workspace-a" }))
+                .expect("the entry-listing request reads");
+        assert_eq!(entries.workspace_id, "workspace-a");
+
+        let deleted: DeleteEntryRequest = serde_json::from_value(json!({
+            "workspaceId": "workspace-a",
+            "entryId": "entry-1",
+            "expectedRevision": 3
+        }))
+        .expect("the entry-deletion request reads a numeric revision");
+        assert_eq!(deleted.workspace_id, "workspace-a");
+        assert_eq!(deleted.entry_id, "entry-1");
+        assert_eq!(deleted.expected_revision, 3);
 
         let confirm: ConfirmEnableRequest = serde_json::from_value(json!({
             "workspaceId": "workspace-a",
@@ -648,7 +743,7 @@ mod tests {
         ///
         /// `get_status` is the channel a surface probes: it reads
         /// `surfaceAvailable = false` and `unavailability = host_not_compiled` and hides
-        /// the section instead of parsing an error. The six operations refuse, and they
+        /// the section instead of parsing an error. The eight operations refuse, and they
         /// refuse before they read the request payload.
         #[tokio::test]
         async fn the_status_answers_the_missing_host_and_every_operation_refuses() {
@@ -716,6 +811,18 @@ mod tests {
                 resolve_disable(DisableRequest {
                     workspace_id: "workspace-a".to_owned(),
                     expected_generation: 1,
+                })
+                .await
+                .map(|_| ()),
+                resolve_list_entries(ListEntriesRequest {
+                    workspace_id: "workspace-a".to_owned(),
+                })
+                .await
+                .map(|_| ()),
+                resolve_delete_entry(DeleteEntryRequest {
+                    workspace_id: "workspace-a".to_owned(),
+                    entry_id: "entry-1".to_owned(),
+                    expected_revision: 1,
                 })
                 .await
                 .map(|_| ()),

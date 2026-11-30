@@ -2105,6 +2105,8 @@ pub async fn run() {
             api::workspace_intelligence_api::workspace_intelligence_cancel_enable,
             api::workspace_intelligence_api::workspace_intelligence_confirm_enable,
             api::workspace_intelligence_api::workspace_intelligence_disable,
+            api::workspace_intelligence_api::workspace_intelligence_list_entries,
+            api::workspace_intelligence_api::workspace_intelligence_delete_entry,
         ])
         .build(desktop_context());
 

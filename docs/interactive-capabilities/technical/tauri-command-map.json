@@ -2,12 +2,12 @@
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
   "catalogDigest": "778506ae9a8c979c4cea4de5c575be1bde0517def6ee5854dba203665098fa29",
-  "commandCount": 712,
+  "commandCount": 714,
   "coverage": {
-    "commandCount": 712,
+    "commandCount": 714,
     "documentedCommandCount": 638,
-    "implementationCommandCount": 74,
-    "implementationDigest": "8c008d0debf34eeac05eaa19aa2ce2c85c45c9f83a50cbcbb7783b56ff6d056e"
+    "implementationCommandCount": 76,
+    "implementationDigest": "5ffcf87ce37ecc156bd3996357263e8e99bb0eb5ff1f22d6d5dd4104ea112194"
   },
   "commands": [
     {
@@ -11113,6 +11113,18 @@
       "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
+      "id": "workspace_intelligence_delete_entry",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::workspace_intelligence_delete_entry",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn workspace_intelligence_delete_entry( _state: State<'_, AppState>, request: DeleteEntryRequest, ) -> Result<(), WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
+    },
+    {
       "id": "workspace_intelligence_disable",
       "moduleId": "workspace_intelligence",
       "capabilityId": null,
@@ -11146,6 +11158,18 @@
       "rustPath": "api::workspace_intelligence_api::workspace_intelligence_get_status",
       "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
       "signature": "fn workspace_intelligence_get_status( _state: State<'_, AppState>, ) -> Result<WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
+    },
+    {
+      "id": "workspace_intelligence_list_entries",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::workspace_intelligence_list_entries",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn workspace_intelligence_list_entries( _state: State<'_, AppState>, request: ListEntriesRequest, ) -> Result<Vec<EntryReport>, WorkspaceIntelligenceCommandError>",
       "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {

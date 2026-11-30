@@ -814,9 +814,11 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     // explicit refusal, and P6 promotes them by negotiated capability.
     op("workspace_intelligence_cancel_enable",                       Unsupported, OperatorOnly,     REFUSED),
     op("workspace_intelligence_confirm_enable",                      Unsupported, OperatorOnly,     REFUSED),
+    op("workspace_intelligence_delete_entry",                        Unsupported, OperatorOnly,     REFUSED),
     op("workspace_intelligence_disable",                             Unsupported, OperatorOnly,     REFUSED),
     op("workspace_intelligence_get_scope_status",                    Unsupported, OperatorOnly,     REFUSED),
     op("workspace_intelligence_get_status",                          Unsupported, OperatorOnly,     REFUSED),
+    op("workspace_intelligence_list_entries",                        Unsupported, OperatorOnly,     REFUSED),
     op("workspace_intelligence_prepare_enable",                      Unsupported, OperatorOnly,     REFUSED),
     op("workspace_intelligence_preview_legacy",                      Unsupported, OperatorOnly,     REFUSED),
     op("worktree_bind_session",                                      Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),

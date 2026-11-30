@@ -1,7 +1,7 @@
 import { api } from './ApiClient';
 
 /**
- * Typed boundary for the seven workspace-intelligence Desktop commands.
+ * Typed boundary for the nine workspace-intelligence Desktop commands.
  *
  * Every shape below mirrors one `openbitfun_core` DTO that serializes in
  * camelCase, so a surface reads exactly what the facade projected. The codes in
