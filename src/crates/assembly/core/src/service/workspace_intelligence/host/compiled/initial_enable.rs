@@ -52,8 +52,9 @@ use super::super::{
 #[cfg(feature = "agent-runtime")]
 use super::support::{confirm_refusal_of, control_error_code, promoted_generation};
 use super::support::{
-    anchor_error_code, anchor_root, binding_describes, expected_scope, mutation_error_code,
-    redacted_marker, reserve_error_code, status_delivery, status_resolver,
+    anchor_error_code, anchor_root, binding_describes, expected_scope, load_model_library,
+    mutation_error_code, observe_status, redacted_marker, reserve_error_code,
+    resolution_not_consulted, status_delivery, StatusModelLibrary,
 };
 use super::tenure::{HostCore, InFlight, ScopeFacts, ScopeLookup, Tenancy};
 use super::WorkspaceIntelligenceHost;
@@ -916,10 +917,11 @@ impl WorkspaceIntelligenceHost {
     /// anchor answers `None` because no record can exist for a scope that has no
     /// storage namespace.
     ///
-    /// Delivery and model resolution come from [`status_delivery`] and
-    /// [`status_resolver`], the same two sources the scoped read decision uses, so
-    /// this projection cannot claim a capability or a model fact the rest of the
-    /// tree does not have.
+    /// Delivery and model resolution come from [`status_delivery`] and [`observe_status`],
+    /// so this projection cannot claim a capability the rest of the tree does not have, and
+    /// the model library is read at most once and only for a workspace whose tier binds a
+    /// model reference. Delivery is the same fact the scoped read decision passes, and the
+    /// resolution here is the one the scoped read deliberately does not ask for.
     ///
     /// This call reads the catalogue and the anchor for its one workspace, in the
     /// admission's own order: the catalogue classification and the unrenderable-main-path
@@ -932,7 +934,8 @@ impl WorkspaceIntelligenceHost {
         workspace_id: &str,
     ) -> Result<Option<ControlObservation>, InitialEnableRefusal> {
         let facts = self.core.scope_facts().await?;
-        self.control_observation_of(&facts, workspace_id).await
+        let library = StatusModelLibrary::new();
+        self.control_observation_of(&facts, &library, workspace_id).await
     }
 
     /// The control observations of many workspaces, in the order they were asked
@@ -963,9 +966,12 @@ impl WorkspaceIntelligenceHost {
             // that would have read the same broken source again.
             Err(refusal) => return workspace_ids.iter().map(|_| Err(refusal)).collect(),
         };
+        // One library for the whole batch: a row reads it only when its own tier binds a
+        // workspace model, and every such row of the batch shares that one read.
+        let library = StatusModelLibrary::new();
         let mut observations = Vec::with_capacity(workspace_ids.len());
         for workspace_id in workspace_ids {
-            observations.push(self.control_observation_of(&facts, workspace_id).await);
+            observations.push(self.control_observation_of(&facts, &library, workspace_id).await);
         }
         observations
     }
@@ -977,6 +983,7 @@ impl WorkspaceIntelligenceHost {
     async fn control_observation_of(
         &self,
         facts: &ScopeFacts,
+        library: &StatusModelLibrary,
         workspace_id: &str,
     ) -> Result<Option<ControlObservation>, InitialEnableRefusal> {
         let ScopeLookup::Anchored { host, scope, .. } =
@@ -987,8 +994,8 @@ impl WorkspaceIntelligenceHost {
         // The handle is built from the very host key this scope was derived from, so
         // the host/scopes mismatch `observe` can report is unreachable here; the
         // mapping below keeps it fail-closed instead of unwrapping.
-        WorkspaceIntelligenceControl::for_host(&self.core.paths, host)
-            .observe(&scope, status_delivery(), status_resolver)
+        let control = WorkspaceIntelligenceControl::for_host(&self.core.paths, host);
+        observe_status(&control, &scope, library, load_model_library)
             .await
             .map(Some)
             .map_err(|_| {
@@ -1028,8 +1035,11 @@ impl WorkspaceIntelligenceHost {
             return Ok(ScopeDisableOutcome::RecordMissing);
         };
         let control = WorkspaceIntelligenceControl::for_host(&self.core.paths, host);
+        // This call reads the authority and the generation only, so it resolves no model
+        // reference and reads no configuration: the workspace model library has nothing
+        // to say about whether this OFF mutation may be applied.
         let observed = control
-            .observe(&scope, status_delivery(), status_resolver)
+            .observe(&scope, status_delivery(), resolution_not_consulted)
             .await
             .map_err(|_| {
                 InitialEnableRefusal::Host(WorkspaceIntelligenceHostReason::ControlUnreadable)

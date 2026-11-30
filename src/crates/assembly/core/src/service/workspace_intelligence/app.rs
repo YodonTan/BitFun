@@ -40,12 +40,14 @@
 //!
 //! # The one degraded projection
 //!
-//! The status projection reports delivery and model resolution from the same two sources
-//! the scoped read decision uses, and this tree has no model catalogue: a configured
-//! workspace model reference is therefore always unresolvable here, so an `intelligent`
-//! workspace is projected as degraded (`model_ref_unresolved`) until the resolver slice
-//! lands. That is a fact about this tree, not a fallback: no reference is rewritten,
-//! dropped or replaced, and the tier itself is unaffected.
+//! The status projection reports delivery from the host's own delivery fact and model
+//! resolution from the host's own resolver: a configured workspace model reference resolves
+//! only when it points at a model that exists and is enabled in the model library this host
+//! can read. An unknown, disabled, deleted or ambiguous reference — and a library that
+//! cannot be read at all — is projected as degraded (`model_ref_unresolved`) on an
+//! `intelligent` workspace. That is a fact about the record, not a fallback: no reference is
+//! rewritten, dropped or replaced, the tier itself is unaffected, and the library is read
+//! only for a workspace whose tier actually binds a model.
 
 use serde::{Deserialize, Serialize};
 
@@ -134,8 +136,11 @@ pub struct WorkspaceIntelligenceScopeStatus {
     /// must decide whether the workspace is operable from `availability` (and
     /// `control_fault`), never from `tier` alone.
     pub tier: String,
-    /// Why the tier's model capability can or cannot be used: `available`,
-    /// `model_ref_unresolved` or `control_unreadable`.
+    /// Whether control is readable and any configured model reference resolves:
+    /// `available`, `model_ref_unresolved` or `control_unreadable`.
+    ///
+    /// `available` is a configuration-level fact, not proof of credential readiness,
+    /// provider reachability or delivered AI governance.
     ///
     /// `control_unreadable` means this build could not observe the scope's control record
     /// at all: a record written by a newer build (an unsupported schema version), a

@@ -110,6 +110,17 @@
 //! anchor and this host's control record: it reads the workspace's own v2 partition
 //! and injects the rows the pure filter calls eligible.
 //!
+//! The `workspace-intelligence-host`-gated `model_resolver` module answers the one
+//! question the app-facing status projection asks about a configured workspace model:
+//! does the reference point at a model that exists and is enabled in the model library
+//! this host can read? It is pure — it takes an already loaded snapshot, or `None` — and
+//! it adds no fallback: an unknown, blank-ish, disabled, deleted, ambiguous or
+//! unreadable-library reference stays `Intelligent` and degraded with the reference kept
+//! verbatim, and it never reads a default slot, a session model or any other selector.
+//! The library itself is read by the host status projection, at most once per projection
+//! call and only for a tier that binds a model, so an `Off` or `Baseline` workspace reads
+//! no configuration at all.
+//!
 //! The feature-free `entries_contract` module is the WP2.4 human entry contract: it
 //! accepts or refuses one statement, owns the stable kind/state code table and decides
 //! which stored rows may be injected. The gated `entries` module is its IO half and the
@@ -166,6 +177,12 @@ pub(crate) mod mode;
 pub(crate) mod policy;
 #[allow(dead_code)]
 pub(crate) mod read_contract;
+// The one production model-reference resolver: a pure decision over an already
+// loaded model library, plus the re-projection of an already observed status
+// through it. Consumed only by the gated host status projection, so a build
+// without the host feature resolves no reference here.
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) mod model_resolver;
 // No consumer in this tree: nothing reads a cursor yet, so the WP1.5 decision contract
 // stays a feature-free internal module until the persistence slice names it.
 #[allow(dead_code)]

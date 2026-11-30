@@ -386,9 +386,11 @@ async fn the_three_tiers_are_projected_with_their_own_availability() {
     // scope and nothing asks for a binding review.
     assert!(!row.binding_review_required, "a verified scope asks for no review");
 
-    // Intelligent: the switch is on and a model reference is stored. The tree has no model
-    // catalogue yet, so the reference is reported as unresolvable and the row is degraded
-    // while keeping its tier.
+    // Intelligent: the switch is on and a model reference is stored. `MODEL_REF` names no
+    // enabled model in the available library. This fixture seeds no model of that id
+    // and does not itself initialize a configuration service, so the reference is
+    // reported as unresolvable and the row is degraded while keeping its tier and the
+    // reference itself.
     let intelligent = fixture(0).await;
     let seeded = disable_workspace(&intelligent.paths, WORKSPACE_ID, Some(MODEL_REF))
         .await

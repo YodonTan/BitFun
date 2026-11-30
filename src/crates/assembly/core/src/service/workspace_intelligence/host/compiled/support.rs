@@ -24,18 +24,23 @@ use openbitfun_services_core::workspace_intelligence_store::WorkspaceIntelligenc
 use openbitfun_services_core::workspace_intelligence_store::ControlGenerationExpectation;
 
 use crate::infrastructure::PathManager;
+use crate::service::config::get_global_config_service;
+use crate::service::config::types::AIConfig;
 use crate::service::workspace_intelligence::catalog_readonly::{
     PersistedCatalogUnsupported, PersistedWorkspace,
 };
 #[cfg(feature = "agent-runtime")]
 use crate::service::workspace_intelligence::confirm::ConfirmRefusal;
-use crate::service::workspace_intelligence::control::ControlError;
+use crate::service::workspace_intelligence::control::{
+    ControlError, ControlObservation, WorkspaceIntelligenceControl,
+};
 use crate::service::workspace_intelligence::host_binding::{
     ExecutionBinding, LOCAL_EXECUTION_DOMAIN,
 };
 use crate::service::workspace_intelligence::mode::{
-    CapabilityDelivery, WorkspaceModelRef, WorkspaceModelResolution,
+    CapabilityDelivery, WorkspaceIntelligenceTier, WorkspaceModelRef, WorkspaceModelResolution,
 };
+use crate::service::workspace_intelligence::model_resolver::rederive_with_model_library;
 use crate::service::workspace_intelligence::scope::{
     HostExecutionDomainKey, WorkspaceControlScope,
 };
@@ -134,17 +139,114 @@ pub(super) fn status_delivery() -> CapabilityDelivery {
     CapabilityDelivery::Delivered
 }
 
-/// Model-reference resolver of every app-facing observation of this host.
+/// Model-reference resolution fact of a caller that consumes the authority only.
 ///
-/// Core owns no model catalogue in this phase: the workspace model reference is
-/// opaque here and provider settings keep their own owner, so a configured
-/// reference is reported as unresolvable — the same fact the scoped-read decision
-/// already reports. An `Intelligent` workspace is therefore projected as degraded
-/// until the resolver slice lands. This is not a fallback: no reference is
-/// rewritten, dropped or replaced by a default model, and the tier itself is
-/// unaffected.
-pub(super) fn status_resolver(_: &WorkspaceModelRef) -> WorkspaceModelResolution {
+/// The OFF mutation reads an observation's authority, never its model state, so this
+/// probe resolves nothing and never reaches the model library. A path that does not
+/// consume a resolution must not pay for a configuration read it cannot use. The
+/// app-facing status projection, which does report the model state, resolves through
+/// [`observe_status`] instead.
+pub(super) fn resolution_not_consulted(_: &WorkspaceModelRef) -> WorkspaceModelResolution {
     WorkspaceModelResolution::Unresolvable
+}
+
+/// Model library one status projection resolves workspace references against.
+///
+/// The snapshot is read at most once per projection call — one call for a single
+/// workspace and one for a whole batch — and only after a derived tier is known to bind
+/// a workspace model: `derive_mode` never calls the resolver on `Off` or `Baseline`, so
+/// those tiers serialize no configuration at all and a batch of them reads nothing.
+pub(super) struct StatusModelLibrary {
+    snapshot: tokio::sync::OnceCell<Option<AIConfig>>,
+}
+
+impl StatusModelLibrary {
+    /// An empty library. Constructing one reads nothing.
+    pub(super) fn new() -> Self {
+        Self {
+            snapshot: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The snapshot, loaded now if this row is the first one that needs it.
+    ///
+    /// `load` runs at most once whatever the number of rows that ask for it, so a batch
+    /// projection of many intelligent workspaces reads the library exactly once.
+    async fn read<L, Fut>(&self, load: L) -> Option<&AIConfig>
+    where
+        L: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<AIConfig>>,
+    {
+        self.snapshot.get_or_init(load).await.as_ref()
+    }
+}
+
+/// Observes one scope exactly as the app-facing status projection reports it.
+///
+/// This is the projection's single read. The reference is probed and not resolved on
+/// the first pass: `derive_mode` calls the resolver only for a tier that binds a
+/// workspace model, so the derived tier alone says whether the library is needed,
+/// without reading anything — an `Off` or `Baseline` workspace performs no
+/// configuration read at all, because `Intelligent` is exactly the branch in which the
+/// resolver runs. Only then is the library loaded — once, through the caller's cache —
+/// and the SAME observation is re-projected through the pure resolver.
+///
+/// Nothing here re-reads the control record, writes a record, reaches a model provider
+/// or changes the delivery fact: resolution decides one model-state bit and never the
+/// tier.
+pub(super) async fn observe_status<L, Fut>(
+    control: &WorkspaceIntelligenceControl,
+    scope: &WorkspaceControlScope,
+    library: &StatusModelLibrary,
+    load: L,
+) -> Result<ControlObservation, ControlError>
+where
+    L: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<AIConfig>>,
+{
+    let mut observation = control
+        .observe(scope, status_delivery(), |_: &WorkspaceModelRef| {
+            // Provisional only: the projection below replaces this answer with the real
+            // one on exactly the path that reaches here. Claiming `Resolved` would
+            // fabricate a usable model before the library was read.
+            WorkspaceModelResolution::Unresolvable
+        })
+        .await?;
+    if !matches!(observation.mode.tier, WorkspaceIntelligenceTier::Intelligent) {
+        return Ok(observation);
+    }
+    let snapshot = library.read(load).await;
+    observation.mode = rederive_with_model_library(&observation.mode, snapshot);
+    Ok(observation)
+}
+
+/// Reads the model library in force for the workspace model reference check.
+///
+/// `None` means the library could not be read — no initialized configuration service, a
+/// read failure, or a snapshot this build cannot decode. That is reported as an
+/// unresolvable reference, never as a fallback: no default slot, no session model and no
+/// other configuration section stands in for it. No configuration content is logged and
+/// no credential is read, copied or stored here; the device credential vault is
+/// deliberately outside this configuration.
+pub(super) async fn load_model_library() -> Option<AIConfig> {
+    let service = match get_global_config_service().await {
+        Ok(service) => service,
+        Err(_) => {
+            debug!(
+                "Workspace intelligence status could not read the model library: code=config_service_unavailable"
+            );
+            return None;
+        }
+    };
+    match service.get_effective_ai_config().await {
+        Ok(ai) => Some(ai),
+        Err(_) => {
+            debug!(
+                "Workspace intelligence status could not read the model library: code=model_library_unreadable"
+            );
+            None
+        }
+    }
 }
 
 /// Stable machine-readable code of one control-handle failure.
@@ -513,4 +615,383 @@ pub(super) fn binding_describes(
 pub(super) fn expected_scope(host_id: &str, workspace_id: &str) -> Option<WorkspaceControlScope> {
     let host = HostExecutionDomainKey::new(host_id, LOCAL_EXECUTION_DOMAIN)?;
     WorkspaceControlScope::new(&host, workspace_id)
+}
+
+/// The status projection's model-library contract, over real control records.
+///
+/// Every case here observes one persisted record through [`observe_status`], which is the
+/// call the app-facing status projection makes, and states which tiers read the library at
+/// all and what a reference that cannot resolve keeps.
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::path::Path;
+
+    use openbitfun_services_core::workspace_intelligence_store::{
+        ControlFieldUpdate, ControlGenerationExpectation, WorkspaceIntelligenceControlPatch,
+        WorkspaceIntelligenceStore,
+    };
+
+    use super::*;
+    use crate::service::config::types::AIModelConfig;
+    use crate::service::workspace_intelligence::control::{
+        ControlAuthority, ControlMutation, ControlMutationOutcome,
+    };
+    use crate::service::workspace_intelligence::mode::{
+        DerivedMode, WorkspaceIntelligenceTier, WorkspaceModelState,
+    };
+    use crate::service::workspace_intelligence::policy::CONTROL_SCHEMA_VERSION;
+
+    const WORKSPACE: &str = "workspace-status";
+    const REFERENCE: &str = "workspace-model-a";
+
+    fn host_key() -> HostExecutionDomainKey {
+        HostExecutionDomainKey::new("host-status", LOCAL_EXECUTION_DOMAIN)
+            .expect("the fixture host key is valid")
+    }
+
+    fn control(root: &Path) -> WorkspaceIntelligenceControl {
+        WorkspaceIntelligenceControl::with_root(root.to_path_buf(), host_key())
+    }
+
+    fn scope() -> WorkspaceControlScope {
+        WorkspaceControlScope::new(&host_key(), WORKSPACE).expect("the fixture scope is valid")
+    }
+
+    fn scope_of(workspace_id: &str) -> WorkspaceControlScope {
+        WorkspaceControlScope::new(&host_key(), workspace_id).expect("the fixture scope is valid")
+    }
+
+    /// A library holding one model with the given id and enabled state.
+    fn library(id: &str, enabled: bool) -> Option<AIConfig> {
+        Some(AIConfig {
+            models: vec![AIModelConfig {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                enabled,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    /// Writes one record through the store owner, exactly as a mutation does.
+    async fn seed_record(
+        root: &Path,
+        scope: &WorkspaceControlScope,
+        enabled: bool,
+        reference: Option<&str>,
+    ) {
+        WorkspaceIntelligenceStore::new(root.to_path_buf(), vec![CONTROL_SCHEMA_VERSION])
+            .update(
+                &scope.as_str(),
+                ControlGenerationExpectation::Absent,
+                WorkspaceIntelligenceControlPatch {
+                    enabled: ControlFieldUpdate::Set(enabled),
+                    model_ref: reference
+                        .map(|value| ControlFieldUpdate::Set(value.to_owned()))
+                        .unwrap_or_default(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the fixture must be able to write one control record");
+    }
+
+    /// The single control record of a fixture root.
+    fn record_path(root: &Path) -> std::path::PathBuf {
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(root)
+            .expect("the fixture control root exists")
+            .map(|entry| entry.expect("a readable directory entry").path())
+            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 1, "the fixture wrote exactly one control record");
+        files.pop().expect("one record path")
+    }
+
+    fn record_bytes(root: &Path) -> Vec<u8> {
+        std::fs::read(record_path(root)).expect("the fixture record is readable")
+    }
+
+    /// A loader that counts every time the projection asks for the library.
+    fn counting_loader<'a>(
+        loads: &'a Cell<usize>,
+        snapshot: &'a Option<AIConfig>,
+    ) -> impl Fn() -> std::future::Ready<Option<AIConfig>> + 'a {
+        move || {
+            loads.set(loads.get() + 1);
+            std::future::ready(snapshot.clone())
+        }
+    }
+
+    fn mode_reference(mode: &DerivedMode) -> Option<&str> {
+        mode.model_ref.as_ref().map(WorkspaceModelRef::as_str)
+    }
+
+    /// Blocks a regression where the status projection future stops being `Send` and the
+    /// composition roots that await it — the desktop command layer among them — stop
+    /// compiling, or have to move a local read off the multi-threaded runtime.
+    ///
+    /// The production loader is the only one asserted here: a test loader that counts
+    /// through a `Cell` is deliberately not `Sync`, and is used from single-threaded tests
+    /// only.
+    #[test]
+    fn the_status_projection_future_stays_send() {
+        fn assert_send<T: Send>(_: T) {}
+
+        let root = std::path::PathBuf::from("unused-status-root");
+        let control = control(&root);
+        let library = StatusModelLibrary::new();
+        assert_send(observe_status(&control, &scope(), &library, load_model_library));
+    }
+
+    /// Blocks a regression where a tier that binds no model still serializes the
+    /// configuration: `Off` (no record, and an explicitly off record that keeps a
+    /// reference) and `Baseline` must all report their tier with zero library reads.
+    #[tokio::test]
+    async fn off_and_baseline_projections_read_no_model_library() {
+        let off = tempfile::tempdir().expect("temporary root");
+        let loads = Cell::new(0);
+        let snapshot = library(REFERENCE, true);
+        let library_cache = StatusModelLibrary::new();
+        let observed = observe_status(
+            &control(off.path()),
+            &scope(),
+            &library_cache,
+            counting_loader(&loads, &snapshot),
+        )
+        .await
+        .expect("a missing record is an observation");
+        assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Off);
+        assert_eq!(loads.get(), 0, "an off tier must read no model library");
+
+        let closed = tempfile::tempdir().expect("temporary root");
+        seed_record(closed.path(), &scope(), false, Some(REFERENCE)).await;
+        let loads = Cell::new(0);
+        let library_cache = StatusModelLibrary::new();
+        let observed = observe_status(
+            &control(closed.path()),
+            &scope(),
+            &library_cache,
+            counting_loader(&loads, &snapshot),
+        )
+        .await
+        .expect("an off record is an observation");
+        assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Off);
+        assert_eq!(observed.mode.model_ref, None);
+        assert_eq!(
+            loads.get(),
+            0,
+            "an off record that keeps a reference must still read no model library"
+        );
+
+        let baseline = tempfile::tempdir().expect("temporary root");
+        seed_record(baseline.path(), &scope(), true, None).await;
+        let loads = Cell::new(0);
+        let library_cache = StatusModelLibrary::new();
+        let observed = observe_status(
+            &control(baseline.path()),
+            &scope(),
+            &library_cache,
+            counting_loader(&loads, &snapshot),
+        )
+        .await
+        .expect("a baseline record is an observation");
+        assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Baseline);
+        assert!(!observed.mode.is_degraded());
+        assert_eq!(loads.get(), 0, "a baseline tier must read no model library");
+    }
+
+    /// Blocks a regression where an intelligent row is projected from the probe alone, and
+    /// where one row costs more than the single library read it needs.
+    #[tokio::test]
+    async fn an_intelligent_projection_reads_the_library_once_and_resolves() {
+        let root = tempfile::tempdir().expect("temporary root");
+        seed_record(root.path(), &scope(), true, Some(REFERENCE)).await;
+
+        let loads = Cell::new(0);
+        let snapshot = library(REFERENCE, true);
+        let library_cache = StatusModelLibrary::new();
+        let observed = observe_status(
+            &control(root.path()),
+            &scope(),
+            &library_cache,
+            counting_loader(&loads, &snapshot),
+        )
+        .await
+        .expect("an enabled record is an observation");
+
+        assert_eq!(loads.get(), 1, "one intelligent row reads the library once");
+        assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Intelligent);
+        assert_eq!(observed.mode.model_state, WorkspaceModelState::Configured);
+        assert!(!observed.mode.is_degraded());
+        assert_eq!(mode_reference(&observed.mode), Some(REFERENCE));
+        assert_eq!(
+            observed.mode.delivery,
+            CapabilityDelivery::Delivered,
+            "a resolved reference never implies a different delivery fact"
+        );
+    }
+
+    /// Blocks a regression where a batch projection re-reads the library per row, and where
+    /// sharing one snapshot could leak a resolution across rows.
+    #[tokio::test]
+    async fn a_batch_projection_shares_one_library_read_across_intelligent_rows() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let resolved_scope = scope_of("workspace-resolved");
+        let unresolved_scope = scope_of("workspace-unresolved");
+        seed_record(root.path(), &resolved_scope, true, Some(REFERENCE)).await;
+        seed_record(
+            root.path(),
+            &unresolved_scope,
+            true,
+            Some("workspace-model-missing"),
+        )
+        .await;
+
+        let loads = Cell::new(0);
+        let snapshot = library(REFERENCE, true);
+        let library_cache = StatusModelLibrary::new();
+        let control = control(root.path());
+        let first = observe_status(
+            &control,
+            &resolved_scope,
+            &library_cache,
+            counting_loader(&loads, &snapshot),
+        )
+        .await
+        .expect("the first row is an observation");
+        let second = observe_status(
+            &control,
+            &unresolved_scope,
+            &library_cache,
+            counting_loader(&loads, &snapshot),
+        )
+        .await
+        .expect("the second row is an observation");
+
+        assert_eq!(loads.get(), 1, "a batch projection reads the library once for all of its rows");
+        assert_eq!(first.mode.model_state, WorkspaceModelState::Configured);
+        assert_eq!(
+            second.mode.model_state,
+            WorkspaceModelState::ConfiguredUnresolvable,
+            "each row is resolved against its own reference"
+        );
+    }
+
+    /// Blocks a regression where an unreadable or unavailable model library resolves a
+    /// reference, drops it, or fails the projection instead of degrading the row.
+    #[tokio::test]
+    async fn an_unreadable_library_degrades_the_row_and_keeps_the_reference() {
+        let root = tempfile::tempdir().expect("temporary root");
+        seed_record(root.path(), &scope(), true, Some(REFERENCE)).await;
+
+        let loads = Cell::new(0);
+        let absent: Option<AIConfig> = None;
+        let library_cache = StatusModelLibrary::new();
+        let observed = observe_status(
+            &control(root.path()),
+            &scope(),
+            &library_cache,
+            counting_loader(&loads, &absent),
+        )
+        .await
+        .expect("an unreadable library is not a failed observation");
+
+        assert_eq!(loads.get(), 1);
+        assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Intelligent);
+        assert!(observed.mode.is_degraded());
+        assert_eq!(mode_reference(&observed.mode), Some(REFERENCE));
+    }
+
+    /// Blocks a regression where a disabled model resolves, and blocks the one this slice
+    /// must not cause either: rewriting, back-filling or dropping the reference of a record
+    /// an older build already wrote.
+    #[tokio::test]
+    async fn a_pre_existing_record_keeps_its_reference_verbatim_and_is_not_rewritten() {
+        let root = tempfile::tempdir().expect("temporary root");
+        seed_record(root.path(), &scope(), true, Some(REFERENCE)).await;
+
+        // The shape an older build left behind: the switch, the reference and a policy,
+        // with no schema version and no control generation.
+        let legacy = br#"{"enabled": true, "model_ref": "legacy-model", "policy": {"domains": {"memory": {"enabled": true}}}}"#;
+        std::fs::write(record_path(root.path()), legacy).expect("the fixture record is writable");
+
+        let loads = Cell::new(0);
+        let disabled = library("legacy-model", false);
+        let library_cache = StatusModelLibrary::new();
+        let observed = observe_status(
+            &control(root.path()),
+            &scope(),
+            &library_cache,
+            counting_loader(&loads, &disabled),
+        )
+        .await
+        .expect("a legacy record is an observation");
+        assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Intelligent);
+        assert!(observed.mode.is_degraded());
+        assert_eq!(mode_reference(&observed.mode), Some("legacy-model"));
+        assert_eq!(
+            record_bytes(root.path()),
+            legacy.to_vec(),
+            "projecting the status must not rewrite a legacy record"
+        );
+
+        // The same record with a usable model resolves without being rewritten either.
+        let loads = Cell::new(0);
+        let enabled = library("legacy-model", true);
+        let library_cache = StatusModelLibrary::new();
+        let observed = observe_status(
+            &control(root.path()),
+            &scope(),
+            &library_cache,
+            counting_loader(&loads, &enabled),
+        )
+        .await
+        .expect("a legacy record is an observation");
+        assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Intelligent);
+        assert!(!observed.mode.is_degraded());
+        assert_eq!(mode_reference(&observed.mode), Some("legacy-model"));
+        assert_eq!(
+            record_bytes(root.path()),
+            legacy.to_vec(),
+            "a resolvable reference is still not a reason to write the record"
+        );
+    }
+
+    /// Blocks a regression where the status projection reaches the library for a caller
+    /// that only reads the authority: the OFF mutation must still work with no
+    /// configuration at all.
+    #[tokio::test]
+    async fn the_off_mutation_observes_the_record_without_a_library() {
+        let root = tempfile::tempdir().expect("temporary root");
+        seed_record(root.path(), &scope(), true, Some(REFERENCE)).await;
+
+        let observed = control(root.path())
+            .observe(&scope(), status_delivery(), resolution_not_consulted)
+            .await
+            .expect("an enabled record is an observation");
+
+        assert!(matches!(
+            observed.authority,
+            ControlAuthority::Observed { generation: 1, .. }
+        ));
+        assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Intelligent);
+        assert!(
+            observed.mode.is_degraded(),
+            "the probe resolves nothing, so the mutation path never claims a usable model"
+        );
+
+        // The same handle can also apply the OFF mutation the authority allowed.
+        let outcome = control(root.path())
+            .apply(
+                &scope(),
+                ControlGenerationExpectation::Exactly(1),
+                ControlMutation::SetEnabled(false),
+            )
+            .await
+            .expect("the OFF mutation applies");
+        assert!(matches!(outcome, ControlMutationOutcome::Applied(_)));
+    }
 }
