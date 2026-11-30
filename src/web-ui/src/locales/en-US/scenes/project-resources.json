@@ -17,6 +17,7 @@
       "control_unreadable": "Settings unreadable"
     },
     "baselineNote": "Baseline mode is enabled; no AI governance tasks run right now.",
+    "aiNotDelivered": "AI governance capability is not delivered in this version.",
     "degraded": "Degraded",
     "bindingReviewRequired": "Execution binding needs review",
     "migration": {

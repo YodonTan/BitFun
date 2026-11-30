@@ -167,6 +167,57 @@ it('keeps the baseline explanation out of a card that is loading, refused or hid
   expect(part('baselineNote')).toBeNull();
 });
 
+it('says this version delivers no AI governance on an intelligent row, whatever availability reads', async () => {
+  const remount = async (value: unknown) => {
+    await act(async () => { root.render(<span />); });
+    mocks.status.mockResolvedValue(value);
+    await render();
+  };
+  // A resolving reference is not a delivered capability.
+  await remount(status({ scopes: [{ ...switchable, tier: 'intelligent' }] }));
+  expect(part('aiNotDelivered')?.textContent).toBe('intelligence.aiNotDelivered');
+  expect(part('tier')?.textContent).toBe('intelligence.tier.intelligent');
+  expect(part('availability')?.textContent).toBe('intelligence.availability.available');
+  // The degraded row keeps its own unresolved-reference and degraded facts beside it.
+  await remount(status());
+  expect(part('aiNotDelivered')?.textContent).toBe('intelligence.aiNotDelivered');
+  expect(part('tier')?.textContent).toBe('intelligence.tier.intelligent');
+  expect(part('availability')?.textContent).toBe('intelligence.availability.model_ref_unresolved');
+  expect(part('degraded')?.textContent).toBe('intelligence.degraded');
+});
+
+it('keeps the version-level AI line off every tier and state that is not an intelligent row', async () => {
+  const remount = async (value: unknown) => {
+    await act(async () => { root.render(<span />); });
+    mocks.status.mockResolvedValue(value);
+    await render();
+  };
+  // Off claims nothing about a version-level capability...
+  await remount(status({ scopes: [{ ...switchable, tier: 'off' }] }));
+  expect(part('aiNotDelivered')).toBeNull();
+  // ...and baseline keeps the one line the delivered tier owns instead.
+  await remount(status({ scopes: [{ ...switchable, tier: 'baseline' }] }));
+  expect(part('aiNotDelivered')).toBeNull();
+  expect(part('baselineNote')?.textContent).toBe('intelligence.baselineNote');
+
+  // A card that is still loading, refused or hidden explains nothing at all.
+  await act(async () => { root.render(<span />); });
+  let settle!: (value: unknown) => void;
+  mocks.status.mockReturnValue(new Promise(resolve => { settle = resolve; }));
+  await render();
+  expect(part('aiNotDelivered')).toBeNull();
+  await act(async () => { settle(status({ scopes: [{ ...switchable, tier: 'intelligent' }] })); });
+  await flush();
+  expect(part('aiNotDelivered')?.textContent).toBe('intelligence.aiNotDelivered');
+
+  await act(async () => { root.render(<span />); });
+  mocks.status.mockRejectedValue({ code: 'COMMAND_FAILED', message: 'drain_timed_out',
+    details: { originalError: { code: 'host_closed', detail: 'drain_timed_out' } } });
+  await render();
+  expect(container.querySelector('[role="alert"]')).not.toBeNull();
+  expect(part('aiNotDelivered')).toBeNull();
+});
+
 it('declares the three delivery profiles in the technical details and shows an unwired reason', async () => {
   // The host declares what this build wired for each profile: three rows in its own order,
   // and the stable reason code for a profile it starts no host for.

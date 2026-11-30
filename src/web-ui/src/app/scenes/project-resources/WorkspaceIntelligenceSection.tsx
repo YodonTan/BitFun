@@ -25,8 +25,11 @@ import './WorkspaceIntelligenceSection.scss';
  * disclosure rather than being inlined into the localized sentence.
  *
  * A ready workspace whose tier reads baseline carries one explanatory line, because the
- * tier name alone does not say that no AI governance work runs. Every other tier, and
- * every state that is still loading, refused or hidden, paints no such line.
+ * tier name alone does not say that no AI governance work runs. An intelligent row carries
+ * the surface's own version-level gap instead: this build has not delivered the P4 AI group,
+ * so the card says the capability is not delivered even when the reference resolves, while
+ * the availability column keeps reporting only what the host projected. Every other tier,
+ * and every state that is still loading, refused or hidden, paints neither line.
  *
  * The entries block below it is the section's only mutation: it lists the human entries
  * this workspace stores and withdraws one under a confirmed, revision-checked delete.
@@ -100,6 +103,28 @@ const PROFILE_KEYS: Record<string, string> = {
 
 /** The token a wired profile row renders, beside the stable reason an unwired one does. */
 const PROFILE_SUPPORTED = 'supported';
+
+/**
+ * Whether this build delivers the AI governance capability an `intelligent` tier promises.
+ *
+ * The availability column never says this: the facade deliberately keeps `ai_not_delivered`
+ * out of its projection (`app.rs` `availability_code`, and the DTO's own doc says a surface
+ * layers that version-level code over the column when its delivery profile lacks the
+ * capability). This tree has not delivered the P4 AI group, so an `intelligent` row carries
+ * that surface-layered line whatever the reference reads, and `available` must never be
+ * read as "AI governance runs here".
+ *
+ * Only the whole P4 AI group (slices 59/60) may turn this to the real delivery state, and
+ * only after that group passes its release gate. A single slice landing, including the P4
+ * model resolver, never flips it: a resolver makes a stored reference resolve, which changes
+ * the availability projection alone, it does not deliver a governance capability. The
+ * availability projection and the tier keep reading exactly what the host wrote either way.
+ *
+ * That release gate must add the positive test this tree cannot have: with delivery on, an
+ * `intelligent` row whose reference resolves paints no such line. Today's suite only pins
+ * the current `false` as a tripwire, so it proves the line shows, not that delivery hides it.
+ */
+const AI_GOVERNANCE_DELIVERED: boolean = false;
 
 export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEnableRequested, reloadToken = 0,
   partitionPending = false }: {
@@ -283,6 +308,11 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
   // explains what this tier does not run. It is derived from the row this read answered,
   // never from a claim: every other tier, and every state without a ready row, has none.
   const baselineNote = row !== undefined && row.tier === 'baseline';
+  // The surface owns the version-level gap, so an intelligent row says here that this build
+  // does not deliver the capability yet. It is layered over the availability column, never
+  // folded into it: a resolving reference is not a delivery claim, and a degraded row keeps
+  // its own unresolved-reference fact beside this one.
+  const aiNotDelivered = !AI_GOVERNANCE_DELIVERED && row !== undefined && row.tier === 'intelligent';
   return <section className="project-resources__section" data-openbitfun-scene="project-resources"
     data-openbitfun-part="intelligence" aria-label={t('intelligence.title')} aria-busy={snapshot.status === 'loading'}>
     <ProjectResourceSectionHeader title={t('intelligence.title')} actions={showsEnable
@@ -328,10 +358,13 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
           {row.controlFault && <code className="project-intelligence__code" data-intelligence-part="controlFault">{row.controlFault}</code>}
         </div>
       </div>
-      {(baselineNote || blocked || disableBlocked || notice !== null || partitionNotice || row.bindingReviewRequired || row.migration)
+      {(baselineNote || aiNotDelivered || blocked || disableBlocked || notice !== null || partitionNotice || row.bindingReviewRequired || row.migration)
         && <div className="project-intelligence__statuses">
         {baselineNote && <p className="project-intelligence__status" data-intelligence-part="baselineNote">
           {t('intelligence.baselineNote')}
+        </p>}
+        {aiNotDelivered && <p className="project-intelligence__status" data-intelligence-part="aiNotDelivered">
+          {t('intelligence.aiNotDelivered')}
         </p>}
         {notice !== null && <p className="project-intelligence__status" role="status" data-intelligence-part="disableNotice"
           data-disable-notice={notice}>{t(NOTICE_KEYS[notice])}</p>}
