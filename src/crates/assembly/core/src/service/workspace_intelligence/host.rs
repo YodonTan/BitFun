@@ -730,12 +730,16 @@ mod compiled {
     use crate::service::workspace_intelligence::host_standby::{
         STANDBY_BASE_DELAY, STANDBY_MAX_DELAY,
     };
+    // The pure admission table lives in `profiles`, so a build without this feature
+    // can still project the same answer; this body and the host test suite consume it
+    // there.
+    use crate::service::workspace_intelligence::profiles::profile_support;
     use crate::service::workspace_intelligence::scope::HostExecutionDomainKey;
 
     use super::{
         WorkspaceIntelligenceHostReason, WorkspaceIntelligenceHostShutdown,
         WorkspaceIntelligenceHostState, WorkspaceIntelligenceHostStatus,
-        WorkspaceIntelligenceHostSurface, WorkspaceIntelligenceHostUnsupportedProfile, DRAIN_BUDGET,
+        WorkspaceIntelligenceHostSurface, DRAIN_BUDGET,
     };
 
     use self::support::{
@@ -765,52 +769,6 @@ mod compiled {
 
     #[cfg(test)]
     mod test_hooks;
-
-    /// Exhaustive delivery gate.
-    ///
-    /// There is deliberately no wildcard arm: a new surface or a new
-    /// [`RuntimeDeployment`] variant fails to compile here instead of silently
-    /// inheriting an answer. Mapped variants: `RuntimeDeployment::Embedded` (an
-    /// embedded runtime owns the workspace) and `RuntimeDeployment::Shared` (a
-    /// shared runtime owns it and has not drained), which no surface may admit.
-    pub(crate) fn profile_support(
-        surface: WorkspaceIntelligenceHostSurface,
-        deployment: RuntimeDeployment,
-    ) -> Result<(), WorkspaceIntelligenceHostUnsupportedProfile> {
-        use RuntimeDeployment::{Embedded, Shared};
-        use WorkspaceIntelligenceHostSurface as Surface;
-        use WorkspaceIntelligenceHostUnsupportedProfile as Unsupported;
-        match (surface, deployment) {
-            (Surface::Desktop, Embedded) => Ok(()),
-            // A shared runtime owns the workspace and has not drained it: that is
-            // exactly the tenure this host must not admit, on every surface.
-            (Surface::Desktop, Shared) => Err(Unsupported::SharedRuntime),
-            (Surface::CliInteractive, Embedded) => Ok(()),
-            // Same rule on every surface: a shared deployment is refused as such
-            // whenever the surface itself would have been admitted.
-            (Surface::CliInteractive, Shared) => Err(Unsupported::SharedRuntime),
-            (Surface::CliExecution, Embedded) => Ok(()),
-            (Surface::CliExecution, Shared) => Err(Unsupported::SharedRuntime),
-            (Surface::ServerLoopback, Embedded) => Ok(()),
-            (Surface::ServerLoopback, Shared) => Err(Unsupported::SharedRuntime),
-            (Surface::ServerStdio, Embedded) => Err(Unsupported::ServerStdio),
-            (Surface::ServerStdio, Shared) => Err(Unsupported::ServerStdio),
-            (Surface::Daemon, Embedded) => Err(Unsupported::Daemon),
-            (Surface::Daemon, Shared) => Err(Unsupported::Daemon),
-            (Surface::DetachedDispatch, Embedded) => Err(Unsupported::DetachedDispatch),
-            (Surface::DetachedDispatch, Shared) => Err(Unsupported::DetachedDispatch),
-            (Surface::Management, Embedded) => Err(Unsupported::Management),
-            (Surface::Management, Shared) => Err(Unsupported::Management),
-            (Surface::SharedRuntime, Embedded) => Err(Unsupported::SharedRuntime),
-            (Surface::SharedRuntime, Shared) => Err(Unsupported::SharedRuntime),
-            (Surface::Acp, Embedded) => Err(Unsupported::Acp),
-            (Surface::Acp, Shared) => Err(Unsupported::Acp),
-            (Surface::SdkHostApp, Embedded) => Err(Unsupported::SdkHostApp),
-            (Surface::SdkHostApp, Shared) => Err(Unsupported::SdkHostApp),
-            (Surface::PeerController, Embedded) => Err(Unsupported::PeerController),
-            (Surface::PeerController, Shared) => Err(Unsupported::PeerController),
-        }
-    }
 
     /// Bootstrap timings. [`bootstrap`](compiled::WorkspaceIntelligenceHost::bootstrap)
     /// always uses [`HostTiming::default`]; fixtures inject a short standby delay and

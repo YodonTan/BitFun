@@ -123,6 +123,19 @@ workspace identifier. The state card itself carries no enable, disable or migrat
 control; the one switch action the tier asks for lives in the section header
 (described below). The page offers no model-reference or AI placeholder entry.
 
+The technical disclosure also declares the delivery profiles this build wires. One
+row names each of the three P3 profiles — desktop, the CLI and the loopback app
+server — with the wiring this build really has: all three are supported under the
+embedded deployment this build runs, because each of those composition roots starts
+the host, while a profile this build did not wire would carry its stable reason code
+instead of a supported row. The declaration is a fact of the build, not an
+observation of the running host, so a host that failed to bootstrap or is stopping
+still declares what it was built for. The binding-review state is a real projection
+as well: it follows the host latch of a scope awaiting a new control authority
+because its stored execution binding is unverified, malformed, unsupported or
+changed, and this page only displays it — no review action, and a read neither
+rewrites nor adopts the record.
+
 The state card also lists the workspace's human entries; withdrawing one is the only
 mutation the entry list performs. The block reads the host's entry projection once per
 activation and renders one row per entry: the stored statement leads, the kind and

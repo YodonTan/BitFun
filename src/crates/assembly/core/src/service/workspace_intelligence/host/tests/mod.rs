@@ -25,7 +25,7 @@ mod publish_windows;
 mod unsupported_records;
 
 use super::compiled::{
-    profile_support, HostTiming, WorkspaceCatalogSource, WorkspaceIntelligenceHost,
+    HostTiming, WorkspaceCatalogSource, WorkspaceIntelligenceHost,
     WorkspaceIntelligenceHostOptions,
 };
 use super::{
@@ -41,6 +41,7 @@ use crate::service::workspace_intelligence::host_binding::{
     classify, BindingState, ExecutionBinding, EXECUTION_BINDING_SCHEMA_VERSION,
     LOCAL_EXECUTION_DOMAIN,
 };
+use crate::service::workspace_intelligence::profiles::profile_support;
 use crate::service::workspace_intelligence::scope::{
     HostExecutionDomainKey, WorkspaceControlScope,
 };

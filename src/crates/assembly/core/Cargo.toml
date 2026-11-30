@@ -80,8 +80,14 @@ openbitfun-agent-tools = { path = "../../execution/tool-contracts", optional = t
 openbitfun-tool-packs = { path = "../../execution/tool-provider-groups", optional = true }
 openbitfun-office-documents = { path = "../../execution/office-documents", optional = true }
 
-# Core service owner crate
-openbitfun-services-core = { path = "../../services/services-core", features = ["json-io", "product-identity", "workspace-identity"] }
+# Core service owner crate. `runtime-ownership` is selected at the edge because
+# the unconditional workspace-intelligence `profiles` declaration names the owner's
+# `RuntimeDeployment` in every build, including one that selects no core feature at
+# all. `workspace-intelligence-host` still lists it for the compiled host body; that
+# entry is now redundant on this edge but `scripts/check-core-boundaries.test.mjs`
+# pins the host feature's exact service-feature list, so remove both together or
+# neither.
+openbitfun-services-core = { path = "../../services/services-core", features = ["json-io", "product-identity", "runtime-ownership", "workspace-identity"] }
 
 # Integration service owner crate
 openbitfun-services-integrations = { path = "../../services/services-integrations", optional = true }

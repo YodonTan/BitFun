@@ -29,6 +29,11 @@
     "scopeHostState": "Workspace state",
     "scopeBlock": "Blocked at",
     "generation": "Generation",
+    "profiles": {
+      "desktop": "Desktop",
+      "cli": "CLI",
+      "server": "Server"
+    },
     "entries": {
       "title": "Human entries",
       "empty": "No entries yet",

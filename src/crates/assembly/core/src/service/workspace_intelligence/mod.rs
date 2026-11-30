@@ -49,12 +49,14 @@
 //! confirmation gate, UI, command, registry or capability. The gated `host`
 //! facade re-exported at the end of this module is the only app-facing entry
 //! point, and the composition roots that call `bootstrap` are the app surfaces
-//! that select this feature deliberately: in this tree the CLI interactive and
-//! execution modes are such callers. A surface that does not select it answers
-//! `NotCompiled` instead of silently reporting success. A real enable later must
-//! pass a separately reviewed enable gate outside this tree; nothing here turns
-//! workspace intelligence on, and no product feature selects
-//! `workspace-intelligence-control`.
+//! that select this feature deliberately: in this tree the desktop host, the CLI
+//! interactive and execution modes and the loopback app server are such callers,
+//! each on the surface it really is. A surface that does not select it answers
+//! `NotCompiled` instead of silently reporting success, and the unconditional
+//! `profiles` module declares per profile which of the three wirings this build
+//! has. A real enable later must pass a separately reviewed enable gate outside
+//! this tree; nothing here turns workspace intelligence on, and no product
+//! feature selects `workspace-intelligence-control`.
 //!
 //! The `partition` module itself adds no claim, cursor consumption or policy.
 //! It persists only the partition root and the
@@ -93,6 +95,12 @@
 //! binding resolution) and the `host_standby` module (bounded fallback wake-up)
 //! are gated on `workspace-intelligence-host` together with the rest of the host
 //! feature.
+//!
+//! The unconditional `profiles` module is the pure P3 delivery-profile
+//! declaration: the exhaustive admission table, the per-build wiring fact and the
+//! flat camelCase row the status projection carries. It owns no host, reads
+//! nothing and starts nothing, and it stays feature-free so every build can
+//! declare what its own composition roots wired.
 //!
 //! The `scoped_read` module is the WP2.1 read decision: which tier may read a
 //! workspace's own cognition content, what one entry looks like, and which typed
@@ -168,6 +176,11 @@ pub(crate) mod cursor;
 pub(crate) mod cognition;
 // Unconditional: a feature-off build must be able to answer `NotCompiled`.
 pub(crate) mod host;
+// P3 delivery-profile declaration: the admission table, the per-build wiring fact
+// and the stable row the status projection carries. Feature-free on purpose — the
+// declaration is a compile-time fact of every build, so a build without the host
+// feature still answers it.
+pub(crate) mod profiles;
 #[allow(dead_code)] // Internal to the host feature; consumed only by `host`.
 #[cfg(feature = "workspace-intelligence-host")]
 pub(crate) mod catalog_readonly;
@@ -284,6 +297,13 @@ pub use host::{
     WorkspaceIntelligenceHostShutdown, WorkspaceIntelligenceHostState,
     WorkspaceIntelligenceHostStatus, WorkspaceIntelligenceHostSurface,
     WorkspaceIntelligenceHostUnsupportedProfile, WorkspaceIntelligenceHostUnsupportedScope,
+};
+// The P3 delivery-profile declaration: the stable row the status projection carries,
+// the stable wiring codes it answers with and the pure table a composition calls when
+// it fabricates a status instead of reading a host. No host read.
+pub use profiles::{
+    p3_profile_declarations, WorkspaceIntelligenceProfileDeclaration,
+    WorkspaceIntelligenceProfileWiring,
 };
 // The app-facing facade: one status projection and the operations a surface drives.
 // Every payload here is a stable code, an id the surface already holds, a number or a

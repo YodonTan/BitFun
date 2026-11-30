@@ -49,7 +49,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+
 use super::host::{WorkspaceIntelligenceHost, WorkspaceIntelligenceHostState};
+#[cfg(feature = "workspace-intelligence-host")]
+use super::host::WorkspaceIntelligenceHostBlock;
+use super::profiles::{p3_profile_declarations, WorkspaceIntelligenceProfileDeclaration};
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 use super::confirm::{ConfirmOutcome, ConfirmRefusal};
 #[cfg(feature = "workspace-intelligence-host")]
@@ -99,6 +104,16 @@ pub struct WorkspaceIntelligenceAppStatus {
     pub unavailability: Option<String>,
     /// One row per enumerated scope, in the host's own order.
     pub scopes: Vec<WorkspaceIntelligenceScopeStatus>,
+    /// What THIS BUILD wired for the three P3 delivery profiles, in declaration
+    /// order, under the embedded deployment a user of this build can be in.
+    ///
+    /// The declaration is a compile-time fact, not an observation of the running
+    /// host: a host that failed to bootstrap, is stopping or is not compiled still
+    /// declares the profile it was built for. A shared deployment is refused by the
+    /// host state and by the delivery admission rule, so it is not a per-row value
+    /// here; a profile this build does not start a host for carries `supported:
+    /// false` and its stable reason code instead.
+    pub profiles: Vec<WorkspaceIntelligenceProfileDeclaration>,
 }
 
 /// One workspace's projection.
@@ -146,8 +161,13 @@ pub struct WorkspaceIntelligenceScopeStatus {
     pub host_state: Option<String>,
     /// Stable code of the block phase, when the scope is blocked.
     pub block: Option<String>,
-    /// Reserved for the slice that reviews an execution binding when a workspace moves.
-    /// Always false here: this slice has no binding review surface.
+    /// True when the host latched this scope as awaiting a new control authority
+    /// because its stored execution binding is unverified, malformed,
+    /// schema-unsupported or changed. The latch is the host's own admission
+    /// observation: it is dropped only by a strictly newer control generation
+    /// carrying a matching stored binding, so a row that stays blocked keeps asking
+    /// for one. Display-only in P3: no surface offers a review action, and the
+    /// record itself is neither rewritten nor adopted.
     pub binding_review_required: bool,
     /// The stored migration decision, when this build can decode one.
     pub migration: Option<MigrationReport>,
@@ -504,6 +524,10 @@ impl WorkspaceIntelligenceApp {
             surface_available,
             unavailability,
             scopes,
+            // The profile declaration is a fact of this build, so it is answered on
+            // every call, with or without a host body; a user of this build can only
+            // be in the embedded deployment.
+            profiles: p3_profile_declarations(RuntimeDeployment::Embedded),
         }
     }
 
@@ -731,9 +755,11 @@ fn scope_projection(
     record: ScopeRecord,
 ) -> WorkspaceIntelligenceScopeStatus {
     let host_state = report.map(|report| report.state().code().to_owned());
-    let block = report
-        .and_then(|report| report.block())
-        .map(|block| block.code().to_owned());
+    // The typed latch phase is kept beside its code: the binding-review column below
+    // is derived from the same value the `block` field carries, so the two can never
+    // disagree.
+    let block_phase = report.and_then(|report| report.block());
+    let block = block_phase.map(|block| block.code().to_owned());
     let projected = match &record {
         ScopeRecord::Absent => ProjectedRecord {
             tier: "off",
@@ -797,8 +823,8 @@ fn scope_projection(
         degraded: projected.degraded,
         host_state,
         block,
-        // This slice has no binding review surface; the owning slice fills it in.
-        binding_review_required: false,
+        binding_review_required: block_phase
+            == Some(WorkspaceIntelligenceHostBlock::AwaitingNewAuthority),
         migration: projected.migration,
         generation: projected.generation,
     }
@@ -1194,6 +1220,7 @@ mod tests {
                 }),
                 generation: Some(2),
             }],
+            profiles: p3_profile_declarations(RuntimeDeployment::Embedded),
         };
         let json = serde_json::to_string(&status).expect("status must serialize");
         assert!(json.contains("\"hostState\":\"active\""), "{json}");
@@ -1203,6 +1230,16 @@ mod tests {
         assert!(json.contains("\"assignmentCounts\":{"), "{json}");
         assert!(json.contains("\"keepShared\":1"), "{json}");
         assert!(json.contains("\"generation\":2"), "{json}");
+        // The three-profile declaration rides along in every status, in declaration
+        // order, even though this row is not blocked.
+        assert!(
+            json.contains(
+                "\"profiles\":[{\"profile\":\"desktop\",\"wiring\":{\"supported\":true}},\
+                 {\"profile\":\"cli\",\"wiring\":{\"supported\":true}},\
+                 {\"profile\":\"server\",\"wiring\":{\"supported\":true}}]"
+            ),
+            "{json}"
+        );
         // Nothing storage-shaped may leak into a payload a surface renders: no lease, no
         // token, no redacted host marker and no Windows path separator.
         for forbidden in ["lease", "token", "hostMarker", "\\\\"] {

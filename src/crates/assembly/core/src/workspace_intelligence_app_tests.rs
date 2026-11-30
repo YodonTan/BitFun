@@ -18,7 +18,9 @@
 //!   command, never as an eligible scope and never by naming a partition;
 //! - disabling is a compare-and-swap: a stale generation is refused, and the owner of the
 //!    scope releases it after the pass this call triggers;
-//! - a host that stopped reports the surface as unavailable instead of pretending.
+//! - a host that stopped reports the surface as unavailable instead of pretending;
+//! - the status declares the three P3 delivery profiles this build wired, in declaration
+//!    order, whichever host state it reports.
 //!
 //! It never runs the offline legacy migration engine, never calls a model and never
 //! claims cross-process or remote evidence: a `cargo test` run of this file is
@@ -54,7 +56,7 @@ use crate::service::workspace_intelligence::scope::{
 use crate::service::workspace_intelligence::{
     AppRefusal, AssignmentInput, FingerprintDto, MigrationDecisionInput,
     WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceHostSurface,
-    WorkspaceIntelligenceScopeStatus,
+    WorkspaceIntelligenceProfileWiring, WorkspaceIntelligenceScopeStatus,
 };
 
 const WORKSPACE_ID: &str = "workspace-app";
@@ -330,6 +332,9 @@ async fn the_three_tiers_are_projected_with_their_own_availability() {
     assert_eq!(row.availability, "available");
     assert!(!row.degraded);
     assert_eq!(row.generation, Some(1));
+    // The fixture publishes the observed execution binding, so the host claims the
+    // scope and nothing asks for a binding review.
+    assert!(!row.binding_review_required, "a verified scope asks for no review");
 
     // Intelligent: the switch is on and a model reference is stored. The tree has no model
     // catalogue yet, so the reference is reported as unresolvable and the row is degraded
@@ -367,6 +372,76 @@ async fn the_three_tiers_are_projected_with_their_own_availability() {
     assert_eq!(projected.tier, "intelligent");
     assert_eq!(projected.availability, "model_ref_unresolved");
     assert!(projected.host_state.is_some());
+
+    // The same status declares this build's three P3 delivery profiles, in declaration
+    // order. The declaration is a fact of the build, not of this row, so it rides along
+    // even though the row above is blocked.
+    let profiles: Vec<(&str, bool)> = status
+        .profiles
+        .iter()
+        .map(|row| {
+            (
+                row.profile,
+                row.wiring == WorkspaceIntelligenceProfileWiring::Supported,
+            )
+        })
+        .collect();
+    assert_eq!(
+        profiles,
+        [("desktop", true), ("cli", true), ("server", true)]
+    );
+    let json = serde_json::to_string(&status).expect("the status must serialize");
+    assert!(
+        json.contains("\"profiles\":[{\"profile\":\"desktop\",\"wiring\":{\"supported\":true}},"),
+        "{json}"
+    );
+}
+
+/// A scope the host latched as awaiting a new control authority is the one row that
+/// projects the binding-review state, and the projection is display-only: reading or
+/// rendering the row reviews nothing and rewrites nothing.
+#[tokio::test]
+async fn a_latched_scope_projects_the_binding_review_state() {
+    let fixture = fixture(0).await;
+    let seeded = disable_workspace(&fixture.paths, WORKSPACE_ID, None)
+        .await
+        .expect("seed one disabled record");
+    let scope = scope_key(&fixture.paths).await;
+    // The legacy shape this state exists for: the switch is on while no
+    // `policy.execution_binding` is stored, so the pass latches the scope as
+    // `unverified` instead of adopting the record.
+    write_record(
+        &fixture.paths,
+        ControlGenerationExpectation::Exactly(seeded.generation()),
+        WorkspaceIntelligenceControlPatch {
+            enabled: ControlFieldUpdate::Set(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    let host = host_of(&fixture).await;
+    host.evaluate_for_tests().await;
+
+    let status = host.app().status().await;
+    let row = row_of(&status, WORKSPACE_ID);
+    assert_eq!(row.host_state.as_deref(), Some("unverified"), "{row:?}");
+    assert_eq!(row.block.as_deref(), Some("awaiting_new_authority"), "{row:?}");
+    assert!(
+        row.binding_review_required,
+        "a latched scope asks for a new control authority: {row:?}"
+    );
+    let json = serde_json::to_string(&status).expect("the status must serialize");
+    assert!(json.contains("\"bindingReviewRequired\":true"), "{json}");
+
+    // Display-only: the projection reviewed nothing, and the stored record still
+    // carries the enabled switch with no back-filled binding.
+    let record = control_store(&fixture.paths)
+        .read(&scope)
+        .await
+        .expect("readable")
+        .expect("stored");
+    assert_eq!(record.enabled, Some(true), "the legacy switch stays as stored");
+    assert_eq!(record.policy, None, "no binding is back-filled by a projection");
 }
 
 #[tokio::test]

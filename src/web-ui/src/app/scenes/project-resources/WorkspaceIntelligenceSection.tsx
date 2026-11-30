@@ -4,6 +4,7 @@ import { confirmDialog } from '@/infrastructure/confirm-dialog';
 import { useI18n } from '@/infrastructure/i18n';
 import { isLocalSurface, type SurfaceScope } from '@/infrastructure/peer-device/deviceSurface';
 import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntelligenceRefusalKind,
+  type WorkspaceIntelligenceProfileDeclaration,
   type WorkspaceIntelligenceRefusalKind,
   type WorkspaceIntelligenceScopeStatus } from '@/infrastructure/api/service-api/WorkspaceIntelligenceAPI';
 import type { WorkspaceInfo } from '@/shared/types';
@@ -36,12 +37,17 @@ import './WorkspaceIntelligenceSection.scss';
  * trusts its own report: the generation the row holds is what the host compares, and the
  * re-read this card performs afterwards is what decides whether the switch really reads
  * off. That re-read is quiet, because a switched switch does not change the entry list.
+ *
+ * The technical disclosure also lists the delivery profiles the host declares for this
+ * build, with the stable reason code of any profile this build did not wire. The rows are
+ * the host's own declaration, so this block restates nothing and offers no action.
  */
 type Snapshot =
   | { status: 'loading' }
   | { status: 'hidden' }
   | { status: 'failed'; kind: WorkspaceIntelligenceRefusalKind; reason: string; message: string | null }
-  | { status: 'ready'; hostState: string; scopeStatus: WorkspaceIntelligenceScopeStatus };
+  | { status: 'ready'; hostState: string; scopeStatus: WorkspaceIntelligenceScopeStatus;
+    profiles: WorkspaceIntelligenceProfileDeclaration[] };
 
 /** The one-line feedback an OFF attempt leaves beside the state card. */
 type Notice = 'disabled' | 'changed' | 'hostStopping' | 'stillStopping';
@@ -80,6 +86,16 @@ const AVAILABILITY_KEYS: Record<string, string> = {
   model_ref_unresolved: 'intelligence.availability.model_ref_unresolved',
   control_unreadable: 'intelligence.availability.control_unreadable',
 };
+
+/** The three P3 delivery profiles, with the label this build has for each of them. */
+const PROFILE_KEYS: Record<string, string> = {
+  desktop: 'intelligence.profiles.desktop',
+  cli: 'intelligence.profiles.cli',
+  server: 'intelligence.profiles.server',
+};
+
+/** The token a wired profile row renders, beside the stable reason an unwired one does. */
+const PROFILE_SUPPORTED = 'supported';
 
 export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEnableRequested, reloadToken = 0,
   partitionPending = false }: {
@@ -145,7 +161,8 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
         const scopeStatus = status.scopes.find(row => row.workspaceId === workspaceId)
           ?? await workspaceIntelligenceAPI.getScopeStatus(workspaceId);
         if (!current()) return;
-        setSnapshot({ status: 'ready', hostState: status.hostState, scopeStatus });
+        setSnapshot({ status: 'ready', hostState: status.hostState, scopeStatus,
+          profiles: status.profiles ?? [] });
         if (awaitingOff.current) {
           // The OFF this card sent must read back as off. A tier that is not off means
           // the host is still releasing the scope, which is reported once here instead
@@ -337,6 +354,11 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
           <div><dt>{t('intelligence.availabilityLabel')}</dt>
             <dd><code>{row.controlFault ? `${row.availability} · ${row.controlFault}` : row.availability}</code></dd></div>
           {typeof row.generation === 'number' && <div><dt>{t('intelligence.generation')}</dt><dd>{formatNumber(row.generation)}</dd></div>}
+          {ready.profiles.map(entry => <div key={entry.profile}>
+            <dt>{label(PROFILE_KEYS, entry.profile)}</dt>
+            <dd><code data-intelligence-part="profile" data-profile={entry.profile}>{entry.wiring.supported
+              ? PROFILE_SUPPORTED : entry.wiring.reason}</code></dd>
+          </div>)}
         </dl>
       </details>
       <WorkspaceIntelligenceEntries workspaceId={workspaceId} scope={scope} isActive={isActive} />

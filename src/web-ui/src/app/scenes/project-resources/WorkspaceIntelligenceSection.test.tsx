@@ -107,6 +107,33 @@ it('shows the tier and the availability as two columns beside the row state', as
   expect(details.querySelectorAll('button, input, select, a')).toHaveLength(0);
 });
 
+it('declares the three delivery profiles in the technical details and shows an unwired reason', async () => {
+  // The host declares what this build wired for each profile: three rows in its own order,
+  // and the stable reason code for a profile it starts no host for.
+  mocks.status.mockResolvedValue(status({ profiles: [
+    { profile: 'desktop', wiring: { supported: true } },
+    { profile: 'cli', wiring: { supported: false, reason: 'profile_not_wired' } },
+    { profile: 'server', wiring: { supported: true } },
+  ] }));
+  await render();
+  const details = part('technical') as HTMLDetailsElement;
+  expect(details.open).toBe(false);
+  expect(all('profile').map(node => node.textContent)).toEqual(['supported', 'profile_not_wired', 'supported']);
+  expect(all('profile').map(node => node.tagName)).toEqual(['CODE', 'CODE', 'CODE']);
+  expect(all('profile').map(node => node.getAttribute('data-profile')))
+    .toEqual(['desktop', 'cli', 'server']);
+  expect(all('profile').map(node => node.closest('div')?.querySelector('dt')?.textContent)).toEqual([
+    'intelligence.profiles.desktop', 'intelligence.profiles.cli', 'intelligence.profiles.server',
+  ]);
+  expect(details.querySelectorAll('button, input, select, a')).toHaveLength(0);
+
+  // A host older than the declaration sends no profile at all, so no row is invented.
+  await act(async () => { root.render(<span />); });
+  mocks.status.mockResolvedValue(status());
+  await render();
+  expect(all('profile')).toHaveLength(0);
+});
+
 it('shows the raw code when the host answers a tier or availability this build does not know', async () => {
   mocks.status.mockResolvedValue(status({ scopes: [{ ...row, tier: 'frontier', availability: 'gate_open' }] }));
   await render();

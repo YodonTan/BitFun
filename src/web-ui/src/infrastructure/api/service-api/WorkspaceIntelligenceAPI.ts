@@ -47,6 +47,25 @@ export interface WorkspaceIntelligenceMigrationReport {
   assignmentCounts: WorkspaceIntelligenceAssignmentCounts;
 }
 
+/**
+ * What this build declares for one delivery profile, as the host writes it.
+ *
+ * `supported` is true when this build's own composition root starts a host for the
+ * profile's delivery surface. An unwired or refused profile answers `supported: false`
+ * with a stable reason code (`profile_not_wired`, or the delivery admission rule's own
+ * `profile_*` code) and never an empty success, so the reason is never absent there.
+ */
+export type WorkspaceIntelligenceProfileWiring =
+  | { supported: true }
+  | { supported: false; reason: string };
+
+/** One delivery profile's declaration, as the status carries it. */
+export interface WorkspaceIntelligenceProfileDeclaration {
+  /** Stable profile id: `desktop`, `cli` or `server`. */
+  profile: string;
+  wiring: WorkspaceIntelligenceProfileWiring;
+}
+
 /** One workspace's projection: the tier and the availability are two columns. */
 export interface WorkspaceIntelligenceScopeStatus {
   workspaceId: string;
@@ -61,7 +80,14 @@ export interface WorkspaceIntelligenceScopeStatus {
   degraded: boolean;
   hostState: string | null;
   block: string | null;
-  /** Reserved for the binding-review slice; always false until it lands. */
+  /**
+   * True when the host latched this scope as awaiting a new control authority: its
+   * stored execution binding is unverified, malformed, unsupported or changed. The
+   * latch is the host's own admission observation and only a strictly newer control
+   * generation carrying a matching stored binding drops it. Display-only here: the
+   * section shows the state, offers no review action, and a read rewrites or adopts
+   * nothing.
+   */
   bindingReviewRequired: boolean;
   migration: WorkspaceIntelligenceMigrationReport | null;
   generation: number | null;
@@ -80,6 +106,14 @@ export interface WorkspaceIntelligenceAppStatus {
   unavailability: string | null;
   /** One row per enumerated scope, in the host's own order. */
   scopes: WorkspaceIntelligenceScopeStatus[];
+  /**
+   * What this build wired for the three P3 delivery profiles (`desktop`, `cli`,
+   * `server`), in declaration order. It is a fact of the build, not of the running
+   * host, so it travels with every status. A host built before the declaration existed
+   * sends none, which is why this stays optional: a surface renders the rows it was
+   * given instead of inventing a profile.
+   */
+  profiles?: WorkspaceIntelligenceProfileDeclaration[];
 }
 
 /** The stable fingerprint of one legacy source. */

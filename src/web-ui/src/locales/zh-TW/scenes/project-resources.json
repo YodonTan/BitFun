@@ -29,6 +29,11 @@
     "scopeHostState": "工作區狀態",
     "scopeBlock": "阻塞環節",
     "generation": "控制代號",
+    "profiles": {
+      "desktop": "桌面",
+      "cli": "命令列介面",
+      "server": "伺服器"
+    },
     "entries": {
       "title": "人工條目",
       "empty": "尚無條目",

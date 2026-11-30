@@ -23,6 +23,8 @@ use crate::workspace_intelligence::HostUnavailable;
 #[cfg(feature = "workspace-intelligence-host")]
 use crate::workspace_intelligence as host_slot;
 #[cfg(feature = "workspace-intelligence-host")]
+use openbitfun_core::runtime_ownership::RuntimeDeployment;
+#[cfg(feature = "workspace-intelligence-host")]
 use openbitfun_core::service::workspace_intelligence::AppRefusal;
 #[cfg(feature = "workspace-intelligence-host")]
 use openbitfun_core::service::workspace_intelligence::WorkspaceIntelligenceApp;
@@ -30,6 +32,8 @@ use openbitfun_core::service::workspace_intelligence::WorkspaceIntelligenceApp;
 use openbitfun_core::service::workspace_intelligence::WorkspaceIntelligenceHost;
 #[cfg(feature = "workspace-intelligence-host")]
 use openbitfun_core::service::workspace_intelligence::WorkspaceIntelligenceHostState;
+#[cfg(feature = "workspace-intelligence-host")]
+use openbitfun_core::service::workspace_intelligence::p3_profile_declarations;
 use openbitfun_core::service::workspace_intelligence::{
     ConfirmReport, DisableReport, EntryReport, LegacyPreviewReport, MigrationDecisionInput,
     WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceScopeStatus,
@@ -319,6 +323,10 @@ fn unavailable_status(unavailable: HostUnavailable) -> WorkspaceIntelligenceAppS
         surface_available: false,
         unavailability: Some(unavailable.code().to_owned()),
         scopes: Vec::new(),
+        // The profile declaration is a fact of this build, so the fabricated status
+        // carries it too: no host still declares what this build wired, and a user of
+        // this build can only be in the embedded deployment.
+        profiles: p3_profile_declarations(RuntimeDeployment::Embedded),
     }
 }
 

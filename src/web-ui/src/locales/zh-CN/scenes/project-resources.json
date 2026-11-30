@@ -29,6 +29,11 @@
     "scopeHostState": "工作区状态",
     "scopeBlock": "阻塞环节",
     "generation": "控制代次",
+    "profiles": {
+      "desktop": "桌面",
+      "cli": "命令行界面",
+      "server": "服务器"
+    },
     "entries": {
       "title": "人工条目",
       "empty": "暂无条目",
