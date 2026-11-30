@@ -399,23 +399,40 @@ impl WorkspaceIntelligenceHost {
 impl WorkspaceIntelligenceApp {
     /// Current host status, with one projected row per enumerated scope.
     ///
-    /// A scope row costs one read of the catalogue, the anchor and the control record,
-    /// which is the same read a single [`Self::scope_status`] makes: a host whose pass
-    /// enumerated nothing reports no rows rather than inventing them.
+    /// The catalogue and the anchor are host-wide facts, so this call reads the
+    /// catalogue once and the anchor once — on the first row that needs it — and
+    /// resolves every row against that one snapshot, while each row still reads its
+    /// own control record, the only per-scope fact of this projection. The per-row
+    /// answer is otherwise the one a single [`Self::scope_status`] makes for its own
+    /// workspace; a host whose pass enumerated nothing reports no rows rather than
+    /// inventing them.
     ///
-    /// A scope whose read is refused keeps its row and reports the refusal's stable code
-    /// as `control_fault`, so a surface can tell "this record is corrupt" from "this scope
-    /// could not be read at all" instead of seeing one anonymous unknown.
+    /// A scope whose read is refused keeps its row and reports the refusal's stable
+    /// code as `control_fault`, so a surface can tell "this record is corrupt" from
+    /// "this scope could not be read at all" instead of seeing one anonymous
+    /// unknown.
     pub async fn status(&self) -> WorkspaceIntelligenceAppStatus {
         let status = self.host.status().await;
         let (surface_available, unavailability) = surface_availability(status.state());
         #[cfg(feature = "workspace-intelligence-host")]
         let scopes = {
+            let workspace_ids: Vec<String> = status
+                .scopes()
+                .iter()
+                .map(|report| report.workspace_id().to_owned())
+                .collect();
+            // One read of the host-wide facts for this whole call; the observations
+            // come back in the order they were asked for, so each row below reads the
+            // answer for the workspace this iteration names.
+            let observations = self.host.scope_control_observations(&workspace_ids).await;
+            debug_assert_eq!(
+                status.scopes().len(),
+                observations.len(),
+                "one observation per enumerated scope keeps the zip below aligned"
+            );
             let mut scopes = Vec::with_capacity(status.scopes().len());
-            for report in status.scopes() {
-                let record = self
-                    .scope_record(report.workspace_id())
-                    .await
+            for (report, observation) in status.scopes().iter().zip(observations) {
+                let record = Self::scope_record_of(observation)
                     .unwrap_or_else(|refusal| ScopeRecord::Unreadable(refusal.code().to_owned()));
                 let row = scope_projection(report.workspace_id(), Some(report), record);
                 scopes.push(row);
@@ -555,7 +572,18 @@ impl WorkspaceIntelligenceApp {
     /// Reads one scope's control record for the status projection.
     #[cfg(feature = "workspace-intelligence-host")]
     async fn scope_record(&self, workspace_id: &str) -> Result<ScopeRecord, AppRefusal> {
-        match self.host.scope_control_observation(workspace_id).await {
+        Self::scope_record_of(self.host.scope_control_observation(workspace_id).await)
+    }
+
+    /// Projects one host-side observation read into this facade's vocabulary.
+    ///
+    /// The single mapping both the batch projection and the per-workspace
+    /// projection use, so the two cannot disagree about what a read answered.
+    #[cfg(feature = "workspace-intelligence-host")]
+    fn scope_record_of(
+        observation: Result<Option<ControlObservation>, InitialEnableRefusal>,
+    ) -> Result<ScopeRecord, AppRefusal> {
+        match observation {
             Ok(Some(observation)) => Ok(ScopeRecord::Observed(Box::new(observation))),
             Ok(None) => Ok(ScopeRecord::Absent),
             Err(refusal) => Err(app_refusal_of(&refusal)),

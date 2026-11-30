@@ -995,6 +995,27 @@ mod compiled {
         }
     }
 
+    /// Test-only forwarding of the read counters the crate-root app tests use.
+    ///
+    /// The counters live on [`HostCore`], whose fields stay private to the compiled
+    /// body, so a fixture that must prove how often one `status()` call reads the
+    /// persisted registry and the anchor reaches them through these two forwards.
+    /// Gated exactly like the only fixture that reads them, the crate-root app test,
+    /// so a build that compiles the counters without that fixture does not carry an
+    /// unused accessor.
+    #[cfg(all(test, feature = "test-support", feature = "agent-runtime"))]
+    impl WorkspaceIntelligenceHost {
+        /// Registry reads this host handle performed.
+        pub(crate) fn catalog_reads_for_tests(&self) -> usize {
+            self.core.catalog_reads_for_tests()
+        }
+
+        /// Anchor reads this host handle performed, counted like the forward above.
+        pub(crate) fn anchor_reads_for_tests(&self) -> usize {
+            self.core.anchor_reads_for_tests()
+        }
+    }
+
     #[cfg(test)]
     mod timing_defaults {
         use super::HostTiming;

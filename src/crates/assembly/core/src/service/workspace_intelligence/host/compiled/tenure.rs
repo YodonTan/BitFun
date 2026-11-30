@@ -72,6 +72,38 @@ pub(super) enum ScopeLookup {
     },
 }
 
+/// The host-wide facts every scope of one call is resolved against.
+///
+/// Both facts describe the whole host rather than one scope: the persisted registry
+/// lists every workspace and the storage anchor names the namespace every scope key
+/// is derived from. A caller that resolves many scopes therefore reads them once and
+/// resolves each workspace against that one snapshot, instead of repeating an
+/// O(catalog) read per scope. Nothing here decides whether a scope may be named:
+/// that rule depends on the calling host and stays per workspace in
+/// [`HostCore::resolve_scope`], because an absent anchor is a legitimate answer for
+/// one workspace rather than a host-wide failure.
+///
+/// The anchor is held unread, because the admission decides the workspace first: a
+/// workspace this host cannot name is refused by its catalogue classification and by
+/// the unrenderable-main-path check before the anchor is ever consulted, so an
+/// unreadable anchor must not pre-empt either of them. [`HostCore::anchor_of`] reads
+/// it on the first scope that needs it and keeps the result — including a refusal —
+/// for every later scope of the same call.
+pub(in crate::service::workspace_intelligence::host) struct ScopeFacts {
+    catalog: PersistedCatalog,
+    anchor: tokio::sync::OnceCell<Result<HostAnchorState, InitialEnableRefusal>>,
+}
+
+impl ScopeFacts {
+    /// One snapshot with an anchor that is read on first use.
+    fn new(catalog: PersistedCatalog) -> Self {
+        Self {
+            catalog,
+            anchor: tokio::sync::OnceCell::new(),
+        }
+    }
+}
+
 /// Validated storage-namespace tenancy of this host.
 pub(super) struct Tenancy {
     pub(super) host: HostExecutionDomainKey,
@@ -306,6 +338,20 @@ pub(super) struct HostCore {
     /// and was later stopped".
     #[cfg(test)]
     pub(super) standby_spawns: AtomicUsize,
+    /// Registry reads this host performed.
+    ///
+    /// Only [`HostCore::read_catalog`] moves it, so every registry read of this host is
+    /// counted where it happens. A fixture uses it to prove that one `status()` call
+    /// reads the persisted registry once for every scope it projects, while a
+    /// per-workspace lookup spends one read on its own scope.
+    #[cfg(all(test, feature = "test-support", feature = "agent-runtime"))]
+    pub(super) catalog_reads: AtomicUsize,
+    /// Anchor reads this host performed, counted like [`Self::catalog_reads`].
+    ///
+    /// Only the first scope of one [`ScopeFacts`] snapshot reaches it, so the count is
+    /// "anchors read", not "scopes resolved".
+    #[cfg(all(test, feature = "test-support", feature = "agent-runtime"))]
+    pub(super) anchor_reads: AtomicUsize,
 }
 
 impl HostCore {
@@ -381,6 +427,10 @@ impl HostCore {
             after_cursor_observe,
             #[cfg(test)]
             standby_spawns: AtomicUsize::new(0),
+            #[cfg(all(test, feature = "test-support", feature = "agent-runtime"))]
+            catalog_reads: AtomicUsize::new(0),
+            #[cfg(all(test, feature = "test-support", feature = "agent-runtime"))]
+            anchor_reads: AtomicUsize::new(0),
         }
     }
 
@@ -407,10 +457,15 @@ impl HostCore {
     ///
     /// The reader resolves the location from `self.paths`, the same user-data
     /// root this host anchors on, so the registry this pass enumerates is the
-    /// one the host's own profile owns.
+    /// one the host's own profile owns. This is the one place a registry of this
+    /// process is read, so it is also the one place the test-only read counter is
+    /// moved: a caller that reads it through [`Self::scope_facts`],
+    /// [`Self::catalog_workspace`] or the pass itself is counted here.
     pub(super) async fn read_catalog(
             &self,
         ) -> Result<PersistedCatalog, catalog_readonly::CatalogReadError> {
+        #[cfg(all(test, feature = "test-support", feature = "agent-runtime"))]
+        self.catalog_reads.fetch_add(1, Ordering::SeqCst);
         catalog_readonly::read_persisted_catalog(&self.paths).await
     }
 
@@ -422,6 +477,13 @@ impl HostCore {
     /// app-facing legacy preview, which is a read of the workspace's own Memory
     /// source and needs no scope at all, must name the same record with the same
     /// three refusals. Extracting it keeps that classification in one place.
+    #[cfg_attr(
+        not(feature = "agent-runtime"),
+        allow(
+            dead_code,
+            reason = "consumed by the legacy preview, which requires agent-runtime"
+        )
+    )]
     pub(super) async fn catalog_workspace(
         &self,
         workspace_id: &str,
@@ -433,67 +495,99 @@ impl HostCore {
             .read_catalog()
             .await
             .map_err(|_| Refusal::Host(Reason::CatalogUnreadable))?;
-        match catalog.entries().iter().find(|(id, _)| id == workspace_id) {
-            Some((_, PersistedCatalogEntry::Eligible(workspace))) => Ok(workspace.clone()),
-            Some((_, PersistedCatalogEntry::Unsupported(reason))) => {
-                Err(Refusal::UnsupportedScope(unscoped_unsupported(*reason)))
-            }
-            None => Err(Refusal::WorkspaceNotFound),
-        }
+        catalog_workspace_of(&catalog, workspace_id)
     }
 
-    pub(super) async fn check_initial_enable_gate(&self) -> Result<(), InitialEnableRefusal> {
-        let book = self.book.lock().await;
-        if self.shutdown_requested()
-            || matches!(
-                book.state,
-                WorkspaceIntelligenceHostState::Draining
-                    | WorkspaceIntelligenceHostState::Stopped
-            )
-        {
-            return Err(InitialEnableRefusal::Stopping);
-        }
-        // Bootstrap records the exhaustive profile gate in `fatal`. The only
-        // exception is a supported host that started with no records: that
-        // is exactly where first-enable preflight must be possible.
-        match (book.state, book.fatal) {
-            // A supported host that started with no records is exactly the
-            // first-enable shape, so it may preflight.
-            (
-                WorkspaceIntelligenceHostState::Inactive,
-                Some(WorkspaceIntelligenceHostReason::NoRecords),
-            )
-            | (_, None) => Ok(()),
-            (_, Some(reason)) => Err(InitialEnableRefusal::Host(reason)),
-        }
-    }
-
-    /// Resolves the scope facts of one admission, before any control record is
-    /// read.
+    /// Reads the persisted registry once, as the host-wide fact of one call.
     ///
-    /// The catalogue read, the anchor read, the tenancy comparison and every
-    /// refusal are the admission's own, unchanged. The one caller that does not
-    /// continue into the record comparison is the app-facing status projection,
-    /// which must project an already-enabled record instead of refusing it.
-    pub(super) async fn scope_lookup(
+    /// The registry is the fact every scope of a batch shares, so a caller that
+    /// resolves many workspaces reads it once and reuses that snapshot instead of
+    /// paying one O(catalog) read per workspace. Its only refusal is the one
+    /// [`Self::catalog_workspace`] already produced: an unreadable registry is
+    /// [`WorkspaceIntelligenceHostReason::CatalogUnreadable`].
+    ///
+    /// The storage anchor is deliberately NOT read here. The admission decides the
+    /// workspace first — its catalogue classification and its unrenderable-main-path
+    /// check both refuse before the anchor matters — so reading the anchor up front
+    /// would let a broken anchor document hide "this workspace is not in the
+    /// catalogue" or "this record is unsupported". [`Self::anchor_of`] reads it on
+    /// first use instead, once, and keeps the result for every scope of the same
+    /// snapshot.
+    pub(in crate::service::workspace_intelligence::host) async fn scope_facts(
         &self,
+    ) -> Result<ScopeFacts, InitialEnableRefusal> {
+        use InitialEnableRefusal as Refusal;
+        use WorkspaceIntelligenceHostReason as Reason;
+
+        let catalog = self
+            .read_catalog()
+            .await
+            .map_err(|_| Refusal::Host(Reason::CatalogUnreadable))?;
+        Ok(ScopeFacts::new(catalog))
+    }
+
+    /// The storage anchor of one snapshot, read on first use and then kept.
+    ///
+    /// The read happens at most once per [`ScopeFacts`], and its refusal is cached
+    /// with it, so a batch of scopes resolves against one anchor read and answers the
+    /// same `anchor_unreadable` refusal for each of them instead of re-reading a
+    /// broken document per workspace. This is the one place a host reads the anchor
+    /// for a scope, so it is also where the test-only read counter is moved.
+    async fn anchor_of<'facts>(
+        &self,
+        facts: &'facts ScopeFacts,
+    ) -> Result<&'facts HostAnchorState, InitialEnableRefusal> {
+        let cached = facts
+            .anchor
+            .get_or_init(|| async {
+                #[cfg(all(test, feature = "test-support", feature = "agent-runtime"))]
+                self.anchor_reads.fetch_add(1, Ordering::SeqCst);
+                HostAnchorStore::new(anchor_root(&self.paths))
+                    .read_strict()
+                    .await
+                    .map_err(|_| {
+                        InitialEnableRefusal::Host(
+                            WorkspaceIntelligenceHostReason::AnchorUnreadable,
+                        )
+                    })
+            })
+            .await;
+        match cached {
+            Ok(anchor) => Ok(anchor),
+            Err(refusal) => Err(*refusal),
+        }
+    }
+
+    /// Resolves one workspace's scope against already-read host facts.
+    ///
+    /// This is everything [`Self::scope_lookup`] decides, in the same order: the
+    /// persisted record of this workspace (with the three refusals
+    /// [`Self::catalog_workspace`] applies), the unrenderable-main-path check, and
+    /// then the anchor branch. The anchor is read here — through [`Self::anchor_of`],
+    /// which reads it once per snapshot — so an unreadable anchor document is
+    /// reported as [`WorkspaceIntelligenceHostReason::AnchorUnreadable`] only for a
+    /// workspace this host could otherwise name. An absent anchor still refuses
+    /// [`InitialEnableRefusal::AnchorChanged`] when this host holds a tenancy and
+    /// [`WorkspaceIntelligenceHostReason::AnchorMissingWithRecords`] when the
+    /// control root is not vacant; only a vacant root answers
+    /// [`ScopeLookup::Unanchored`]. A present anchor must still match the attached
+    /// tenancy, and the scope and the binding are still derived from it.
+    pub(in crate::service::workspace_intelligence::host) async fn resolve_scope(
+        &self,
+        facts: &ScopeFacts,
         workspace_id: &str,
     ) -> Result<ScopeLookup, InitialEnableRefusal> {
         use InitialEnableRefusal as Refusal;
         use WorkspaceIntelligenceHostReason as Reason;
 
-        let workspace = self.catalog_workspace(workspace_id).await?;
+        let workspace = catalog_workspace_of(&facts.catalog, workspace_id)?;
         // The legacy reader projects an unrenderable main path as absent for
         // startup comparison. Do not use that lossy fact for a new binding.
         if workspace.worktree_is_main().is_some() && workspace.main_repo_path().is_none() {
             return Err(Refusal::UnrenderableWorktreeMainPath);
         }
 
-        let anchor = HostAnchorStore::new(anchor_root(&self.paths))
-            .read_strict()
-            .await
-            .map_err(|_| Refusal::Host(Reason::AnchorUnreadable))?;
-        let host = match anchor {
+        let host = match self.anchor_of(facts).await? {
             HostAnchorState::Absent => {
                 if self.tenancy.get().is_some() {
                     return Err(Refusal::AnchorChanged);
@@ -520,6 +614,51 @@ impl HostCore {
             scope,
             binding,
         })
+    }
+
+    /// Resolves the scope facts of one workspace, before any control record is
+    /// read.
+    ///
+    /// The catalogue read, the anchor read, the tenancy comparison and every
+    /// refusal are the admission's own, unchanged. The one caller that does not
+    /// continue into the record comparison is the app-facing status projection,
+    /// which must project an already-enabled record instead of refusing it. One
+    /// read of each source is spent on this one workspace; a caller that resolves
+    /// many workspaces shares a single snapshot instead, through
+    /// [`Self::scope_facts`] and [`Self::resolve_scope`], which is exactly the pair
+    /// this method composes.
+    pub(super) async fn scope_lookup(
+        &self,
+        workspace_id: &str,
+    ) -> Result<ScopeLookup, InitialEnableRefusal> {
+        let facts = self.scope_facts().await?;
+        self.resolve_scope(&facts, workspace_id).await
+    }
+
+    pub(super) async fn check_initial_enable_gate(&self) -> Result<(), InitialEnableRefusal> {
+        let book = self.book.lock().await;
+        if self.shutdown_requested()
+            || matches!(
+                book.state,
+                WorkspaceIntelligenceHostState::Draining
+                    | WorkspaceIntelligenceHostState::Stopped
+            )
+        {
+            return Err(InitialEnableRefusal::Stopping);
+        }
+        // Bootstrap records the exhaustive profile gate in `fatal`. The only
+        // exception is a supported host that started with no records: that
+        // is exactly where first-enable preflight must be possible.
+        match (book.state, book.fatal) {
+            // A supported host that started with no records is exactly the
+            // first-enable shape, so it may preflight.
+            (
+                WorkspaceIntelligenceHostState::Inactive,
+                Some(WorkspaceIntelligenceHostReason::NoRecords),
+            )
+            | (_, None) => Ok(()),
+            (_, Some(reason)) => Err(InitialEnableRefusal::Host(reason)),
+        }
     }
 
     /// Re-admits one workspace against fresh persisted facts.
@@ -615,6 +754,45 @@ impl HostCore {
         // entry of an earlier attempt cannot accumulate across preparations.
         book.clear_released_initial_enable();
         Ok(InFlight::enter(Arc::clone(self)))
+    }
+}
+
+#[cfg(all(test, feature = "test-support", feature = "agent-runtime"))]
+impl HostCore {
+    /// Registry reads this host performed.
+    ///
+    /// A fixture reads it around one `status()` call to prove that the call reads
+    /// the persisted registry once for every scope it projects, and around a
+    /// per-workspace projection to see the one read that projection spends.
+    pub(super) fn catalog_reads_for_tests(&self) -> usize {
+        self.catalog_reads.load(Ordering::SeqCst)
+    }
+
+    /// Anchor reads this host performed, counted like the accessor above.
+    pub(super) fn anchor_reads_for_tests(&self) -> usize {
+        self.anchor_reads.load(Ordering::SeqCst)
+    }
+}
+
+/// The one classification of a persisted workspace id inside an already-read
+/// catalogue.
+///
+/// Every caller that names a workspace — the admission, the app-facing status
+/// projection and the legacy preview — must classify it with exactly the same three
+/// refusals, so the eligible projection, the unsupported reason and "not in this
+/// catalogue" stay one decision instead of one copy per caller.
+fn catalog_workspace_of(
+    catalog: &PersistedCatalog,
+    workspace_id: &str,
+) -> Result<PersistedWorkspace, InitialEnableRefusal> {
+    use InitialEnableRefusal as Refusal;
+
+    match catalog.entries().iter().find(|(id, _)| id == workspace_id) {
+        Some((_, PersistedCatalogEntry::Eligible(workspace))) => Ok(workspace.clone()),
+        Some((_, PersistedCatalogEntry::Unsupported(reason))) => {
+            Err(Refusal::UnsupportedScope(unscoped_unsupported(*reason)))
+        }
+        None => Err(Refusal::WorkspaceNotFound),
     }
 }
 

@@ -55,7 +55,7 @@ use super::support::{
     anchor_error_code, anchor_root, binding_describes, expected_scope, mutation_error_code,
     redacted_marker, reserve_error_code, status_delivery, status_resolver,
 };
-use super::tenure::{HostCore, InFlight, ScopeLookup, Tenancy};
+use super::tenure::{HostCore, InFlight, ScopeFacts, ScopeLookup, Tenancy};
 use super::WorkspaceIntelligenceHost;
 #[cfg(test)]
 use super::HostPause;
@@ -920,12 +920,67 @@ impl WorkspaceIntelligenceHost {
     /// [`status_resolver`], the same two sources the scoped read decision uses, so
     /// this projection cannot claim a capability or a model fact the rest of the
     /// tree does not have.
+    ///
+    /// This call reads the catalogue and the anchor for its one workspace, in the
+    /// admission's own order: the catalogue classification and the unrenderable-main-path
+    /// check decide first, and only a workspace this host can name reaches the anchor read.
+    /// A caller that projects many workspaces reads the catalogue once instead, and
+    /// answers through [`Self::scope_control_observations`]; the observation itself is the
+    /// same single read in both cases.
     pub(crate) async fn scope_control_observation(
         &self,
         workspace_id: &str,
     ) -> Result<Option<ControlObservation>, InitialEnableRefusal> {
+        let facts = self.core.scope_facts().await?;
+        self.control_observation_of(&facts, workspace_id).await
+    }
+
+    /// The control observations of many workspaces, in the order they were asked
+    /// for.
+    ///
+    /// This is the app-facing status projection's read of a whole host. The catalogue is
+    /// a host-wide fact, so it is read once for the entire batch — through
+    /// [`HostCore::scope_facts`] — and every row is then resolved against that one
+    /// snapshot, while each row still reads its own control record, which is the only
+    /// per-scope fact here. An unreadable catalogue answers every row with that same
+    /// typed refusal. The storage anchor is read by the first row that needs it and kept
+    /// for the rest of the batch, so an unreadable anchor answers every such row with
+    /// `anchor_unreadable` after one failing read — and it never pre-empts the catalogue
+    /// classification or the unrenderable-main-path check of a row, which is the order
+    /// the per-workspace admission applies.
+    pub(crate) async fn scope_control_observations(
+        &self,
+        workspace_ids: &[String],
+    ) -> Vec<Result<Option<ControlObservation>, InitialEnableRefusal>> {
+        // An enumeration that produced no row has nothing to project, so this call reads
+        // no host-wide fact at all instead of reading one for an empty row list.
+        if workspace_ids.is_empty() {
+            return Vec::new();
+        }
+        let facts = match self.core.scope_facts().await {
+            Ok(facts) => facts,
+            // `InitialEnableRefusal` is `Copy`, so one refusal answers for every row
+            // that would have read the same broken source again.
+            Err(refusal) => return workspace_ids.iter().map(|_| Err(refusal)).collect(),
+        };
+        let mut observations = Vec::with_capacity(workspace_ids.len());
+        for workspace_id in workspace_ids {
+            observations.push(self.control_observation_of(&facts, workspace_id).await);
+        }
+        observations
+    }
+
+    /// One control observation from an already-read snapshot of the host facts.
+    ///
+    /// This is the single read the two entry points above both use, so a batch and a
+    /// single-workspace call cannot diverge in what they observe.
+    async fn control_observation_of(
+        &self,
+        facts: &ScopeFacts,
+        workspace_id: &str,
+    ) -> Result<Option<ControlObservation>, InitialEnableRefusal> {
         let ScopeLookup::Anchored { host, scope, .. } =
-            self.core.scope_lookup(workspace_id).await?
+            self.core.resolve_scope(facts, workspace_id).await?
         else {
             return Ok(None);
         };

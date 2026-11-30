@@ -25,16 +25,24 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use openbitfun_services_core::persistence::{PersistenceService, StorageOptions};
 use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
 use openbitfun_services_core::workspace_intelligence_host_anchor::{
-    HostAnchorState, HostAnchorStore,
+    HostAnchorState, HostAnchorStore, HOST_ANCHOR_FILE_NAME,
 };
 use openbitfun_services_core::workspace_intelligence_store::{
     ControlFieldUpdate, ControlGenerationExpectation, WorkspaceIntelligenceControlPatch,
     WorkspaceIntelligenceStore,
 };
+use openbitfun_services_core::workspace_persistence::WorkspacePersistenceData;
+use openbitfun_services_core::workspace_records::{
+    WorkspaceInfo, WorkspaceKind, WorkspaceStatus, WorkspaceType,
+};
 
 use crate::infrastructure::PathManager;
+use crate::service::workspace_intelligence::catalog_readonly::{
+    self, PersistedCatalogEntry, PersistedCatalogUnsupported,
+};
 use crate::service::workspace_intelligence::host::WorkspaceIntelligenceHost;
 use crate::service::workspace_intelligence::host_binding::LOCAL_EXECUTION_DOMAIN;
 use crate::service::workspace_intelligence::host_fixture::{
@@ -51,7 +59,8 @@ use crate::service::workspace_intelligence::scope::{
 };
 use crate::service::workspace_intelligence::{
     AppRefusal, AssignmentInput, FingerprintDto, MigrationDecisionInput,
-    WorkspaceIntelligenceHostSurface,
+    WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceHostSurface,
+    WorkspaceIntelligenceScopeStatus,
 };
 
 const WORKSPACE_ID: &str = "workspace-app";
@@ -99,6 +108,11 @@ fn control_store(paths: &PathManager) -> WorkspaceIntelligenceStore {
 }
 
 async fn scope_key(paths: &PathManager) -> String {
+    scope_key_of(paths, WORKSPACE_ID).await
+}
+
+/// The control scope key of one seeded workspace, derived from the stored anchor.
+async fn scope_key_of(paths: &PathManager, workspace_id: &str) -> String {
     let anchor = HostAnchorStore::new(paths.workspace_intelligence_dir())
         .read_strict()
         .await
@@ -108,7 +122,7 @@ async fn scope_key(paths: &PathManager) -> String {
     };
     let host = HostExecutionDomainKey::new(anchor.host_id(), LOCAL_EXECUTION_DOMAIN)
         .expect("a validated anchor id is never blank");
-    WorkspaceControlScope::new(&host, WORKSPACE_ID)
+    WorkspaceControlScope::new(&host, workspace_id)
         .expect("a seeded workspace id is never blank")
         .as_str()
 }
@@ -127,13 +141,18 @@ async fn write_record(
 
 /// Number of stored control record files, so a refusal can prove it wrote nothing.
 fn control_records(paths: &PathManager) -> usize {
+    control_record_paths(paths).len()
+}
+
+/// Every stored control record file, so a write can prove which one it added.
+fn control_record_paths(paths: &PathManager) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(paths.workspace_intelligence_control_dir()) else {
-        return 0;
+        return Vec::new();
     };
     entries
         .map(|entry| entry.expect("readable entry").path())
         .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
-        .count()
+        .collect()
 }
 
 /// The one stored control record file of a single-scope fixture.
@@ -150,6 +169,115 @@ fn single_control_record(paths: &PathManager) -> std::path::PathBuf {
     files.sort();
     assert_eq!(files.len(), 1, "the fixture holds exactly one control record");
     files.pop().expect("one record")
+}
+
+/// Adds one assistant workspace through the persistence owner's own registry shape.
+///
+/// An assistant workspace is never a governance target, so its row is the one shape a
+/// projection has to refuse for a reason of its own instead of naming a scope. The
+/// record travels through the owner's key and types — never a hand-written document — so
+/// the fixture cannot drift from the persisted shape the host reads, and the helper
+/// asserts that the record really classified as unsupported before it returns.
+async fn seed_assistant_workspace(paths: &PathManager, workspace_id: &str, root: &Path) {
+    std::fs::create_dir_all(root).expect("create the assistant root");
+    let store = PersistenceService::from_base_dir(paths.user_data_dir());
+    let mut data: WorkspacePersistenceData = store
+        .load_json(catalog_readonly::WORKSPACE_CATALOG_KEY)
+        .await
+        .expect("the registry must be readable")
+        .expect("a seeded fixture already wrote a registry");
+    let now = chrono::Utc::now();
+    data.workspaces.insert(
+        workspace_id.to_owned(),
+        WorkspaceInfo {
+            id: workspace_id.to_owned(),
+            name: workspace_id.to_owned(),
+            root_path: root.to_path_buf(),
+            workspace_type: WorkspaceType::Other,
+            workspace_kind: WorkspaceKind::Assistant,
+            assistant_id: Some("helper".to_owned()),
+            status: WorkspaceStatus::Active,
+            languages: Vec::new(),
+            opened_at: now,
+            last_accessed: now,
+            description: None,
+            tags: Vec::new(),
+            statistics: None,
+            identity: None,
+            worktree: None,
+            related_paths: Vec::new(),
+            metadata: std::collections::HashMap::new(),
+        },
+    );
+    data.saved_at = chrono::Utc::now();
+    store
+        .save_json(
+            catalog_readonly::WORKSPACE_CATALOG_KEY,
+            &data,
+            StorageOptions {
+                create_backup: false,
+                backup_count: 0,
+                compress: false,
+            },
+        )
+        .await
+        .expect("the assistant record must be stored");
+    let catalog = catalog_readonly::read_persisted_catalog(paths)
+        .await
+        .expect("the registry must still be readable");
+    let classified = catalog
+        .entries()
+        .iter()
+        .find(|(id, _)| id == workspace_id)
+        .map(|(_, entry)| entry);
+    let unsupported =
+        PersistedCatalogEntry::Unsupported(PersistedCatalogUnsupported::AssistantWorkspace);
+    assert_eq!(
+        classified,
+        Some(&unsupported),
+        "the seeded assistant record must classify as unsupported"
+    );
+}
+
+/// Writes one OFF record for a seeded workspace and answers the file it published.
+///
+/// The store names its records after a private hash of the scope, so this helper
+/// observes the one file `disable_workspace` added instead of reproducing that name.
+async fn off_record_written_for(paths: &PathManager, workspace_id: &str) -> std::path::PathBuf {
+    let before = control_record_paths(paths);
+    disable_workspace(paths, workspace_id, None)
+        .await
+        .expect("seed one off record");
+    let mut added: Vec<std::path::PathBuf> = control_record_paths(paths)
+        .into_iter()
+        .filter(|path| !before.contains(path))
+        .collect();
+    added.sort();
+    assert_eq!(added.len(), 1, "one OFF write publishes exactly one record");
+    added.pop().expect("one record")
+}
+
+/// Raises one stored record's schema version, which is the shape a rollback sees after a
+/// newer build wrote the document.
+fn raise_record_schema_version(path: &Path) {
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).expect("read the record"))
+            .expect("the record is JSON");
+    document["schema_version"] = serde_json::json!(CONTROL_SCHEMA_VERSION + 1);
+    std::fs::write(path, serde_json::to_vec(&document).expect("encode the record"))
+        .expect("rewrite the record");
+}
+
+/// The projected row of one workspace, so a test can name it before it compares rows.
+fn row_of<'a>(
+    status: &'a WorkspaceIntelligenceAppStatus,
+    workspace_id: &str,
+) -> &'a WorkspaceIntelligenceScopeStatus {
+    status
+        .scopes
+        .iter()
+        .find(|row| row.workspace_id == workspace_id)
+        .unwrap_or_else(|| panic!("the pass must project {workspace_id}"))
 }
 
 /// Inserts one legacy row with an explicit workspace path.
@@ -767,17 +895,262 @@ async fn an_unreadable_record_is_reported_as_unknown_and_not_as_off() {
     );
 }
 
+/// One `status()` call reads the two host-wide facts once for all of its rows.
+///
+/// The catalogue read parses the whole registry, so a projection that repeated it per
+/// row would cost one full registry parse for every scope. This asserts the batch read
+/// against the host's own counters: one `status()` call spends exactly one registry read
+/// and one anchor read however many rows it projects, while the single-workspace
+/// projection keeps spending one of each on its own workspace.
+#[tokio::test]
+async fn status_reads_the_catalog_and_anchor_once_for_all_scopes() {
+    const WORKSPACES: usize = 3;
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let paths = test_path_manager(&temp.path().join("user"));
+    for index in 0..WORKSPACES {
+        let workspace_id = format!("workspace-{index}");
+        let root = temp.path().join("workspaces").join(&workspace_id);
+        seed_local_workspace(&paths, &workspace_id, &root)
+            .await
+            .expect("seed one local workspace");
+    }
+    // The anchor is minted through its owner, so this host can name a scope for every
+    // seeded workspace. Every scope stays OFF, so no standby worker performs reads of its
+    // own while the counters below are compared.
+    HostAnchorStore::new(paths.workspace_intelligence_dir())
+        .ensure()
+        .await
+        .expect("the fixture anchor is mintable");
+    let host = WorkspaceIntelligenceHost::bootstrap(
+        Arc::clone(&paths),
+        None,
+        WorkspaceIntelligenceHostSurface::Desktop,
+        RuntimeDeployment::Embedded,
+    )
+    .await;
+    let app = host.app();
+    assert_eq!(app.status().await.scopes.len(), WORKSPACES);
+
+    let catalog_reads = host.catalog_reads_for_tests();
+    let anchor_reads = host.anchor_reads_for_tests();
+    let status = app.status().await;
+    assert_eq!(status.scopes.len(), WORKSPACES);
+    assert_eq!(
+        host.catalog_reads_for_tests() - catalog_reads,
+        1,
+        "one status() call reads the registry once for every row"
+    );
+    assert_eq!(
+        host.anchor_reads_for_tests() - anchor_reads,
+        1,
+        "one status() call reads the anchor once for every row"
+    );
+
+    // The single-workspace projection is unchanged: it resolves one workspace and reads
+    // both host-wide facts for that one scope.
+    let catalog_reads = host.catalog_reads_for_tests();
+    let anchor_reads = host.anchor_reads_for_tests();
+    for index in 0..WORKSPACES {
+        app.scope_status(&format!("workspace-{index}"))
+            .await
+            .expect("a catalogued workspace must be projectable");
+    }
+    assert_eq!(
+        host.catalog_reads_for_tests() - catalog_reads,
+        WORKSPACES,
+        "the single-workspace projection keeps its own per-workspace read"
+    );
+    assert_eq!(host.anchor_reads_for_tests() - anchor_reads, WORKSPACES);
+}
+
+/// The batch projection and the single-workspace projection describe the same rows.
+///
+/// `status()` resolves every row against one snapshot of the host-wide facts while
+/// `scope_status()` reads those facts for its own workspace. Five shapes of row must
+/// therefore come back identical from both: an enabled scope with a stored execution
+/// binding, an OFF scope with a stored record, a catalogued scope without any record, a
+/// record this build cannot decode, and a workspace this host can never name a scope for
+/// at all.
+#[tokio::test]
+async fn status_over_many_scopes_matches_scope_status_row_by_row() {
+    const ENABLED: &str = "workspace-enabled";
+    const OFF: &str = "workspace-off";
+    const CORRUPT: &str = "workspace-corrupt";
+    const PLAIN: &str = "workspace-plain";
+    const ASSISTANT: &str = "workspace-assistant";
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let paths = test_path_manager(&temp.path().join("user"));
+    for workspace_id in [ENABLED, OFF, CORRUPT, PLAIN] {
+        let root = temp.path().join("workspaces").join(workspace_id);
+        seed_local_workspace(&paths, workspace_id, &root)
+            .await
+            .expect("seed one local workspace");
+    }
+    let assistant_root = temp.path().join("assistants").join(ASSISTANT);
+    seed_assistant_workspace(&paths, ASSISTANT, &assistant_root).await;
+    // The enabled scope carries the execution binding an enable writes, so its row is a
+    // real enabled projection rather than a fail-closed placeholder.
+    let seeded = enable_workspace(&paths, ENABLED)
+        .await
+        .expect("seed one enabled record");
+    assert_eq!(seeded.generation(), 1);
+    let off_record = off_record_written_for(&paths, OFF).await;
+    assert!(off_record.exists(), "the OFF scope keeps its stored record");
+    let corrupt_record = off_record_written_for(&paths, CORRUPT).await;
+    raise_record_schema_version(&corrupt_record);
+
+    let host = WorkspaceIntelligenceHost::bootstrap(
+        Arc::clone(&paths),
+        None,
+        WorkspaceIntelligenceHostSurface::Desktop,
+        RuntimeDeployment::Embedded,
+    )
+    .await;
+    let app = host.app();
+    let status = app.status().await;
+    let mut projected: Vec<&str> = status
+        .scopes
+        .iter()
+        .map(|row| row.workspace_id.as_str())
+        .collect();
+    projected.sort_unstable();
+    let mut expected = [ENABLED, OFF, CORRUPT, PLAIN, ASSISTANT];
+    expected.sort_unstable();
+    assert_eq!(projected, expected, "every seeded workspace is projected once");
+
+    // The two corner rows carry the fault their own read produced, so a comparison that
+    // silently projected both sides as a healthy "off" could not pass.
+    let corrupt_row = row_of(&status, CORRUPT);
+    assert_eq!(corrupt_row.availability, "control_unreadable");
+    assert_eq!(
+        corrupt_row.control_fault.as_deref(),
+        Some("schema_version_unsupported")
+    );
+    let assistant_row = row_of(&status, ASSISTANT);
+    assert_eq!(assistant_row.availability, "control_unreadable");
+    assert_eq!(
+        assistant_row.control_fault.as_deref(),
+        Some("assistant_workspace")
+    );
+    assert_eq!(
+        assistant_row.host_state.as_deref(),
+        Some("assistant_workspace")
+    );
+
+    // A workspace this host can never name a scope for cannot be projected on its own at
+    // all. The batch keeps its row and has to name this very cause, so the two
+    // projections are compared through the refusal's own code for that row.
+    let refused = app
+        .scope_status(ASSISTANT)
+        .await
+        .expect_err("an assistant workspace is never a scope of its own");
+    assert_eq!(refused.code(), "assistant_workspace");
+
+    for row in &status.scopes {
+        match app.scope_status(&row.workspace_id).await {
+            Ok(single) => assert_eq!(&single, row, "row for {}", row.workspace_id),
+            Err(refusal) => assert_eq!(
+                row.control_fault.as_deref(),
+                Some(refusal.code()),
+                "row for {}",
+                row.workspace_id
+            ),
+        }
+    }
+}
+
+/// A broken anchor document never hides what the catalogue already decided.
+///
+/// The admission decides the workspace before it consults the storage anchor: the catalogue
+/// classification and the unrenderable-main-path check both answer first, so an unreadable
+/// anchor is a cause this projection reports for a workspace this host could otherwise name.
+/// It must never become a blanket refusal that swallows "unsupported" or "not in this
+/// catalogue", which is what reading the anchor up front for the whole batch would do.
+#[tokio::test]
+async fn an_unreadable_anchor_does_not_pre_empt_the_catalogue_classification() {
+    const PLAIN: &str = "workspace-plain";
+    const ASSISTANT: &str = "workspace-assistant";
+    const UNCATALOGUED: &str = "workspace-not-catalogued";
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let paths = test_path_manager(&temp.path().join("user"));
+    seed_local_workspace(&paths, PLAIN, &temp.path().join("workspaces").join(PLAIN))
+        .await
+        .expect("seed one local workspace");
+    seed_assistant_workspace(
+        &paths,
+        ASSISTANT,
+        &temp.path().join("assistants").join(ASSISTANT),
+    )
+    .await;
+    // The pass enumerates the scopes while the anchor is still readable, so both rows exist
+    // for the projection below. The anchor is minted through its owner, like production
+    // bootstrap finds it.
+    HostAnchorStore::new(paths.workspace_intelligence_dir())
+        .ensure()
+        .await
+        .expect("the fixture anchor is mintable");
+    let host = WorkspaceIntelligenceHost::bootstrap(
+        Arc::clone(&paths),
+        None,
+        WorkspaceIntelligenceHostSurface::Desktop,
+        RuntimeDeployment::Embedded,
+    )
+    .await;
+    let anchor = paths.workspace_intelligence_dir().join(HOST_ANCHOR_FILE_NAME);
+    assert!(anchor.exists(), "the fixture minted one anchor");
+    std::fs::write(&anchor, b"not an anchor").expect("break the anchor document");
+    let app = host.app();
+
+    // A catalogue refusal stays the answer for a workspace the catalogue already decided.
+    let unsupported = app
+        .scope_status(ASSISTANT)
+        .await
+        .expect_err("an assistant workspace is never a scope of its own");
+    assert_eq!(unsupported.code(), "assistant_workspace");
+    let missing = app
+        .scope_status(UNCATALOGUED)
+        .await
+        .expect_err("a workspace outside the catalogue cannot be projected");
+    assert_eq!(missing.code(), "workspace_not_found");
+
+    // Only a workspace this host could otherwise name pays the anchor read, and it is the
+    // anchor document that refuses it.
+    let unreadable = app
+        .scope_status(PLAIN)
+        .await
+        .expect_err("the anchor document cannot name a scope any more");
+    assert_eq!(unreadable.code(), "anchor_unreadable");
+
+    // The batch rows tell the same story, one anchor read for the whole call.
+    let status = app.status().await;
+    let assistant_row = row_of(&status, ASSISTANT);
+    assert_eq!(
+        assistant_row.control_fault.as_deref(),
+        Some("assistant_workspace")
+    );
+    let plain_row = row_of(&status, PLAIN);
+    assert_eq!(plain_row.control_fault.as_deref(), Some("anchor_unreadable"));
+}
+
 /// Manual performance measurement, not a CI gate: what one `status()` projection costs
 /// against the number of enumerated scopes.
 ///
-/// `status()` reads the catalogue, the anchor and the control record once per scope, and
-/// the catalogue read parses the whole registry, so the call repeats an O(scope count)
-/// document once per scope. These are the numbers the "batch the reads once scopes reach
-/// the hundreds" question has to be judged against. Every fixture scope is OFF, which
-/// still reads the catalogue, the anchor and a record per scope while keeping a standby
-/// worker from running passes during the timed calls. For each count it prints
-/// `N=<n> median_ms=<x>` from five timed calls, their individual times and the fixture's
-/// registry size. Run it by hand with:
+/// `status()` reads the catalogue and the anchor once for a whole call, and every row
+/// then reads its own control record, so the cost is exactly one full registry parse plus
+/// one small record read per scope. This measurement answered the "the per-row registry
+/// parse is too slow past a hundred scopes" question, and the number it guards is that
+/// the one registry read stays one read however many rows the call projects. Measured on
+/// this machine after that batch read landed, five timed calls per fixture:
+/// `N=10 median_ms=2.8`, `N=100 median_ms=17.3`, `N=500 median_ms=71.4`. The same
+/// fixtures measured 10.6 ms, 54-593 ms and 8.3 s while every row still parsed the whole
+/// registry.
+///
+/// Every fixture scope is OFF, which keeps a standby worker from running passes during
+/// the timed calls. For each count it prints `N=<n> median_ms=<x>` from five timed calls,
+/// their individual times and the fixture's registry size. Run it by hand with:
 ///
 /// ```text
 /// cargo test --locked -p openbitfun-core --no-default-features \
