@@ -24,6 +24,15 @@ import { isDeletableEntryState, workspaceIntelligenceAPI, workspaceIntelligenceF
  * `cursor_conflict` means another writer changed the partition while the user was
  * looking, so the block lists again and says so once instead of retrying the write.
  *
+ * A refusal that names this one entry — exactly `already_terminal`, `not_found`,
+ * `not_human_entry` and `partition_unavailable` — is not a failure of the list: the block
+ * keeps every row it paints and marks only the refused one with an inline line, its
+ * localized reason beside the raw code in that row's own technical details. Anything
+ * else — a workspace that closed, a host scope code, a transport code, a Peer refusal —
+ * still fails the whole block, because then no row can be trusted to be current. The
+ * inline line clears when the user retries that row's delete, when the list re-reads,
+ * and on remount.
+ *
  * Deleting is destructive, so it confirms first through the shared confirm dialog the
  * project's directory removal already uses, anchored on the control that opened it.
  *
@@ -36,6 +45,16 @@ type Snapshot =
   | { status: 'loading' }
   | { status: 'failed'; kind: WorkspaceIntelligenceRefusalKind; reason: string; message: string | null }
   | { status: 'ready'; entries: WorkspaceIntelligenceEntryReport[] };
+
+/** One refused withdrawal this block keeps beside the row it belongs to. */
+interface EntryFailure {
+  /** The stable refusal code, localized when this build knows it. */
+  code: string;
+  /** `<code>` or `<code>: <detail>`, the stable pair the row's details disclose. */
+  reason: string;
+  /** The transport's own text, disclosed inside the row and never inlined. */
+  message: string | null;
+}
 
 const STATE_KEYS: Record<string, string> = {
   active: 'intelligence.entries.state.active',
@@ -60,6 +79,28 @@ const KIND_KEYS: Record<string, string> = {
 /** The two entry refusals that mean "the partition moved", not "this request is wrong". */
 const REREAD_ENTRY_CODES = new Set(['revision_conflict', 'cursor_conflict']);
 
+/**
+ * The four refusals that name this one entry, and the only four reasons this build
+ * spells.
+ *
+ * One table owns both facts on purpose: a code is per-entry exactly when this block knows
+ * how to say what it means, so the inline line never reuses a localized sentence for a
+ * code it cannot describe, and no raw code can reach that sentence. Everything outside
+ * this table — a workspace that closed, a host scope code, a transport code, a Peer
+ * refusal — is a block-level answer that leaves no row this block could still vouch for,
+ * so it keeps the whole-block failure rendering. `revision_conflict` and `cursor_conflict`
+ * never reach this table because {@link REREAD_ENTRY_CODES} answers them first.
+ */
+const ENTRY_FAILURE_KEYS: Record<string, string> = {
+  already_terminal: 'intelligence.entries.failure.already_terminal',
+  not_found: 'intelligence.entries.failure.not_found',
+  not_human_entry: 'intelligence.entries.failure.not_human_entry',
+  partition_unavailable: 'intelligence.entries.failure.partition_unavailable',
+};
+
+/** The per-entry refusal set, derived from the one table so the two can never drift. */
+const PER_ENTRY_REFUSAL_CODES = new Set(Object.keys(ENTRY_FAILURE_KEYS));
+
 /** The observation time the shared date helper formats, in the page's compact shape. */
 const OBSERVED_FORMAT = { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } as const;
 
@@ -74,6 +115,7 @@ export function WorkspaceIntelligenceEntries({ workspaceId, scope, isActive }: {
   const { t, formatDate } = useI18n('scenes/project-resources');
   const [snapshot, setSnapshot] = useState<Snapshot>({ status: 'loading' });
   const [changed, setChanged] = useState(false);
+  const [failures, setFailures] = useState<Record<string, EntryFailure>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const generation = useRef(0);
@@ -96,6 +138,8 @@ export function WorkspaceIntelligenceEntries({ workspaceId, scope, isActive }: {
     if (!isActive || !local) return;
     const current = () => order === generation.current && scope.isCurrent();
     setSnapshot({ status: 'loading' });
+    // A fresh list answers for every row, so no earlier inline refusal survives it.
+    setFailures({});
     void (async () => {
       try {
         const entries = await workspaceIntelligenceAPI.listEntries(workspaceId);
@@ -130,6 +174,15 @@ export function WorkspaceIntelligenceEntries({ workspaceId, scope, isActive }: {
         confirmText: t('intelligence.entries.deleteConfirm'),
       });
       if (!confirmed || !stillCurrent()) return;
+      // Retrying this row's delete withdraws the line the last attempt left on it, and
+      // only once the user really confirmed: dismissing the confirmation leaves the last
+      // refusal where it was, because nothing was sent.
+      setFailures(current => {
+        if (!(entry.entryId in current)) return current;
+        const remaining = { ...current };
+        delete remaining[entry.entryId];
+        return remaining;
+      });
       setDeletingId(entry.entryId);
       setChanged(false);
       await workspaceIntelligenceAPI.deleteEntry(workspaceId, entry.entryId, entry.revision);
@@ -151,6 +204,13 @@ export function WorkspaceIntelligenceEntries({ workspaceId, scope, isActive }: {
         return;
       }
       const reason = failure.detail ? `${failure.code}: ${failure.detail}` : failure.code;
+      if (PER_ENTRY_REFUSAL_CODES.has(failure.code)) {
+        // The host refused this one entry, not the list: every other row still answers
+        // for itself, so only this row gains the line and the list stays as it was.
+        setFailures(current => ({ ...current, [entry.entryId]: { code: failure.code, reason, message: failure.message } }));
+        return;
+      }
+      // Anything else means no row of this list can be vouched for any more.
       setSnapshot({ status: 'failed', kind: workspaceIntelligenceRefusalKind(failure), reason, message: failure.message });
     } finally {
       pending.current = false;
@@ -200,8 +260,10 @@ export function WorkspaceIntelligenceEntries({ workspaceId, scope, isActive }: {
       : <ul className="project-intelligence__entry-list">
         {snapshot.entries.map(entry => {
           const deletable = isDeletableEntryState(entry.state);
+          const failure = failures[entry.entryId];
           return <li className="project-intelligence__entry" key={entry.entryId}
-            data-intelligence-part="entry" data-entry-state={entry.state} data-entry-deletable={deletable ? 'true' : 'false'}>
+            data-intelligence-part="entry" data-entry-state={entry.state} data-entry-deletable={deletable ? 'true' : 'false'}
+            data-entry-failed={failure ? 'true' : 'false'}>
             <span className="project-intelligence__entry-statement" data-intelligence-part="entryStatement">{entry.statement}</span>
             <span className="project-intelligence__entry-meta">
               <StatusPill tone={entry.state === 'withdrawn' ? 'neutral' : 'info'} data-intelligence-part="entryState">
@@ -216,6 +278,26 @@ export function WorkspaceIntelligenceEntries({ workspaceId, scope, isActive }: {
               leadingIcon={<Icon name="delete" size="sm" />} loading={deletingId === entry.entryId}
               aria-label={t('intelligence.entries.deleteAria', { statement: entry.statement })}
               onClick={event => void withdraw(entry, event.currentTarget)}>{t('intelligence.entries.delete')}</Button>}
+            {failure && <div className="project-intelligence__entry-failure" role="alert" data-intelligence-part="entryFailure">
+              <span data-intelligence-part="entryFailureReason">{t('intelligence.entries.withdrawFailed', {
+                // The set that let this line through is this table, so every code that can
+                // reach it has a localized reason and the raw-code arm is unreachable.
+                reason: ENTRY_FAILURE_KEYS[failure.code] ? t(ENTRY_FAILURE_KEYS[failure.code]) : failure.code,
+              })}</span>
+              <details className="project-intelligence__details" data-intelligence-part="entryFailureDetails">
+                <summary>{t('intelligence.technicalDetails')}</summary>
+                <dl className="project-intelligence__facts">
+                  <div>
+                    <dt>{t('intelligence.entries.failureCode')}</dt>
+                    <dd><code data-intelligence-part="entryFailureCode">{failure.reason}</code></dd>
+                  </div>
+                  {failure.message && <div>
+                    <dt>{t('intelligence.refusalMessage')}</dt>
+                    <dd><code data-intelligence-part="entryFailureMessage">{failure.message}</code></dd>
+                  </div>}
+                </dl>
+              </details>
+            </div>}
           </li>;
         })}
       </ul>)}

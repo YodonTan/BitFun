@@ -39,6 +39,14 @@
       "deleteMessage": "该条目将被撤回，并留在列表中标记为已撤回；此处无法恢复。",
       "deleteConfirm": "删除",
       "changed": "该条目在查看期间已变化，列表已刷新，请重新确认。",
+      "withdrawFailed": "未能删除该条目：{{reason}}",
+      "failureCode": "拒绝代码",
+      "failure": {
+        "already_terminal": "它已进入无法撤回的状态",
+        "not_found": "它已不存在",
+        "not_human_entry": "只有人工条目可以被撤回",
+        "partition_unavailable": "该工作区尚未建立条目分区，无法撤回"
+      },
       "state": {
         "active": "生效中",
         "pending": "待确认",
@@ -87,6 +95,20 @@
         "defer_recall": "暂不召回",
         "assign_to": "指定工作区",
         "assignToLater": "后续版本提供"
+      }
+    },
+    "disable": {
+      "action": "停用…",
+      "unavailable": "无法停用：{{reason}}",
+      "generationUnknown": "此主机没有返回控制代次",
+      "confirmTitle": "停用工作区智能化？",
+      "confirmMessage": "停用后本项目不再使用工作区智能化。已保存的人工条目及其历史都会保留，之后仍可再次启用。",
+      "confirm": "确认停用",
+      "notice": {
+        "disabled": "本项目的工作区智能化已停用。",
+        "changed": "确认期间存储的配置已变化，因此没有写入任何内容。状态已重新读取，请查看后再次尝试。",
+        "hostStopping": "智能化主机正在关闭，因此没有写入任何内容。请在本应用重启后再次尝试。",
+        "stillStopping": "已停用，但主机仍报告本项目处于开启状态。主机将在下一轮处理中释放该工作区，本卡片不会为此轮询。"
       }
     }
   },

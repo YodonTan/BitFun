@@ -39,6 +39,14 @@
       "deleteMessage": "The entry is withdrawn and stays in the list, marked as withdrawn. It cannot be restored here.",
       "deleteConfirm": "Delete",
       "changed": "This entry changed while you were reviewing it. The list was refreshed, so review it again.",
+      "withdrawFailed": "This entry was not deleted: {{reason}}",
+      "failureCode": "Refusal code",
+      "failure": {
+        "already_terminal": "it already reached a state a withdrawal cannot leave",
+        "not_found": "it no longer exists",
+        "not_human_entry": "only human entries can be withdrawn",
+        "partition_unavailable": "this workspace has no entry partition to withdraw from"
+      },
       "state": {
         "active": "Active",
         "pending": "Pending",
@@ -87,6 +95,20 @@
         "defer_recall": "Defer recall",
         "assign_to": "Assign to a workspace",
         "assignToLater": "Available in a later version"
+      }
+    },
+    "disable": {
+      "action": "Turn off…",
+      "unavailable": "Turn off is unavailable: {{reason}}",
+      "generationUnknown": "this host reported no control generation",
+      "confirmTitle": "Turn off workspace intelligence?",
+      "confirmMessage": "This project stops using workspace intelligence. Stored human entries and their history are kept, and you can enable it again later.",
+      "confirm": "Turn off",
+      "notice": {
+        "disabled": "Workspace intelligence is off for this project.",
+        "changed": "The stored setting changed while you were confirming, so nothing was written. The state was read again; review it before trying again.",
+        "hostStopping": "The intelligence host is shutting down, so nothing was written. Try again after this app restarts.",
+        "stillStopping": "Turned off, but the host still reports this project as on. It releases the workspace on its next pass, and this card does not poll for that."
       }
     }
   },
