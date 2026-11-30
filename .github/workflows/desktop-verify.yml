@@ -170,19 +170,21 @@ jobs:
 
       # The runner image is not a stable source of NSIS: windows-2022 shipped 3.10,
       # the windows-2025-vs2026 image ships none, and the Chocolatey community feed
-      # has answered 503/504 for the nsis package for hours at a time. Three
-      # sources are tried in order and the first that yields makensis wins: an
-      # existing install, Chocolatey, then the official NSIS zip on SourceForge.
+      # has answered 503/504 for the nsis package for hours at a time. The step tries
+      # an existing install, then Chocolatey, then the NSIS toolset archive Tauri's
+      # own bundler downloads (a GitHub release, which the runner can always reach).
+      # If none of them yields a makensis the step still passes: the unsigned bundle
+      # is produced with the toolset Tauri downloads itself, and the bundle step is
+      # where a real NSIS failure shows up.
       - name: Install NSIS (Windows)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $nsisVersion = '3.10'
           $nsisRoot = "${env:ProgramFiles(x86)}\NSIS"
           $nsisBin = Join-Path $nsisRoot 'Bin'
           $found = $false
           if (Get-Command makensis -ErrorAction SilentlyContinue) {
-            Write-Host "NSIS already on PATH."
+            Write-Host 'NSIS already on PATH.'
             $found = $true
           } elseif (Test-Path (Join-Path $nsisBin 'makensis.exe')) {
             Write-Host "NSIS found at $nsisRoot."
@@ -198,23 +200,35 @@ jobs:
               Write-Host 'Chocolatey installed NSIS.'
               $found = $true
             } else {
-              Write-Host 'Chocolatey did not produce makensis; falling back to the official zip.'
+              Write-Host 'Chocolatey did not produce makensis.'
             }
           }
           if (-not $found) {
-            $zip = Join-Path $env:RUNNER_TEMP "nsis-$nsisVersion.zip"
-            $url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/$nsisVersion/nsis-$nsisVersion.zip"
-            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -MaximumRedirection 5
-            $extract = Join-Path $env:RUNNER_TEMP "nsis-$nsisVersion"
-            Expand-Archive -Path $zip -DestinationPath $extract -Force
-            $downloaded = Get-ChildItem -Path $extract -Recurse -Filter 'makensis.exe' | Select-Object -First 1
-            if (-not $downloaded) { throw "The NSIS zip from $url contains no makensis.exe." }
-            $nsisRoot = $downloaded.Directory.Parent.FullName
-            $nsisBin = $downloaded.Directory.FullName
-            Write-Host "NSIS extracted to $nsisRoot."
+            $url = 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip'
+            $zip = Join-Path $env:RUNNER_TEMP 'nsis-3.11.zip'
+            $extract = Join-Path $env:RUNNER_TEMP 'nsis-3.11'
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -MaximumRedirection 5
+              Expand-Archive -Path $zip -DestinationPath $extract -Force
+              $downloaded = Get-ChildItem -Path $extract -Recurse -Filter 'makensis.exe' | Select-Object -First 1
+              if ($downloaded) {
+                $nsisRoot = $downloaded.Directory.Parent.FullName
+                $nsisBin = $downloaded.Directory.FullName
+                $found = $true
+                Write-Host "NSIS extracted to $nsisRoot."
+              } else {
+                Write-Host "The archive from $url contains no makensis.exe."
+              }
+            } catch {
+              Write-Host "Could not fetch the NSIS toolset from $url : $($_.Exception.Message)"
+            }
           }
-          Add-Content $env:GITHUB_PATH $nsisRoot
-          Add-Content $env:GITHUB_PATH $nsisBin
+          if ($found) {
+            Add-Content $env:GITHUB_PATH $nsisRoot
+            Add-Content $env:GITHUB_PATH $nsisBin
+          } else {
+            Write-Host 'No system makensis; the unsigned bundle will use the NSIS toolset Tauri downloads itself.'
+          }
 
       # Tauri's bundler (2.11) ships its own NSIS 3.11 toolset for an unsigned
       # bundle and only looks for a system makensis when it signs, so a missing
