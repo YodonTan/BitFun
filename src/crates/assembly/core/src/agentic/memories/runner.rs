@@ -17,7 +17,7 @@ use crate::service::config::get_global_config_service;
 use crate::service::session::SessionMemoryMode;
 use crate::service::workspace_intelligence::normalize_workspace_root_text;
 use crate::service::workspace_intelligence::scoped_read::{
-    legacy_commit_is_stale, ScopeRoute,
+    legacy_observation_is_stale, LegacyScopeObservation, ScopeRoute,
 };
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use async_trait::async_trait;
@@ -412,8 +412,8 @@ impl MemoryPhase2Runner {
             selection.input_watermark
         );
 
-        // D26 dispatch fence. The selection above was decided from routes observed
-        // earlier in this pass; re-resolving them here refuses a pass whose selected
+        // D26 dispatch fence. The selection above was decided from scope observations
+        // earlier in this pass; re-observing their witnesses refuses a pass whose selected
         // workspace left the legacy chain in between (a route change or a generation
         // change). The refusal happens before any workspace-diff write and before the
         // consolidation agent runs, and it leaves bounded retry evidence in the job
@@ -425,16 +425,22 @@ impl MemoryPhase2Runner {
                 .complete_phase2_job_failure(
                     &ownership_token,
                     format!(
-                        "{}: selected scope route changed before dispatch (observed={}, current={})",
-                        LEGACY_CIRCUIT_BREAK_STALE, stale.observed_code, stale.current_code
+                        "{}: selected scope observation changed before dispatch (observed={}/{:?}, current={}/{:?})",
+                        LEGACY_CIRCUIT_BREAK_STALE,
+                        stale.observed_code,
+                        stale.observed_generation,
+                        stale.current_code,
+                        stale.current_generation
                     ),
                 )
                 .await;
             warn!(
-                "Memory phase2 dispatch refused because the scope route is stale: workspace_id={}, observed_reason={}, current_reason={}, selected_count={}, job_key={}",
+                "Memory phase2 dispatch refused because the scope observation is stale: workspace_id={}, observed_reason={}, observed_generation={:?}, current_reason={}, current_generation={:?}, selected_count={}, job_key={}",
                 stale.workspace_id,
                 stale.observed_code,
+                stale.observed_generation,
                 stale.current_code,
+                stale.current_generation,
                 selected.len(),
                 PHASE2_JOB_KEY
             );
@@ -937,7 +943,15 @@ async fn get_phase2_runtime_config() -> crate::service::config::types::GlobalCon
 struct ObservedScopeRoot {
     workspace_id: String,
     root: String,
+    /// Routing answer for the candidate partition only. It is projected from
+    /// `observation` and must not be used as a generation fence: a `NotRouted` route
+    /// is identical at every OFF generation.
     route: ScopeRoute,
+    /// Runtime-only observation witness captured together with the route (D26).
+    /// It keeps the control generation (or the proved absence of control evidence)
+    /// that the route drops, so the dispatch fence can reject a scope that switched
+    /// on and back off while the pass ran.
+    observation: LegacyScopeObservation,
 }
 
 /// The observed scope root one stored candidate path belongs to, if this pass can
@@ -1071,8 +1085,11 @@ async fn read_observed_workspaces(
     Ok(Vec::new())
 }
 
-/// Reads the eligible catalog workspaces of this host and the memory scope route of
-/// each one, once per phase2 pass (D26).
+/// Reads the eligible catalog workspaces of this host and the memory scope route plus
+/// runtime observation witness of each one, once per phase2 pass (D26).
+///
+/// The route and the witness come from one control observation, so the candidate
+/// partition and the dispatch fence cannot describe two different states of a scope.
 async fn observe_phase2_scope_roots(
     paths: &PathManager,
 ) -> Result<Vec<ObservedScopeRoot>, &'static str> {
@@ -1090,11 +1107,13 @@ async fn observe_phase2_scope_roots(
             );
             continue;
         };
-        let route = super::service::resolve_workspace_scope_route(paths, &workspace_id).await;
+        let observation = super::service::observe_workspace_scope(paths, &workspace_id).await;
+        let route = ScopeRoute::from_evidence(observation.evidence());
         observed.push(ObservedScopeRoot {
             workspace_id,
             root,
             route,
+            observation,
         });
     }
     Ok(observed)
@@ -1142,17 +1161,19 @@ struct StaleSelectedScope {
     workspace_id: String,
     observed_code: &'static str,
     current_code: &'static str,
+    observed_generation: Option<u64>,
+    current_generation: Option<u64>,
 }
 
 /// Finds the first selected candidate whose workspace scope is stale for a legacy
 /// dispatch.
 ///
-/// The route is resolved again for every selected workspace, and the same commit
-/// predicate the phase1 write uses decides staleness, so a route change and a
-/// generation change are both refused. A selected candidate whose stored path names
-/// no observed root (by the same [`observed_root_for`] rule the candidate partition
-/// uses) cannot be re-resolved and is skipped for the same reason it was kept: II-1
-/// attribution is pending and this fence does not guess.
+/// The witness is observed again for every selected workspace, and the same predicate
+/// the phase1 commit uses decides staleness, so a route change, a generation change
+/// and an OFF -> ON -> OFF sequence are all refused. A selected candidate whose stored
+/// path names no observed root (by the same [`observed_root_for`] rule the candidate
+/// partition uses) cannot be re-resolved and is skipped for the same reason it was
+/// kept: II-1 attribution is pending and this fence does not guess.
 async fn find_stale_selected_scope(
     paths: &PathManager,
     selected: &[MemoryPhase2CandidateRow],
@@ -1162,13 +1183,14 @@ async fn find_stale_selected_scope(
         let Some(observed) = observed_root_for(&row.workspace_path, observed_roots) else {
             continue;
         };
-        let current =
-            super::service::resolve_workspace_scope_route(paths, &observed.workspace_id).await;
-        if legacy_commit_is_stale(&observed.route, &current) {
+        let current = super::service::observe_workspace_scope(paths, &observed.workspace_id).await;
+        if legacy_observation_is_stale(Some(&observed.observation), Some(&current)) {
             return Some(StaleSelectedScope {
                 workspace_id: observed.workspace_id.clone(),
-                observed_code: observed.route.diagnostic_code(),
+                observed_code: observed.observation.diagnostic_code(),
                 current_code: current.diagnostic_code(),
+                observed_generation: observed.observation.generation(),
+                current_generation: current.generation(),
             });
         }
     }
@@ -1880,8 +1902,27 @@ mod tests {
             .await
             .expect("a selected row of a routed scope is stale");
         assert_eq!(stale.workspace_id, WORKSPACE_ID);
-        assert_eq!(stale.observed_code, "not_routed");
-        assert_eq!(stale.current_code, "routed");
+        assert_eq!(stale.observed_code, "recorded_off");
+        assert_eq!(stale.current_code, "recorded_routed");
+        assert_eq!(stale.observed_generation, Some(1));
+        assert_eq!(stale.current_generation, Some(2));
+
+        // D26 ABA: the user switches the scope off again before dispatch. The route is
+        // `NotRouted` on both ends, so only the witness can reject the pass.
+        host_fixture::disable_workspace(paths.as_ref(), WORKSPACE_ID, None)
+            .await
+            .expect("the fixture switches the scope off again");
+        let stale = find_stale_selected_scope(paths.as_ref(), &selected, &observed)
+            .await
+            .expect("an OFF -> ON -> OFF sequence before dispatch is stale");
+        assert_eq!(stale.observed_code, "recorded_off");
+        assert_eq!(stale.current_code, "recorded_off");
+        assert!(
+            stale.current_generation > stale.observed_generation,
+            "the witness must carry the advanced generation: observed={:?}, current={:?}",
+            stale.observed_generation,
+            stale.current_generation
+        );
 
         // A row no observed scope maps to cannot be re-resolved and stays kept, the
         // same interim rule the candidate partition applies.

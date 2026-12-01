@@ -17,7 +17,7 @@ use crate::service::config::get_global_config_service;
 use crate::service::config::types::{GlobalConfig, MemoryExternalContextPolicy};
 use crate::service::session::{SessionMemoryMode, SessionMetadata, SessionStatus};
 use crate::service::workspace_intelligence::scoped_read::{
-    legacy_commit_is_stale, ScopeRoute,
+    legacy_observation_is_stale, LegacyScopeObservation, ScopeRoute,
 };
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use chrono::{SecondsFormat, Utc};
@@ -63,26 +63,20 @@ struct ClaimedMemorySourceSession {
     source: MemorySourceSession,
     session_storage_path: String,
     ownership_token: String,
-    /// Workspace the claimed session belongs to, when the collection pass could
-    /// name it. The commit fence re-resolves this workspace's route, so a job can
-    /// never commit output for a scope that has since left the legacy chain (D26).
-    workspace_id: Option<String>,
-    /// Route observed for this workspace when the session was claimed. It is the
-    /// "before" half of the commit fence and is never persisted.
-    observed_route: ScopeRoute,
-}
-
-/// One session storage root plus the memory scope route observed for its workspace.
-#[derive(Debug, Clone)]
-struct ScopedSessionRoot {
-    root: LocalSessionStorageRoot,
-    route: ScopeRoute,
+    /// Runtime-only observation witness captured when this candidate was claimed
+    /// (D26). It binds the workspace scope to the authoritative control generation,
+    /// or to the proved absence of control evidence, so an OFF -> ON -> OFF sequence
+    /// during the extraction is stale even though both ends resolve to
+    /// `ScopeRoute::NotRouted`. It is never persisted.
+    observed_scope: LegacyScopeObservation,
 }
 
 /// Resolves the memory scope route of one workspace for a legacy-chain fence (D26).
 ///
-/// This is the one place in the legacy memory chain where a route is read, so the
-/// phase1 collection pass and the phase1 commit fence cannot disagree about a scope.
+/// The route and the runtime witness ([`observe_workspace_scope`]) are projected from
+/// the same single control observation, so the collection pre-filter, the claim
+/// capture and the commit fence cannot disagree about a scope; only the witness keeps
+/// the generation the route drops.
 ///
 /// A build without the workspace-intelligence host cannot read a control record, so
 /// it answers `NotRouted` for every workspace: that is the state which keeps the
@@ -106,6 +100,38 @@ pub(super) async fn resolve_workspace_scope_route(
     ScopeRoute::NotRouted
 }
 
+/// Observes the runtime-only witness one claimed legacy job is fenced by (D26).
+///
+/// Unlike [`resolve_workspace_scope_route`], this answer keeps the authoritative
+/// control generation (or the proved absence of control evidence), so a job that
+/// started in OFF at generation 1 and would commit after an ON -> OFF round trip at
+/// generation 3 is rejected. The witness is captured at the claim and re-observed at
+/// the commit and the dispatch; it is never persisted.
+///
+/// A build without the workspace-intelligence host cannot inspect control evidence.
+/// Its non-host compatibility arm keeps the legacy path and OFF bytes unchanged;
+/// that result is not proof that persisted control records are absent.
+/// Memory-producing product hosts select the host feature.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(super) async fn observe_workspace_scope(
+    paths: &PathManager,
+    workspace_id: &str,
+) -> LegacyScopeObservation {
+    crate::service::workspace_intelligence::scoped_read_io::observe_legacy_scope(
+        paths,
+        workspace_id,
+    )
+    .await
+}
+
+#[cfg(not(all(feature = "workspace-intelligence-host", feature = "agent-runtime")))]
+pub(super) async fn observe_workspace_scope(
+    _paths: &PathManager,
+    workspace_id: &str,
+) -> LegacyScopeObservation {
+    LegacyScopeObservation::no_record(workspace_id)
+}
+
 /// Drops every root whose workspace scope routed memory to the new path (D26).
 ///
 /// A blocked root is dropped before any metadata is read and before any job is
@@ -113,10 +139,14 @@ pub(super) async fn resolve_workspace_scope_route(
 /// is one warning with its stable reason code; the execution path appears in the log
 /// because the operator needs to know which directory was skipped, and it never
 /// travels into a candidate, a job key or a stored row.
+///
+/// This is a pre-filter only: the route it answers carries no generation, so the
+/// witness a claimed job is actually fenced by is captured per candidate at the
+/// claim point in [`MemoryPhase1Service::collect_candidates`].
 async fn retain_unblocked_roots(
     paths: &PathManager,
     roots: Vec<LocalSessionStorageRoot>,
-) -> Vec<ScopedSessionRoot> {
+) -> Vec<LocalSessionStorageRoot> {
     let mut kept = Vec::with_capacity(roots.len());
     for root in roots {
         let route = resolve_workspace_scope_route(paths, &root.workspace_id).await;
@@ -129,7 +159,7 @@ async fn retain_unblocked_roots(
             );
             continue;
         }
-        kept.push(ScopedSessionRoot { root, route });
+        kept.push(root);
     }
     kept
 }
@@ -317,9 +347,7 @@ impl MemoryPhase1Service {
         let mut scanned_sessions = 0usize;
         let path_manager = get_path_manager_arc();
         let session_roots = collect_local_session_storage_roots().await;
-        for ScopedSessionRoot { root, route } in
-            retain_unblocked_roots(path_manager.as_ref(), session_roots).await
-        {
+        for root in retain_unblocked_roots(path_manager.as_ref(), session_roots).await {
             debug!(
                 "Memory phase1 scanning workspace sessions: workspace_path={}, session_storage_path={}",
                 root.workspace_path.display(),
@@ -438,6 +466,25 @@ impl MemoryPhase1Service {
                     continue;
                 }
                 let session_finished_at_unix_secs = (last_finished_at / 1000) as i64;
+                // D26 observation witness. The root pre-filter above answered a
+                // generation-less route, so the witness this job is actually fenced by
+                // is captured here, at the claim point and immediately before the
+                // claim compare-and-swap. It carries the control generation (or the
+                // proved absence of control evidence) together with the workspace
+                // binding. A scope that left the legacy chain between the pre-filter
+                // and this claim is skipped before the claim, exactly like a blocked
+                // root.
+                let observed_scope =
+                    observe_workspace_scope(path_manager.as_ref(), &root.workspace_id).await;
+                if !observed_scope.permits_legacy_memory() {
+                    warn!(
+                        "Skipping memory phase1 candidate because the workspace scope blocks the legacy memory chain: session_id={}, workspace_id={}, reason={}",
+                        metadata.session_id,
+                        root.workspace_id,
+                        observed_scope.diagnostic_code()
+                    );
+                    continue;
+                }
                 let claim = self
                     .db
                     .try_claim_phase1_job(
@@ -480,8 +527,7 @@ impl MemoryPhase1Service {
                                 .to_string_lossy()
                                 .to_string(),
                             ownership_token,
-                            workspace_id: Some(root.workspace_id.clone()),
-                            observed_route: route,
+                            observed_scope,
                         });
                     }
                     outcome => {
@@ -526,9 +572,9 @@ async fn process_single_session(
         source,
         session_storage_path,
         ownership_token,
-        workspace_id,
-        observed_route,
+        observed_scope,
     } = claimed;
+    let workspace_id = observed_scope.workspace_id();
     let session_storage_path_string = session_storage_path;
     let session_storage_path = Path::new(&session_storage_path_string);
     let session_started_at = Instant::now();
@@ -687,15 +733,16 @@ async fn process_single_session(
         selected_for_phase2: 0,
         selected_for_phase2_source_updated_at: None,
     };
-    // D26 commit fence. The route was observed when this session was claimed; a
+    // D26 commit fence. The witness was captured when this session was claimed; a
     // scope that switched while the extraction ran must not receive the output, so
-    // the route is resolved once more immediately before the legacy write and the
-    // job is left as retryable evidence instead of being written. A record that
-    // cannot be read at this point is `Unavailable`, which is stale as well: a
-    // damaged control record never becomes a silent permission to write legacy
-    // output (AC-18, AC-20).
-    let current_route = resolve_legacy_commit_route(workspace_id.as_deref()).await;
-    if legacy_commit_is_stale(&observed_route, &current_route) {
+    // the scope is observed once more immediately before the legacy write and the
+    // job is left as retryable evidence instead of being written. The witness keeps
+    // the control generation, so an OFF -> ON -> OFF sequence that ends on the same
+    // route is still stale. A record that cannot be read at this point is
+    // `Unavailable`, which is stale as well: a damaged control record never becomes a
+    // silent permission to write legacy output (AC-18, AC-20).
+    let current_scope = observe_legacy_commit_scope(Some(workspace_id)).await;
+    if legacy_observation_is_stale(Some(&observed_scope), current_scope.as_ref()) {
         record_failure(
             &db,
             &source,
@@ -705,11 +752,18 @@ async fn process_single_session(
         )
         .await?;
         warn!(
-            "Memory phase1 legacy commit refused because the scope route is stale: session_id={}, workspace_id={}, observed_reason={}, current_reason={}",
+            "Memory phase1 legacy commit refused because the scope observation is stale: session_id={}, workspace_id={}, observed_reason={}, observed_generation={:?}, current_reason={}, current_generation={:?}",
             source.session_id,
-            workspace_id.as_deref().unwrap_or_default(),
-            observed_route.diagnostic_code(),
-            current_route.diagnostic_code()
+            workspace_id,
+            observed_scope.diagnostic_code(),
+            observed_scope.generation(),
+            current_scope
+                .as_ref()
+                .map(LegacyScopeObservation::diagnostic_code)
+                .unwrap_or("missing"),
+            current_scope
+                .as_ref()
+                .and_then(LegacyScopeObservation::generation)
         );
         return Ok(false);
     }
@@ -731,22 +785,20 @@ async fn load_global_config() -> GlobalConfig {
     }
 }
 
-/// Re-resolves the route a claimed legacy job would commit under (D26).
+/// Re-observes the scope a claimed legacy job would commit under (D26).
 ///
-/// Fail-closed: a job that cannot name its workspace answers `Unavailable`, which the
-/// commit fence treats as stale, because a job without a scope is not evidence that
-/// the scope is still off. The collection pass always names the workspace, so that arm
-/// is defensive rather than reachable. A build without the workspace-intelligence host
-/// resolves every workspace to `NotRouted` and therefore never contradicts the route
-/// the pass observed.
-async fn resolve_legacy_commit_route(workspace_id: Option<&str>) -> ScopeRoute {
-    let Some(workspace_id) = workspace_id else {
-        return ScopeRoute::Unavailable {
-            reason: "scope_unavailable",
-        };
-    };
+/// Fail-closed: a job that cannot name its workspace answers `None`, which the commit
+/// fence treats as stale, because a job without a scope is not evidence that the scope
+/// is still off. The collection pass always names the workspace, so that arm is
+/// defensive rather than reachable. A build without the workspace-intelligence host
+/// observes the proved absence for every workspace and therefore never contradicts the
+/// witness the pass captured.
+async fn observe_legacy_commit_scope(
+    workspace_id: Option<&str>,
+) -> Option<LegacyScopeObservation> {
+    let workspace_id = workspace_id?;
     let path_manager = get_path_manager_arc();
-    resolve_workspace_scope_route(path_manager.as_ref(), workspace_id).await
+    Some(observe_workspace_scope(path_manager.as_ref(), workspace_id).await)
 }
 
 fn current_unix_ms() -> u64 {
@@ -1520,28 +1572,38 @@ mod tests {
             1,
             "only the off root may reach the legacy collection pass"
         );
-        assert_eq!(kept[0].root.workspace_id, OFF_WORKSPACE_ID);
-        assert_eq!(
-            kept[0].route,
-            ScopeRoute::NotRouted,
-            "the off root keeps the legacy chain and carries no route generation"
-        );
+        assert_eq!(kept[0].workspace_id, OFF_WORKSPACE_ID);
         assert!(
             !kept
                 .iter()
-                .any(|scoped| scoped.root.workspace_id == ROUTED_WORKSPACE_ID),
+                .any(|root| root.workspace_id == ROUTED_WORKSPACE_ID),
             "the routed root must be dropped before any metadata scan, claim or extraction"
         );
+
+        // The pre-filter route carries no generation. The witness a claimed job keeps
+        // does: the disabled record was created at generation 1, and the routed record
+        // is rejected by the witness even at the same generation.
+        let off_observation = observe_workspace_scope(paths.as_ref(), OFF_WORKSPACE_ID).await;
+        assert!(off_observation.permits_legacy_memory());
+        assert_eq!(off_observation.diagnostic_code(), "recorded_off");
+        assert_eq!(off_observation.generation(), Some(1));
+        let routed_observation =
+            observe_workspace_scope(paths.as_ref(), ROUTED_WORKSPACE_ID).await;
+        assert!(!routed_observation.permits_legacy_memory());
+        assert_eq!(routed_observation.diagnostic_code(), "recorded_routed");
+        assert_eq!(routed_observation.generation(), Some(1));
     }
 
-    /// D26/AC-18, AC-20: the commit fence rejects a route change and a generation
-    /// change, and resolving a route writes nothing.
+    /// D26/AC-18, AC-20: the commit fence rejects a route change, a generation
+    /// change and the OFF -> ON -> OFF ABA sequence, and observing a scope writes
+    /// nothing.
     ///
-    /// The route is observed through the production resolver against the same
-    /// persisted anchor and control record a phase1 job would read. Three states are
-    /// covered: the enabled route the job observed, the explicitly disabled route
-    /// after the user switched the scope off, and the advanced generation after the
-    /// scope was enabled again.
+    /// The witness is observed through the production observer against the same
+    /// persisted anchor and control record a phase1 job would read. The states covered
+    /// are the explicitly disabled scope a job can legitimately start from, the enabled
+    /// scope the same job must not commit under, the disabled scope at a newer
+    /// generation whose route looks identical to the start, a damaged record, and a
+    /// fresh host whose absence must keep the legacy chain.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
     #[tokio::test]
     async fn memory_phase1_workspace_intelligence_legacy_commit_fence_rejects_route_and_generation_changes(
@@ -1560,68 +1622,118 @@ mod tests {
         )
         .await
         .expect("the fixture seeds one local workspace");
+
+        // The legacy job starts from an explicitly disabled scope at generation 1.
+        let off = host_fixture::disable_workspace(paths.as_ref(), WORKSPACE_ID, None)
+            .await
+            .expect("the fixture disables the scope");
+        let observed = observe_workspace_scope(paths.as_ref(), WORKSPACE_ID).await;
+        assert_eq!(observed.generation(), Some(off.generation()));
+        assert_eq!(observed.diagnostic_code(), "recorded_off");
+        assert!(observed.permits_legacy_memory());
+        assert!(
+            !legacy_observation_is_stale(Some(&observed), Some(&observed)),
+            "an unchanged off observation still commits, which is the legacy behavior this fence keeps"
+        );
+
+        // The user switches the scope on while the extraction is in flight.
         host_fixture::enable_workspace(paths.as_ref(), WORKSPACE_ID)
             .await
             .expect("the fixture enables the scope");
-
-        let observed = resolve_scope_route(paths.as_ref(), WORKSPACE_ID).await;
-        let observed_generation = match observed {
-            ScopeRoute::Routed { generation, .. } => generation,
-            other => panic!("an enabled scope must be routed, observed {other:?}"),
-        };
+        let enabled = observe_workspace_scope(paths.as_ref(), WORKSPACE_ID).await;
+        assert_eq!(enabled.diagnostic_code(), "recorded_routed");
         assert!(
-            legacy_commit_is_stale(&observed, &observed),
-            "a routed scope refuses legacy work even when the route did not move"
+            legacy_observation_is_stale(Some(&observed), Some(&enabled)),
+            "a scope that switched on since the claim is stale for the legacy commit"
+        );
+        assert!(
+            legacy_observation_is_stale(Some(&enabled), Some(&enabled)),
+            "a routed observation refuses legacy work even when it did not move"
         );
 
-        // The user switches the scope off while the extraction is in flight.
+        // The user switches the scope off again. The route is `NotRouted` on both ends,
+        // which is exactly the ABA case a route-only fence cannot see; the witness must
+        // reject it because the control generation moved.
         host_fixture::disable_workspace(paths.as_ref(), WORKSPACE_ID, None)
             .await
-            .expect("the fixture disables the scope");
-        let disabled = resolve_scope_route(paths.as_ref(), WORKSPACE_ID).await;
-        assert_eq!(disabled, ScopeRoute::NotRouted);
+            .expect("the fixture switches the scope off again");
+        let off_again = observe_workspace_scope(paths.as_ref(), WORKSPACE_ID).await;
+        assert_eq!(
+            resolve_scope_route(paths.as_ref(), WORKSPACE_ID).await,
+            ScopeRoute::NotRouted,
+            "the route alone cannot tell the first OFF from the second OFF"
+        );
+        assert_eq!(off_again.diagnostic_code(), "recorded_off");
         assert!(
-            legacy_commit_is_stale(&observed, &disabled),
-            "a route change since the claim is stale for the legacy commit"
+            off_again.generation() > observed.generation(),
+            "the OFF -> ON -> OFF sequence must advance the generation: before={:?}, after={:?}",
+            observed.generation(),
+            off_again.generation()
         );
         assert!(
-            !legacy_commit_is_stale(&disabled, &disabled),
-            "an unchanged off route still commits, which is the legacy behavior this fence keeps"
-        );
-
-        // The scope is enabled again, which advances the control generation.
-        host_fixture::enable_workspace(paths.as_ref(), WORKSPACE_ID)
-            .await
-            .expect("the fixture re-enables the scope");
-        let reenabled = resolve_scope_route(paths.as_ref(), WORKSPACE_ID).await;
-        let reenabled_generation = match reenabled {
-            ScopeRoute::Routed { generation, .. } => generation,
-            other => panic!("a re-enabled scope must be routed, observed {other:?}"),
-        };
-        assert!(
-            reenabled_generation > observed_generation,
-            "re-enabling a scope must advance the control generation: before={observed_generation}, after={reenabled_generation}"
-        );
-        assert!(
-            legacy_commit_is_stale(&observed, &reenabled),
-            "a generation change since the claim is stale for the legacy commit"
+            legacy_observation_is_stale(Some(&observed), Some(&off_again)),
+            "an OFF -> ON -> OFF sequence since the claim is stale for the legacy commit"
         );
 
-        // A host that never switched answers `NotRouted` and creates nothing: the
-        // resolver is read-only, so no control root appears on the way.
+        // A damaged record is unavailable and therefore stale: it is never a silent
+        // permission to write legacy output.
+        let record_path = std::fs::read_dir(paths.workspace_intelligence_control_dir())
+            .expect("the fixture control root exists")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|extension| extension.to_str()) == Some("json"))
+            .expect("the fixture wrote exactly one control record");
+        std::fs::write(&record_path, b"this is not a control record")
+            .expect("the fixture record is writable");
+        let damaged = observe_workspace_scope(paths.as_ref(), WORKSPACE_ID).await;
+        assert_eq!(damaged.diagnostic_code(), "corrupt_record");
+        assert!(!damaged.permits_legacy_memory());
+        assert!(
+            legacy_observation_is_stale(Some(&off_again), Some(&damaged)),
+            "a record that became unreadable is stale for the legacy commit"
+        );
+
+        // A host that never switched answers a proved absence and creates nothing: the
+        // observer is read-only, so no control root appears on the way.
         let fresh_root = tempfile::tempdir().expect("temporary root");
         let fresh_paths = host_fixture::test_path_manager(fresh_root.path());
+        host_fixture::seed_local_workspace(
+            fresh_paths.as_ref(),
+            WORKSPACE_ID,
+            &fresh_root.path().join("workspace"),
+        )
+        .await
+        .expect("the fixture seeds one local workspace");
+        let fresh = observe_workspace_scope(fresh_paths.as_ref(), WORKSPACE_ID).await;
+        assert_eq!(fresh.diagnostic_code(), "no_record");
+        assert_eq!(fresh.generation(), None);
+        assert!(fresh.permits_legacy_memory());
         assert_eq!(
             resolve_scope_route(fresh_paths.as_ref(), WORKSPACE_ID).await,
             ScopeRoute::NotRouted
         );
         assert!(
             !fresh_paths.workspace_intelligence_control_dir().exists(),
-            "resolving a route must not create a control record or its root"
+            "observing a fresh scope must not create a control record or its root"
         );
         assert!(
             !fresh_paths.workspace_intelligence_dir().exists(),
-            "resolving a route must not mint an anchor or a host root"
+            "observing a fresh scope must not mint an anchor or a host root"
+        );
+
+        // A fresh scope that switched on and back off is no longer the fresh scope:
+        // its new OFF record is a different observation and must be stale.
+        host_fixture::enable_workspace(fresh_paths.as_ref(), WORKSPACE_ID)
+            .await
+            .expect("the fixture enables the fresh scope");
+        host_fixture::disable_workspace(fresh_paths.as_ref(), WORKSPACE_ID, None)
+            .await
+            .expect("the fixture disables the fresh scope again");
+        let off_after_switching = observe_workspace_scope(fresh_paths.as_ref(), WORKSPACE_ID).await;
+        assert_eq!(off_after_switching.diagnostic_code(), "recorded_off");
+        assert!(
+            legacy_observation_is_stale(Some(&fresh), Some(&off_after_switching)),
+            "a fresh no-record scope that switched on and back off is stale for a legacy job"
         );
     }
 }

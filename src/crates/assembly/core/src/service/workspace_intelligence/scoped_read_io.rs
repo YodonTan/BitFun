@@ -33,8 +33,13 @@
 //! it always was — [`observe_local_tier`] answers `Off` for a damaged record because
 //! the permission commit point depends on that fail-closed tier — and the route keeps
 //! the fact the tier alone loses: a damaged record is `Unavailable`, not `NotRouted`,
-//! so it never lets the legacy chain run (AC-20). Resolution is read-only throughout:
-//! it writes no control record, no anchor and no cognition row.
+//! so it never lets the legacy chain run (AC-20). A host that lost its storage anchor
+//! while the authoritative control root still holds entries is `Unavailable` too,
+//! because no anchor can attribute a record that may be ON; only a vacant control root
+//! proves the fresh-install `NotRouted` case. [`observe_legacy_scope`] projects the
+//! runtime-only witness that keeps the control generation (or the proved absence) a
+//! legacy job is fenced by. Resolution is read-only throughout: it writes no control
+//! record, no anchor and no cognition row.
 //!
 //! Host tenure is not consulted in this slice: whether this process currently holds
 //! the scope's owner lease is not part of the decision, so the read is gated on the
@@ -84,12 +89,12 @@ use crate::service::workspace_intelligence::entries_contract::{
     project_for_injection, StoredEntryProjection,
 };
 use crate::service::workspace_intelligence::host::{
-    read_persisted_host_id, read_persisted_host_id_state, PersistedHostId,
+    control_directory_has_entries, read_persisted_host_id, read_persisted_host_id_state,
+    PersistedHostId, WorkspaceIntelligenceHostReason,
 };
 use crate::service::workspace_intelligence::host_binding::LOCAL_EXECUTION_DOMAIN;
 use crate::service::workspace_intelligence::mode::{
-    tier_permits_scoped_read, CapabilityDelivery, WorkspaceIntelligenceTier,
-    WorkspaceModelResolution,
+    CapabilityDelivery, WorkspaceIntelligenceTier, WorkspaceModelResolution,
 };
 use crate::service::workspace_intelligence::partition::{
     CognitionError, WorkspaceIntelligenceCognition,
@@ -98,7 +103,8 @@ use crate::service::workspace_intelligence::scope::{
     HostExecutionDomainKey, WorkspaceControlScope,
 };
 use crate::service::workspace_intelligence::scoped_read::{
-    ScopedMemoryEntry, ScopedMemoryReadContext, ScopedReadDiagnostic, ScopeRoute,
+    LegacyControlEvidence, LegacyScopeObservation, ScopedMemoryEntry, ScopedMemoryReadContext,
+    ScopedReadDiagnostic, ScopeRoute,
 };
 
 /// Why a local tier could not be observed. Stable codes, no path, no id.
@@ -197,15 +203,93 @@ async fn observe_scope_control(
         .map_err(|_| ScopedTierRefusal::ControlUnavailable)
 }
 
+/// Observes the authoritative control evidence one legacy memory job is fenced by
+/// (D26).
+///
+/// This is the same single observation [`resolve_scope_route`] is derived from, with
+/// one addition: when this host has no persisted storage anchor, the authoritative
+/// control root is probed before the absence is read as a fresh scope. The probe is
+/// the host owner's own bounded existence check — at most one directory entry, nothing
+/// opened, parsed or inferred from a file name, and an unreadable directory counts as
+/// not vacant — so:
+///
+/// - a missing anchor beside a vacant control root is
+///   [`LegacyControlEvidence::NoRecord`], which is the fresh-install compatibility
+///   case (D3);
+/// - a missing anchor beside any control entry cannot be attributed to a workspace
+///   without the host identity the anchor owns, so it is
+///   [`LegacyControlEvidence::Unavailable`] with the host owner's own
+///   `anchor_missing_with_records` code. A record that may be an ON record is never
+///   read as a fresh OFF, and the legacy chain does not resume for that host;
+/// - a damaged anchor, an unusable host key or scope and a control handle that
+///   refuses its own scope stay unavailable with their own stable codes.
+///
+/// Read-only: nothing is minted, reset, repaired, rewritten or scanned beyond that one
+/// directory entry. The probe never opens a record, so a damaged record beside a
+/// missing anchor is reported by the same bounded fact and its bytes stay untouched.
+async fn observe_legacy_control_evidence(
+    paths: &PathManager,
+    workspace_id: &str,
+) -> LegacyControlEvidence {
+    match observe_scope_control(paths, workspace_id).await {
+        Ok(observation) => match observation.authority {
+            ControlAuthority::NotObserved => LegacyControlEvidence::NoRecord,
+            // The generation travels even when the tier is `Off`, which is the fact a
+            // `ScopeRoute::NotRouted` answer loses.
+            ControlAuthority::Observed { generation, .. } => LegacyControlEvidence::Recorded {
+                generation,
+                tier: observation.mode.tier,
+            },
+            ControlAuthority::Unavailable { fault } => LegacyControlEvidence::Unavailable {
+                reason: fault.code(),
+            },
+        },
+        Err(ScopedTierRefusal::AnchorAbsent) => {
+            if control_directory_has_entries(paths) {
+                LegacyControlEvidence::Unavailable {
+                    reason: WorkspaceIntelligenceHostReason::AnchorMissingWithRecords.code(),
+                }
+            } else {
+                LegacyControlEvidence::NoRecord
+            }
+        }
+        Err(refusal) => LegacyControlEvidence::Unavailable {
+            reason: refusal.as_str(),
+        },
+    }
+}
+
+/// Observes the legacy memory scope of one workspace as the runtime-only witness a
+/// claimed job carries into its phase 1 commit and its phase 2 dispatch (D26).
+///
+/// Unlike [`resolve_scope_route`], this answer keeps the observed control generation
+/// (or the proved absence of control evidence), so an OFF -> ON -> OFF sequence during
+/// a legacy job is detectable. The runtime witness is never persisted.
+pub(crate) async fn observe_legacy_scope(
+    paths: &PathManager,
+    workspace_id: &str,
+) -> LegacyScopeObservation {
+    LegacyScopeObservation::new(
+        workspace_id,
+        observe_legacy_control_evidence(paths, workspace_id).await,
+    )
+}
+
 /// Resolves which memory circuit owns one workspace scope (D26).
 ///
 /// This is the route the memory paths consume, and it is answered from the same
-/// single observation the tier projection uses, so no two callers can disagree about
-/// a scope. Read-only: it writes no control record, no anchor and no cognition row,
-/// and it never repairs or deletes a record it cannot decode.
+/// single observation [`observe_legacy_scope`] and the tier projection use, so no two
+/// callers can disagree about a scope. Read-only: it writes no control record, no
+/// anchor and no cognition row, and it never repairs or deletes a record it cannot
+/// decode.
 ///
-/// - No storage anchor is [`ScopeRoute::NotRouted`]: a host that never minted one
-///   cannot have switched a scope, so a fresh install stays on the legacy chain (D3).
+/// - No storage anchor beside a vacant control root is [`ScopeRoute::NotRouted`]: a
+///   host that never minted one cannot have switched a scope, so a fresh install stays
+///   on the legacy chain (D3).
+/// - No storage anchor beside control entries is [`ScopeRoute::Unavailable`] with the
+///   host owner's `anchor_missing_with_records` code. The anchor is the only identity
+///   that attributes a record to a workspace, so a record that may be ON must not be
+///   disguised as a fresh OFF (AC-20).
 /// - A damaged anchor, an unusable host key, an unusable workspace id and a control
 ///   handle that refuses its own scope are [`ScopeRoute::Unavailable`] with their own
 ///   stable reason code. Each one is a control surface that exists but cannot be
@@ -224,43 +308,15 @@ async fn observe_scope_control(
 /// every workspace that never switched; an `Unavailable` outcome logs one debug line
 /// with the reason code and the workspace id, and never a path.
 pub(crate) async fn resolve_scope_route(paths: &PathManager, workspace_id: &str) -> ScopeRoute {
-    let observation = match observe_scope_control(paths, workspace_id).await {
-        Ok(observation) => observation,
-        // A host with no anchor has no scope to have switched, so it is not an
-        // unavailable control surface: the legacy chain stays authoritative (D3).
-        Err(ScopedTierRefusal::AnchorAbsent) => return ScopeRoute::NotRouted,
-        Err(refusal) => {
-            let reason = refusal.as_str();
-            debug!(
-                "Workspace intelligence scope route unavailable: workspace_id={} reason={}",
-                workspace_id, reason
-            );
-            return ScopeRoute::Unavailable { reason };
-        }
-    };
-
-    let authority = observation.authority;
-    let tier = observation.mode.tier;
-    match authority {
-        ControlAuthority::NotObserved => ScopeRoute::NotRouted,
-        ControlAuthority::Observed { generation, .. } => {
-            if tier_permits_scoped_read(tier) {
-                ScopeRoute::Routed { tier, generation }
-            } else {
-                // The record was read and it disables the scope: an explicit off,
-                // which keeps the legacy chain authoritative.
-                ScopeRoute::NotRouted
-            }
-        }
-        ControlAuthority::Unavailable { fault } => {
-            let reason = fault.code();
-            debug!(
-                "Workspace intelligence scope route unavailable: workspace_id={} reason={}",
-                workspace_id, reason
-            );
-            ScopeRoute::Unavailable { reason }
-        }
+    let route =
+        ScopeRoute::from_evidence(observe_legacy_control_evidence(paths, workspace_id).await);
+    if let ScopeRoute::Unavailable { reason } = route {
+        debug!(
+            "Workspace intelligence scope route unavailable: workspace_id={} reason={}",
+            workspace_id, reason
+        );
     }
+    route
 }
 
 /// Resolves the scoped read decision of one workspace.
@@ -510,6 +566,20 @@ mod tests {
             .map(|entry| entry.path())
             .find(|path| path.to_string_lossy().ends_with(".json"))
             .expect("the fixture wrote exactly one control record")
+    }
+
+    /// Every entry name of the fixture control root, sorted.
+    ///
+    /// The store leaves its cross-process `.json.lock` sidecar behind, so a byte
+    /// comparison must cover the whole entry set instead of assuming one file.
+    fn control_root_entries(paths: &PathManager) -> Vec<String> {
+        let mut names = std::fs::read_dir(paths.workspace_intelligence_control_dir())
+            .expect("the fixture control root exists")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
     }
 
     #[tokio::test]
@@ -765,6 +835,181 @@ mod tests {
             ScopeRoute::NotRouted
         );
         assert!(!paths.workspace_intelligence_dir().exists());
+    }
+
+    /// AC-20/D26: a missing anchor beside a control record is never a fresh OFF.
+    ///
+    /// The anchor is the only identity that attributes a control record to a
+    /// workspace, so once it is gone the record cannot be read as this scope's. The
+    /// route must be unavailable — with the host owner's own bounded-probe code — and
+    /// the record's bytes must stay untouched. The probe reads at most one directory
+    /// entry; it opens no record and mints nothing.
+    #[tokio::test]
+    async fn workspace_intelligence_missing_anchor_beside_control_records_is_unavailable() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let host_id = mint_anchor(&paths).await;
+        write_enabled_control_record(&paths, &host_id).await;
+        let record_path = control_record_path(&paths);
+        let stored = std::fs::read(&record_path).expect("the fixture record is readable");
+        let entries_before = control_root_entries(&paths);
+        let anchor_path = paths
+            .workspace_intelligence_dir()
+            .join(HOST_ANCHOR_FILE_NAME);
+        std::fs::remove_file(&anchor_path).expect("the fixture anchor is removable");
+
+        assert_eq!(
+            resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await,
+            ScopeRoute::Unavailable {
+                reason: "anchor_missing_with_records"
+            },
+            "an ON record must not be read as a fresh off scope just because the anchor is gone"
+        );
+        let observation = observe_legacy_scope(&paths, FIXTURE_WORKSPACE_ID).await;
+        assert!(
+            !observation.permits_legacy_memory(),
+            "an unattributable control record never permits the legacy chain: {observation:?}"
+        );
+        assert_eq!(observation.generation(), None);
+        assert_eq!(
+            std::fs::read(&record_path).expect("the fixture record is readable"),
+            stored,
+            "resolving the route must not rewrite the record"
+        );
+        assert!(
+            !anchor_path.exists(),
+            "a route observation must not mint a replacement anchor"
+        );
+        assert_eq!(
+            control_root_entries(&paths),
+            entries_before,
+            "the bounded probe leaves the control root exactly as it was"
+        );
+    }
+
+    /// The same fail-closed answer covers an explicitly disabled record and a damaged
+    /// one: without the anchor neither can be attributed to this workspace, so neither
+    /// proves a fresh scope.
+    #[tokio::test]
+    async fn workspace_intelligence_missing_anchor_beside_any_control_entry_is_unavailable() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let host_id = mint_anchor(&paths).await;
+        write_control_record(&paths, &host_id, false).await;
+        let record_path = control_record_path(&paths);
+        let anchor_path = paths
+            .workspace_intelligence_dir()
+            .join(HOST_ANCHOR_FILE_NAME);
+        std::fs::remove_file(&anchor_path).expect("the fixture anchor is removable");
+
+        assert_eq!(
+            resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await,
+            ScopeRoute::Unavailable {
+                reason: "anchor_missing_with_records"
+            },
+            "an unattributable OFF record is still control evidence, not a fresh scope"
+        );
+
+        let damaged = b"this is not a control record";
+        std::fs::write(&record_path, damaged).expect("the fixture record is writable");
+        assert_eq!(
+            resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await,
+            ScopeRoute::Unavailable {
+                reason: "anchor_missing_with_records"
+            },
+            "the bounded probe reports the same fact without opening the damaged record"
+        );
+        assert_eq!(
+            std::fs::read(&record_path).expect("the fixture record is readable"),
+            damaged,
+            "the probe must not repair or rewrite the record"
+        );
+    }
+
+    /// D26: the observation witness keeps the OFF generation the route drops, so an
+    /// OFF -> ON -> OFF sequence is visible even though both ends are `NotRouted`.
+    #[tokio::test]
+    async fn workspace_intelligence_legacy_scope_observation_keeps_the_off_generation() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let host_id = mint_anchor(&paths).await;
+        write_control_record(&paths, &host_id, false).await;
+        let off_generation_1 = observe_legacy_scope(&paths, FIXTURE_WORKSPACE_ID).await;
+
+        let scope = WorkspaceControlScope::new(&host_key(&host_id), FIXTURE_WORKSPACE_ID)
+            .expect("the fixture scope is valid");
+        let store = WorkspaceIntelligenceStore::new(
+            paths.workspace_intelligence_control_dir(),
+            vec![CONTROL_SCHEMA_VERSION],
+        );
+        store
+            .update(
+                &scope.as_str(),
+                ControlGenerationExpectation::Exactly(1),
+                WorkspaceIntelligenceControlPatch {
+                    enabled: ControlFieldUpdate::Set(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the fixture switches the scope on");
+        store
+            .update(
+                &scope.as_str(),
+                ControlGenerationExpectation::Exactly(2),
+                WorkspaceIntelligenceControlPatch {
+                    enabled: ControlFieldUpdate::Set(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the fixture switches the scope off again");
+
+        let off_generation_3 = observe_legacy_scope(&paths, FIXTURE_WORKSPACE_ID).await;
+
+        assert!(off_generation_1.permits_legacy_memory());
+        assert!(off_generation_3.permits_legacy_memory());
+        assert_eq!(off_generation_1.diagnostic_code(), "recorded_off");
+        assert_eq!(off_generation_1.generation(), Some(1));
+        assert_eq!(
+            off_generation_3.generation(),
+            Some(3),
+            "the OFF -> ON -> OFF sequence must leave a newer control generation"
+        );
+        assert_eq!(
+            resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await,
+            ScopeRoute::NotRouted,
+            "the route alone cannot show the difference, which is why the witness exists"
+        );
+        assert!(
+            crate::service::workspace_intelligence::scoped_read::legacy_observation_is_stale(
+                Some(&off_generation_1),
+                Some(&off_generation_3)
+            ),
+            "the witness must reject the stale legacy job across the ABA sequence"
+        );
+    }
+
+    /// A fresh host with no anchor and no control entry observes a proved absence, and
+    /// an enabled record observes its generation and never permits legacy work.
+    #[tokio::test]
+    async fn workspace_intelligence_legacy_scope_observation_distinguishes_absence_and_routing() {
+        let fresh_root = tempfile::tempdir().expect("temporary root");
+        let fresh_paths = fixture_paths(fresh_root.path());
+        let fresh = observe_legacy_scope(&fresh_paths, FIXTURE_WORKSPACE_ID).await;
+        assert_eq!(fresh.diagnostic_code(), "no_record");
+        assert_eq!(fresh.generation(), None);
+        assert!(fresh.permits_legacy_memory());
+        assert!(!fresh_paths.workspace_intelligence_dir().exists());
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let host_id = mint_anchor(&paths).await;
+        write_enabled_control_record(&paths, &host_id).await;
+        let routed = observe_legacy_scope(&paths, FIXTURE_WORKSPACE_ID).await;
+        assert_eq!(routed.diagnostic_code(), "recorded_routed");
+        assert_eq!(routed.generation(), Some(1));
+        assert!(!routed.permits_legacy_memory());
     }
 
     /// A damaged anchor is a control surface that exists but cannot be decided, which

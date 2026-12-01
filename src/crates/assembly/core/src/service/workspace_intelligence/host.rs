@@ -742,9 +742,7 @@ mod compiled {
         WorkspaceIntelligenceHostSurface, DRAIN_BUDGET,
     };
 
-    use self::support::{
-        anchor_error_code, anchor_root, control_directory_has_entries, redacted_marker,
-    };
+    use self::support::{anchor_error_code, anchor_root, redacted_marker};
     use self::tenure::{HostCore, Tenancy};
 
     pub(crate) use self::initial_enable::{InitialEnableRefusal, ScopeDisableOutcome};
@@ -753,7 +751,8 @@ mod compiled {
     #[cfg(test)]
     pub(super) use self::initial_enable::{InitialEnableAdmission, InitialEnableControl};
     pub(crate) use self::support::{
-        read_persisted_host_id, read_persisted_host_id_state, PersistedHostId,
+        control_directory_has_entries, read_persisted_host_id, read_persisted_host_id_state,
+        PersistedHostId,
     };
     pub(crate) use self::tenure::WorkspaceCatalogSource;
     #[cfg(test)]
@@ -1013,6 +1012,11 @@ pub(crate) use compiled::read_persisted_host_id;
 #[allow(unused_imports)] // Consumed by `scoped_read_io` and the permission gate.
 #[cfg(feature = "workspace-intelligence-host")]
 pub(crate) use compiled::{read_persisted_host_id_state, PersistedHostId};
+/// Bounded existence probe of the authoritative control root, reused by the scope
+/// route so a missing anchor beside control evidence is never read as a fresh scope.
+#[allow(unused_imports)] // Consumed by `scoped_read_io`, which also requires `agent-runtime`.
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) use compiled::control_directory_has_entries;
 /// One app-facing OFF mutation's outcome. It carries stable codes and generations
 /// only, so a caller can render or log it without any path, scope or payload.
 #[cfg(feature = "workspace-intelligence-host")]

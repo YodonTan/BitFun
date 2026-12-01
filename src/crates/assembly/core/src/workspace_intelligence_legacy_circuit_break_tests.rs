@@ -38,8 +38,11 @@
 //!   The commit and dispatch wiring is P3's
 //!   `memory_phase1_workspace_intelligence_legacy_commit_fence_rejects_route_and_generation_changes`
 //!   and `memory_phase2_workspace_intelligence_dispatch_fence_refuses_a_scope_that_switched`;
-//!   the pure predicate is P1's
-//!   `workspace_intelligence_legacy_commit_fence_only_accepts_an_unchanged_not_routed_route`.
+//!   the pure witness predicate is P1's
+//!   `workspace_intelligence_legacy_observation_fence_rejects_an_off_on_off_sequence`.
+//!   The acceptance case below also covers the OFF -> ON -> OFF ABA sequence and a
+//!   fresh no-record scope that switched on and back off, which a route-only predicate
+//!   cannot distinguish.
 //! - **AC-19** (mixed ON/OFF job): partial. The candidate-stage exclusion and the
 //!   all-excluded stale rejection are proven by P3's inline test
 //!   `memory_phase2_workspace_intelligence_partition_excludes_blocked_and_keeps_unmapped`,
@@ -97,14 +100,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use openbitfun_services_core::workspace_intelligence_host_anchor::HOST_ANCHOR_FILE_NAME;
+
 use crate::agentic::agents::{PromptBuilder, PromptBuilderContext, UserContextPolicy};
 use crate::infrastructure::PathManager;
 use crate::service::workspace_intelligence::host_fixture::{
     disable_workspace, enable_workspace, seed_local_workspace, test_path_manager,
 };
 use crate::service::workspace_intelligence::mode::WorkspaceIntelligenceTier;
-use crate::service::workspace_intelligence::scoped_read::{legacy_commit_is_stale, ScopeRoute};
-use crate::service::workspace_intelligence::scoped_read_io::resolve_scope_route;
+use crate::service::workspace_intelligence::scoped_read::{
+    legacy_observation_is_stale, ScopeRoute,
+};
+use crate::service::workspace_intelligence::scoped_read_io::{
+    observe_legacy_scope, resolve_scope_route,
+};
 
 /// Summary sentinel that only the legacy memory root carries.
 const LEGACY_SUMMARY_SENTINEL: &str = "LEGACY_SUMMARY_SENTINEL";
@@ -168,21 +177,31 @@ impl CircuitFixture {
             .expect("the fixture seeds one local workspace");
     }
 
-    async fn enable(&self, workspace_id: &str) {
+    async fn enable(&self, workspace_id: &str) -> u64 {
         enable_workspace(self.paths(), workspace_id)
             .await
-            .expect("the fixture enables the scope");
+            .expect("the fixture enables the scope")
+            .generation()
     }
 
-    async fn disable(&self, workspace_id: &str, model_ref: Option<&str>) {
+    async fn disable(&self, workspace_id: &str, model_ref: Option<&str>) -> u64 {
         disable_workspace(self.paths(), workspace_id, model_ref)
             .await
-            .expect("the fixture disables the scope");
+            .expect("the fixture disables the scope")
+            .generation()
     }
 
     /// Resolves one scope route through the production resolver.
     async fn route(&self, workspace_id: &str) -> ScopeRoute {
         resolve_scope_route(self.paths(), workspace_id).await
+    }
+
+    /// Observes the runtime witness one legacy job would carry from this state.
+    async fn observation(
+        &self,
+        workspace_id: &str,
+    ) -> crate::service::workspace_intelligence::scoped_read::LegacyScopeObservation {
+        observe_legacy_scope(self.paths(), workspace_id).await
     }
 }
 
@@ -275,14 +294,6 @@ fn rules_and_memory_policy() -> UserContextPolicy {
 fn routed_tier(route: ScopeRoute) -> WorkspaceIntelligenceTier {
     match route {
         ScopeRoute::Routed { tier, .. } => tier,
-        other => panic!("the fixture scope must be routed, observed {other:?}"),
-    }
-}
-
-/// The generation of a routed scope, with a clear failure when the scope is not routed.
-fn routed_generation(route: ScopeRoute) -> u64 {
-    match route {
-        ScopeRoute::Routed { generation, .. } => generation,
         other => panic!("the fixture scope must be routed, observed {other:?}"),
     }
 }
@@ -571,50 +582,84 @@ async fn workspace_intelligence_a_damaged_control_record_is_unavailable_and_inje
 
 /// AC-18: a scope that switches before the commit makes the in-flight legacy result stale.
 ///
-/// The route is observed through the production resolver, the user then disables the scope,
-/// and the fence rejects the observed result against the new route. Enabling the scope again
-/// advances the control generation, which is stale for the same observed result as well.
-/// The commit and dispatch wiring that calls this predicate is P3's, cited in the map above.
+/// The witness is observed through the production observer, the user then switches the
+/// scope on, and the fence rejects the observed result against the new observation.
+/// The same fence must also reject an OFF -> ON -> OFF sequence: both ends resolve to
+/// `NotRouted`, so only the control generation the witness keeps can show that the
+/// legacy chain was left and re-entered while the job ran. A fresh scope that switched
+/// on and back off is stale for the same reason. The commit and dispatch wiring that
+/// calls this predicate is P3's, cited in the map above.
 #[tokio::test]
 async fn workspace_intelligence_a_scope_that_switches_before_commit_makes_the_legacy_result_stale() {
     const WORKSPACE_ID: &str = "workspace-wi-d26-commit-fence";
 
     let fixture = CircuitFixture::new();
     fixture.seed(WORKSPACE_ID).await;
-    fixture.enable(WORKSPACE_ID).await;
-
-    let observed = fixture.route(WORKSPACE_ID).await;
-    let observed_generation = routed_generation(observed);
+    let off_generation = fixture.disable(WORKSPACE_ID, None).await;
+    let observed = fixture.observation(WORKSPACE_ID).await;
+    assert_eq!(observed.generation(), Some(off_generation));
+    assert_eq!(observed.diagnostic_code(), "recorded_off");
     assert!(
-        legacy_commit_is_stale(&observed, &observed),
-        "a routed scope refuses legacy work even when the route did not move"
+        !legacy_observation_is_stale(Some(&observed), Some(&observed)),
+        "an unchanged off observation still commits, which is the behavior this fence keeps"
     );
 
-    fixture.disable(WORKSPACE_ID, None).await;
-    let disabled = fixture.route(WORKSPACE_ID).await;
+    let on_generation = fixture.enable(WORKSPACE_ID).await;
+    let enabled = fixture.observation(WORKSPACE_ID).await;
     assert_eq!(
-        disabled,
-        ScopeRoute::NotRouted,
-        "an explicitly disabled scope is not routed"
+        fixture.route(WORKSPACE_ID).await,
+        ScopeRoute::Routed {
+            tier: WorkspaceIntelligenceTier::Baseline,
+            generation: on_generation,
+        },
+        "an enabled record without a workspace model reference is routed at baseline"
     );
     assert!(
-        legacy_commit_is_stale(&observed, &disabled),
-        "a route change since the claim is stale for the legacy commit"
+        legacy_observation_is_stale(Some(&observed), Some(&enabled)),
+        "a scope that switched on since the claim is stale for the legacy commit"
     );
     assert!(
-        !legacy_commit_is_stale(&disabled, &disabled),
-        "an unchanged off route still commits legacy work, which is the behavior this fence keeps"
+        legacy_observation_is_stale(Some(&enabled), Some(&enabled)),
+        "a routed observation refuses legacy work even when it did not move"
     );
 
-    fixture.enable(WORKSPACE_ID).await;
-    let reenabled = fixture.route(WORKSPACE_ID).await;
+    // OFF -> ON -> OFF: the route is `NotRouted` on both ends, so this is exactly the
+    // ABA case a route-only fence cannot see.
+    let off_again_generation = fixture.disable(WORKSPACE_ID, None).await;
+    let off_again = fixture.observation(WORKSPACE_ID).await;
+    assert_eq!(
+        fixture.route(WORKSPACE_ID).await,
+        ScopeRoute::NotRouted,
+        "the route alone cannot tell the first OFF from the second OFF"
+    );
+    assert_eq!(off_again.diagnostic_code(), "recorded_off");
     assert!(
-        routed_generation(reenabled) > observed_generation,
-        "enabling the scope again must advance the control generation: before={observed_generation}"
+        off_again_generation > off_generation,
+        "the OFF -> ON -> OFF sequence must advance the control generation: before={off_generation}, after={off_again_generation}"
     );
     assert!(
-        legacy_commit_is_stale(&observed, &reenabled),
-        "a generation change since the claim is stale for the legacy commit"
+        legacy_observation_is_stale(Some(&observed), Some(&off_again)),
+        "a generation change since the claim is stale even when the route returns to off"
+    );
+
+    // A fresh host with no control evidence: the absence itself is the observation, and
+    // a scope that switched on and back off is no longer that absence.
+    let fresh = CircuitFixture::new();
+    fresh.seed(WORKSPACE_ID).await;
+    let fresh_observed = fresh.observation(WORKSPACE_ID).await;
+    assert_eq!(fresh_observed.diagnostic_code(), "no_record");
+    assert_eq!(fresh_observed.generation(), None);
+    assert!(
+        !legacy_observation_is_stale(Some(&fresh_observed), Some(&fresh_observed)),
+        "a genuinely fresh scope keeps the legacy chain"
+    );
+    fresh.enable(WORKSPACE_ID).await;
+    fresh.disable(WORKSPACE_ID, None).await;
+    let fresh_after_switching = fresh.observation(WORKSPACE_ID).await;
+    assert_eq!(fresh_after_switching.diagnostic_code(), "recorded_off");
+    assert!(
+        legacy_observation_is_stale(Some(&fresh_observed), Some(&fresh_after_switching)),
+        "a fresh no-record scope that switched on and back off is stale for a legacy job"
     );
 }
 
@@ -883,5 +928,120 @@ async fn workspace_intelligence_a_routed_sibling_never_changes_an_off_sibling_ro
         control_records(fixture.paths()),
         records_before,
         "the routed sibling must not change any sibling control record"
+    );
+}
+
+/// AC-20/D26: a missing anchor beside a control record never resumes the legacy chain.
+///
+/// Once the storage anchor is gone, no control record can be attributed to a
+/// workspace, so a record that may be ON must not be read as a fresh OFF. The route is
+/// `Unavailable` with the host owner's own bounded-probe code, the legacy summary stays
+/// out of the prompt, every record keeps its bytes and no anchor is re-minted. A
+/// second fixture with no anchor and no control entry proves the compatibility half:
+/// a genuinely fresh host still resolves `NotRouted` and still injects the legacy
+/// summary, so the fail-closed answer is not a global stop for every unanchored host.
+#[tokio::test]
+async fn workspace_intelligence_a_missing_anchor_beside_control_records_is_unavailable_and_injects_no_legacy_memory(
+) {
+    const WORKSPACE_ID: &str = "workspace-wi-d26-anchor-gone";
+
+    let fixture = CircuitFixture::new();
+    fixture.seed(WORKSPACE_ID).await;
+    fixture.enable(WORKSPACE_ID).await;
+    let records_before = control_records(fixture.paths());
+    let anchor_path = fixture
+        .paths()
+        .workspace_intelligence_dir()
+        .join(HOST_ANCHOR_FILE_NAME);
+    std::fs::remove_file(&anchor_path).expect("the fixture anchor is removable");
+
+    let route = fixture.route(WORKSPACE_ID).await;
+    assert_eq!(
+        route,
+        ScopeRoute::Unavailable {
+            reason: "anchor_missing_with_records"
+        },
+        "a missing anchor beside a control record is never a fresh off scope"
+    );
+    assert!(
+        route.blocks_legacy_chain(),
+        "an unattributable control record closes the legacy chain as well"
+    );
+
+    let memory_root = fixture.memory_root();
+    write_legacy_memory_root(
+        &memory_root,
+        LEGACY_SUMMARY_SENTINEL,
+        LEGACY_REGISTRY_SENTINEL,
+    );
+    let reminder = PromptBuilder::new(prompt_context(
+        &fixture.workspace_root(WORKSPACE_ID),
+        WORKSPACE_ID,
+        route,
+        &memory_root,
+        &fixture.paths,
+    ))
+    .build_user_context_reminder(&memory_policy())
+    .await
+    .expect("the workspace context section still produces a reminder");
+    assert!(
+        !reminder.contains("## Memory"),
+        "an unattributable scope injects no memory section: {reminder}"
+    );
+    assert!(
+        !reminder.contains(LEGACY_SUMMARY_SENTINEL),
+        "an unattributable scope never falls back to the legacy summary: {reminder}"
+    );
+    assert!(
+        !reminder.contains(LEGACY_READ_PATH_MARKER),
+        "an unattributable scope injects none of the legacy read-path text: {reminder}"
+    );
+    assert!(
+        !reminder.contains(&memory_root.display().to_string()),
+        "an unattributable scope never names the legacy memory root: {reminder}"
+    );
+
+    assert_eq!(
+        control_records(fixture.paths()),
+        records_before,
+        "the bounded probe must leave every control record byte-identical"
+    );
+    assert!(
+        !anchor_path.exists(),
+        "observing the route must not mint a replacement anchor"
+    );
+
+    // The fresh sibling keeps the legacy chain: absence of both the anchor and every
+    // control entry is the proved-fresh case, not an unavailable control surface.
+    let fresh = CircuitFixture::new();
+    fresh.seed(WORKSPACE_ID).await;
+    assert_eq!(
+        fresh.route(WORKSPACE_ID).await,
+        ScopeRoute::NotRouted,
+        "a host with no anchor and no control entry keeps the legacy chain"
+    );
+    let fresh_memory_root = fresh.memory_root();
+    write_legacy_memory_root(
+        &fresh_memory_root,
+        LEGACY_SUMMARY_SENTINEL,
+        LEGACY_REGISTRY_SENTINEL,
+    );
+    let fresh_reminder = PromptBuilder::new(prompt_context(
+        &fresh.workspace_root(WORKSPACE_ID),
+        WORKSPACE_ID,
+        ScopeRoute::NotRouted,
+        &fresh_memory_root,
+        &fresh.paths,
+    ))
+    .build_user_context_reminder(&memory_policy())
+    .await
+    .expect("the legacy memory section must produce a reminder");
+    assert!(
+        fresh_reminder.contains(LEGACY_SUMMARY_SENTINEL),
+        "a genuinely fresh host still injects the legacy summary: {fresh_reminder}"
+    );
+    assert!(
+        !fresh.paths().workspace_intelligence_control_dir().exists(),
+        "resolving a fresh route must not create a control record or its root"
     );
 }

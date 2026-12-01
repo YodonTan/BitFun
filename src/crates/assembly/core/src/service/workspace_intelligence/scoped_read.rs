@@ -6,12 +6,13 @@
 //!
 //! # What this module is
 //!
-//! It owns six facts and no behavior beyond them: whether a tier permits the
+//! It owns seven facts and no behavior beyond them: whether a tier permits the
 //! read, the narrow entry shape a read would return, the typed diagnostics of a
 //! read that returned nothing, the typed reasons a record outside the reader's
-//! partition is refused, the rendering of a non-empty entry list, and the
-//! three-state scope route that decides which memory circuit owns a workspace
-//! ([`ScopeRoute`], D26).
+//! partition is refused, the rendering of a non-empty entry list, the three-state
+//! scope route that decides which memory circuit owns a workspace
+//! ([`ScopeRoute`], D26), and the runtime-only observation witness a legacy memory
+//! job is fenced by ([`LegacyScopeObservation`], D26).
 //!
 //! It performs no IO, reads no clock, writes no log line, and touches no store.
 //! The IO half lives in `scoped_read_io`, which resolves the persisted host anchor
@@ -97,7 +98,10 @@ impl ScopedMemoryReadContext {
 ///   deriving off from a missing record) or the record explicitly disables the
 ///   scope. The legacy chain stays authoritative and unchanged, which also means OFF
 ///   keeps its pre-route behavior byte for byte: this state deliberately carries no
-///   generation and no cache identity.
+///   generation and no cache identity. Because it carries no generation it is a
+///   rendering and routing answer only; a legacy job that must prove it did not run
+///   across an OFF -> ON -> OFF sequence captures [`LegacyScopeObservation`], which
+///   keeps the generation this state drops.
 /// - [`ScopeRoute::Unavailable`]: a record exists but cannot be read, or its version
 ///   cannot be decided. It is never the legacy chain and never a silent off: a
 ///   record that failed to decode must not be disguised as "off" and let the legacy
@@ -212,6 +216,184 @@ impl ScopeRoute {
             Self::NotRouted | Self::Unavailable { .. } => None,
         }
     }
+
+    /// Projects one authoritative control evidence onto the routing answer.
+    ///
+    /// This is the only mapping from evidence to route, so the route the prompt and
+    /// the memory passes consume cannot disagree with the witness a claimed legacy job
+    /// carries. A proved absent record and an explicitly off record both answer
+    /// [`Self::NotRouted`], which keeps OFF byte-identical to the pre-route build; the
+    /// generation those two cases lose is preserved by [`LegacyControlEvidence`].
+    pub(crate) fn from_evidence(evidence: LegacyControlEvidence) -> Self {
+        match evidence {
+            LegacyControlEvidence::NoRecord => Self::NotRouted,
+            LegacyControlEvidence::Recorded { tier, .. } if !tier_permits_scoped_read(tier) => {
+                Self::NotRouted
+            }
+            LegacyControlEvidence::Recorded { tier, generation } => {
+                Self::Routed { tier, generation }
+            }
+            LegacyControlEvidence::Unavailable { reason } => Self::Unavailable { reason },
+        }
+    }
+}
+
+/// Authoritative control evidence one legacy memory job was observed against (D26).
+///
+/// [`ScopeRoute`] answers which memory circuit owns a scope right now and, for a
+/// `NotRouted` scope, deliberately carries no generation so an OFF prompt-cache
+/// identity and rendering stay byte-identical to the pre-route build. That is the
+/// right value for a routing or rendering decision and the wrong value for a legacy
+/// commit fence: an explicit OFF record at generation `1` and the same record
+/// switched ON and back OFF at generation `3` both resolve to `ScopeRoute::NotRouted`,
+/// so a fence built on the route alone cannot tell an unchanged OFF scope from one
+/// that left and re-entered the legacy chain while a job was in flight (D26 ABA).
+///
+/// This value keeps the facts the route loses: the observed control generation, or
+/// the proved absence of control evidence. It is runtime-only — nothing here is
+/// persisted — and it is derived from the same single control observation the route
+/// is derived from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyControlEvidence {
+    /// No control record exists for this scope: a fresh or never-switched scope
+    /// whose legacy chain stays compatible (D3). Non-host consumers retain this
+    /// compatibility value without inspecting persisted control evidence.
+    NoRecord,
+    /// One authoritative control record was read at this generation.
+    Recorded {
+        /// Control generation the record carried.
+        generation: u64,
+        /// Tier that record derived. It is kept so a routed record can never pass
+        /// for an OFF one, even if two observations were compared only by generation.
+        tier: WorkspaceIntelligenceTier,
+    },
+    /// Control evidence exists but cannot be attributed to this scope or decoded.
+    Unavailable {
+        /// Stable reason code of the fact that made the evidence undecidable.
+        reason: &'static str,
+    },
+}
+
+impl LegacyControlEvidence {
+    /// True when this evidence leaves the legacy chain authoritative.
+    ///
+    /// Only a proved absence of control evidence and a record that derives `Off`
+    /// qualify. A routed record, an unreadable record and unattributable control
+    /// evidence never do.
+    pub(crate) fn permits_legacy_memory(self) -> bool {
+        match self {
+            Self::NoRecord => true,
+            Self::Recorded { tier, .. } => !tier_permits_scoped_read(tier),
+            Self::Unavailable { .. } => false,
+        }
+    }
+
+    /// Observed control generation, when a record was read.
+    ///
+    /// `None` means no record was observed or the control evidence was undecidable;
+    /// it never stands for generation zero.
+    pub(crate) fn generation(self) -> Option<u64> {
+        match self {
+            Self::Recorded { generation, .. } => Some(generation),
+            Self::NoRecord | Self::Unavailable { .. } => None,
+        }
+    }
+
+    /// Stable machine-readable code for logs and diagnostics.
+    ///
+    /// `"recorded_off"` and `"recorded_routed"` keep the generation facts apart in an
+    /// operator log; an unavailable evidence answers the store's or the host's own
+    /// reason code verbatim. A code never carries a path, a scope key or a record id.
+    pub(crate) fn diagnostic_code(self) -> &'static str {
+        match self {
+            Self::NoRecord => "no_record",
+            Self::Recorded { tier, .. } if tier_permits_scoped_read(tier) => "recorded_routed",
+            Self::Recorded { .. } => "recorded_off",
+            Self::Unavailable { reason } => reason,
+        }
+    }
+}
+
+/// The runtime-only observation witness one legacy memory job carries from its claim
+/// to its phase 1 commit and its phase 2 dispatch (D26).
+///
+/// It binds the evidence to the workspace scope it was observed for, so two
+/// observations of different scopes never compare equal even if they carry the same
+/// generation. It is created at the moment a legacy candidate is claimed, never
+/// persisted, and re-observed immediately before a commit or a dispatch: a missing or
+/// unreadable observation on either side is stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LegacyScopeObservation {
+    workspace_id: String,
+    evidence: LegacyControlEvidence,
+}
+
+impl LegacyScopeObservation {
+    /// Binds one evidence observation to the workspace scope it was read for.
+    pub(crate) fn new(workspace_id: &str, evidence: LegacyControlEvidence) -> Self {
+        Self {
+            workspace_id: workspace_id.to_owned(),
+            evidence,
+        }
+    }
+
+    /// The witness of a scope no control evidence exists for.
+    ///
+    /// This is what a build without the workspace-intelligence host can observe: it
+    /// has no control store, so it cannot contradict the legacy chain and answers the
+    /// same `NotRouted`-compatible fact a vacant control root answers.
+    pub(crate) fn no_record(workspace_id: &str) -> Self {
+        Self::new(workspace_id, LegacyControlEvidence::NoRecord)
+    }
+
+    /// Workspace scope this observation is bound to.
+    pub(crate) fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    /// The control evidence this observation read.
+    pub(crate) fn evidence(&self) -> LegacyControlEvidence {
+        self.evidence
+    }
+
+    /// True when this observation leaves the legacy chain authoritative.
+    pub(crate) fn permits_legacy_memory(&self) -> bool {
+        self.evidence.permits_legacy_memory()
+    }
+
+    /// Observed control generation, when a record was read.
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.evidence.generation()
+    }
+
+    /// Stable machine-readable code for logs and diagnostics.
+    pub(crate) fn diagnostic_code(&self) -> &'static str {
+        self.evidence.diagnostic_code()
+    }
+}
+
+/// True when a legacy job observed through `observed` may not commit or dispatch
+/// under `current` (D26).
+///
+/// Fail-closed three times over: both sides must carry an observation, the current
+/// one must be the same observation of the same workspace scope, and it must leave
+/// the legacy chain authoritative. Because the witness keeps the control generation,
+/// an OFF -> ON -> OFF sequence is stale even though both ends resolve to
+/// [`ScopeRoute::NotRouted`]; because it keeps the proved-absence fact, a fresh
+/// no-record scope that switches on and back off is stale as well. A routed or
+/// unavailable observation never permits a commit, even when both sides agree.
+pub(crate) fn legacy_observation_is_stale(
+    observed: Option<&LegacyScopeObservation>,
+    current: Option<&LegacyScopeObservation>,
+) -> bool {
+    match (observed, current) {
+        (Some(observed), Some(current)) => {
+            observed != current || !current.permits_legacy_memory()
+        }
+        // A job that cannot name its scope, or a re-observation that did not happen,
+        // is not evidence that the scope is still off.
+        _ => true,
+    }
 }
 
 /// True when work started under `observed` may not commit under `current` (D26).
@@ -224,6 +406,13 @@ impl ScopeRoute {
 /// both observations agree, if the agreed route is `Routed` or `Unavailable`.
 /// This compares the facts the route carries; it never re-reads a record and never
 /// invents a generation.
+///
+/// It is a route-level predicate and deliberately not the complete legacy fence: a
+/// route carries no generation, so `legacy_commit_is_stale(NotRouted, NotRouted)`
+/// cannot tell an unchanged OFF record from an OFF record that was switched ON and
+/// back OFF in between. The legacy commit and dispatch paths therefore use
+/// [`legacy_observation_is_stale`] with [`LegacyScopeObservation`]; this predicate
+/// stays as the compatible pure statement about routes.
 pub(crate) fn legacy_commit_is_stale(observed: &ScopeRoute, current: &ScopeRoute) -> bool {
     *current != *observed || !current.permits_legacy_memory()
 }
@@ -741,6 +930,170 @@ mod tests {
             legacy_commit_is_stale(&not_routed, &unavailable),
             "a record that became unreadable is stale for the legacy chain"
         );
+    }
+
+    /// The route projection and the observation witness are two views of one evidence
+    /// fact: no record and an explicit OFF record both route to the legacy chain, while
+    /// only the witness keeps the generation that separates them.
+    #[test]
+    fn workspace_intelligence_control_evidence_projects_the_route_and_keeps_the_generation() {
+        let off = LegacyControlEvidence::Recorded {
+            generation: 3,
+            tier: WorkspaceIntelligenceTier::Off,
+        };
+        let routed = LegacyControlEvidence::Recorded {
+            generation: 4,
+            tier: WorkspaceIntelligenceTier::Intelligent,
+        };
+
+        assert_eq!(ScopeRoute::from_evidence(LegacyControlEvidence::NoRecord), ScopeRoute::NotRouted);
+        assert_eq!(ScopeRoute::from_evidence(off), ScopeRoute::NotRouted);
+        assert_eq!(
+            ScopeRoute::from_evidence(routed),
+            ScopeRoute::Routed {
+                tier: WorkspaceIntelligenceTier::Intelligent,
+                generation: 4,
+            }
+        );
+        assert_eq!(
+            ScopeRoute::from_evidence(LegacyControlEvidence::Unavailable {
+                reason: "corrupt_record"
+            }),
+            ScopeRoute::Unavailable {
+                reason: "corrupt_record"
+            }
+        );
+
+        assert_eq!(LegacyControlEvidence::NoRecord.generation(), None);
+        assert_eq!(off.generation(), Some(3));
+        assert_eq!(off.diagnostic_code(), "recorded_off");
+        assert_eq!(routed.diagnostic_code(), "recorded_routed");
+        assert_eq!(
+            LegacyControlEvidence::Unavailable {
+                reason: "anchor_missing_with_records"
+            }
+            .diagnostic_code(),
+            "anchor_missing_with_records"
+        );
+    }
+
+    /// D26 ABA: the witness must reject an unchanged-looking route whose control
+    /// generation moved while the legacy job was in flight.
+    #[test]
+    fn workspace_intelligence_legacy_observation_fence_rejects_an_off_on_off_sequence() {
+        let off_generation_1 = LegacyScopeObservation::new(
+            "workspace-a",
+            LegacyControlEvidence::Recorded {
+                generation: 1,
+                tier: WorkspaceIntelligenceTier::Off,
+            },
+        );
+        let routed_generation_2 = LegacyScopeObservation::new(
+            "workspace-a",
+            LegacyControlEvidence::Recorded {
+                generation: 2,
+                tier: WorkspaceIntelligenceTier::Baseline,
+            },
+        );
+        let off_generation_3 = LegacyScopeObservation::new(
+            "workspace-a",
+            LegacyControlEvidence::Recorded {
+                generation: 3,
+                tier: WorkspaceIntelligenceTier::Off,
+            },
+        );
+
+        // Both ends resolve to the same `NotRouted` route, which is exactly why the
+        // route-level predicate cannot answer this case and the witness must.
+        assert_eq!(
+            ScopeRoute::from_evidence(off_generation_1.evidence()),
+            ScopeRoute::from_evidence(off_generation_3.evidence())
+        );
+        assert!(
+            legacy_observation_is_stale(Some(&off_generation_1), Some(&off_generation_3)),
+            "OFF at generation 1 and OFF at generation 3 are different observations"
+        );
+        assert!(
+            legacy_observation_is_stale(Some(&off_generation_1), Some(&routed_generation_2)),
+            "an ON observation is stale for a legacy commit"
+        );
+        assert!(
+            legacy_observation_is_stale(Some(&routed_generation_2), Some(&routed_generation_2)),
+            "a routed observation refuses legacy work even when it did not move"
+        );
+        assert!(
+            !legacy_observation_is_stale(Some(&off_generation_1), Some(&off_generation_1)),
+            "an unchanged OFF observation still commits, which is the compatibility case"
+        );
+    }
+
+    /// A fresh scope that switched on and back off is stale too: the witness keeps
+    /// the proved-absence fact, so the new OFF record cannot pass for the old absence.
+    #[test]
+    fn workspace_intelligence_legacy_observation_fence_rejects_a_fresh_scope_that_switched_twice() {
+        let fresh = LegacyScopeObservation::no_record("workspace-a");
+        let off_after_switching = LegacyScopeObservation::new(
+            "workspace-a",
+            LegacyControlEvidence::Recorded {
+                generation: 2,
+                tier: WorkspaceIntelligenceTier::Off,
+            },
+        );
+
+        assert!(fresh.permits_legacy_memory());
+        assert_eq!(fresh.diagnostic_code(), "no_record");
+        assert!(
+            legacy_observation_is_stale(Some(&fresh), Some(&off_after_switching)),
+            "a fresh scope that switched on and back off is no longer the fresh scope"
+        );
+        assert!(!legacy_observation_is_stale(Some(&fresh), Some(&fresh)));
+    }
+
+    /// The fence is fail-closed for undecidable evidence, mismatched scopes and
+    /// missing observations, and never accepts a routed or unavailable observation.
+    #[test]
+    fn workspace_intelligence_legacy_observation_fence_is_fail_closed() {
+        let off = LegacyScopeObservation::new(
+            "workspace-a",
+            LegacyControlEvidence::Recorded {
+                generation: 7,
+                tier: WorkspaceIntelligenceTier::Off,
+            },
+        );
+        let other_workspace = LegacyScopeObservation::new(
+            "workspace-b",
+            LegacyControlEvidence::Recorded {
+                generation: 7,
+                tier: WorkspaceIntelligenceTier::Off,
+            },
+        );
+        let routed = LegacyScopeObservation::new(
+            "workspace-a",
+            LegacyControlEvidence::Recorded {
+                generation: 7,
+                tier: WorkspaceIntelligenceTier::Intelligent,
+            },
+        );
+        let unavailable = LegacyScopeObservation::new(
+            "workspace-a",
+            LegacyControlEvidence::Unavailable {
+                reason: "corrupt_record",
+            },
+        );
+
+        assert!(
+            legacy_observation_is_stale(Some(&off), Some(&other_workspace)),
+            "a witness is bound to the scope it was observed for"
+        );
+        assert!(legacy_observation_is_stale(None, Some(&off)));
+        assert!(legacy_observation_is_stale(Some(&off), None));
+        assert!(legacy_observation_is_stale(None, None));
+        for observation in [&routed, &unavailable] {
+            assert!(
+                legacy_observation_is_stale(Some(observation), Some(observation)),
+                "only evidence that leaves the legacy chain authoritative may commit: {observation:?}"
+            );
+        }
     }
 
     /// Only a routed scope yields a read context, and it carries the routed tier.

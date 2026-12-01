@@ -524,7 +524,12 @@ pub(super) fn anchor_root(paths: &PathManager) -> PathBuf {
 ///
 /// At most one entry is taken, nothing is opened, parsed or inferred from a
 /// file name, and an unreadable directory fails closed as "not empty".
-pub(super) fn control_directory_has_entries(paths: &PathManager) -> bool {
+///
+/// The scope route reuses this probe so a missing anchor beside control entries is
+/// never read as a fresh scope. It is the host owner's one bounded answer to "does
+/// the authoritative control root hold anything", and widening it here keeps a
+/// second probe from being written next to it.
+pub(crate) fn control_directory_has_entries(paths: &PathManager) -> bool {
     let root = paths.workspace_intelligence_control_dir();
     match std::fs::read_dir(&root) {
         Ok(mut entries) => entries.next().is_some(),
