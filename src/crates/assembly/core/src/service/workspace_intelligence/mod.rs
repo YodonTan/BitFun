@@ -171,6 +171,65 @@
 //! module are the only anchor mint site in this crate: they are `pub(super)`, no app
 //! caller names them, and the test-support writer above stays test-only.
 
+/// Lexical, host-native rendering of one workspace root text.
+///
+/// The workspace catalog and the legacy memory fences both compare a persisted
+/// workspace root against a catalog root, so both sides must be rendered by one
+/// rule. They are not spelled the same way on disk: a persisted
+/// `WorkspaceInfo.root_path` keeps the native spelling (`D:\repo` on Windows), while
+/// the catalog renders it with unified separators (`D:/repo`). Comparing those two
+/// strings directly never matches on Windows, so this function is the one rule both
+/// owners call instead of each keeping its own copy.
+///
+/// It is deliberately lexical and total:
+///
+/// - blank text, and text that this host's own path rules do not treat as absolute,
+///   is not a usable workspace root, so it answers `None` instead of a guess;
+/// - on Windows `\` and `/` name the same directory, so a backslash becomes `/`. On
+///   every other platform a backslash is a legal file-name byte and is kept verbatim:
+///   unifying it there would alias two distinct roots onto one comparison fact;
+/// - one trailing separator is dropped (`C:/repo/` -> `C:/repo`), with three edge
+///   cases preserved as they are: the filesystem root keeps exactly one separator, a
+///   Windows drive root keeps exactly one (`C:` -> `C:/`), and a text made only of
+///   separators is returned verbatim instead of collapsing to an empty string.
+///
+/// No IO, no `canonicalize`, no case folding and no whitespace trimming beyond the
+/// check for "blank": two distinct stored spellings stay distinct unless the
+/// platform itself treats them as the same path, and a caller that cannot map a
+/// value must keep its own conservative path rather than invent one here.
+//
+// Feature-free on purpose, like every module above that this rule serves: its two
+// consumers are the catalog owner (`workspace-intelligence-host`) and the legacy
+// memory fences (`agent-runtime`), and a build with neither still compiles this rule
+// rather than a private copy of it. The allowance is the same one the feature-free
+// modules of this umbrella carry.
+#[allow(dead_code)]
+pub(crate) fn normalize_workspace_root_text(text: &str) -> Option<String> {
+    if text.trim().is_empty() || !std::path::Path::new(text).is_absolute() {
+        return None;
+    }
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    #[cfg(not(windows))]
+    let text = text.to_owned();
+    if text == "/" {
+        // A filesystem root keeps exactly one separator; trimming it would turn an
+        // absolute root into an empty string.
+        return Some("/".to_owned());
+    }
+    let without_trailing = text.trim_end_matches('/');
+    if without_trailing.is_empty() {
+        // Only separators were stored: keep the stored spelling instead of collapsing
+        // distinct roots onto one string.
+        return Some(text);
+    }
+    if without_trailing.ends_with(':') {
+        // A Windows drive root keeps exactly one separator.
+        return Some(format!("{without_trailing}/"));
+    }
+    Some(without_trailing.to_owned())
+}
+
 // Crate-internal modules: reachable inside the crate. Only the facade re-exported at
 // the end of this module and the `test-support`-gated `host_fixture` below are public
 // API; `host` itself stays crate-private.
@@ -352,3 +411,142 @@ pub use app::{
     PersistedCursorReport, SavedPolicyReport, WorkspaceIntelligenceApp,
     WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceScopeStatus,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_workspace_root_text;
+    use std::path::PathBuf;
+
+    /// An absolute local root in this host's own spelling, so one assertion set can
+    /// run on every platform.
+    fn absolute_root(name: &str) -> String {
+        let path = if cfg!(windows) {
+            PathBuf::from(format!(r"C:\{name}"))
+        } else {
+            PathBuf::from(format!("/{name}"))
+        };
+        path.to_string_lossy().to_string()
+    }
+
+    fn expected_root(name: &str) -> String {
+        if cfg!(windows) {
+            format!("C:/{name}")
+        } else {
+            format!("/{name}")
+        }
+    }
+
+    #[test]
+    fn workspace_intelligence_root_text_normalization_drops_one_trailing_separator() {
+        let root = absolute_root("repo");
+        assert_eq!(
+            normalize_workspace_root_text(&root),
+            Some(expected_root("repo"))
+        );
+
+        // Both separator spellings of one trailing separator collapse onto the same
+        // form, which is what lets a stored candidate path meet the catalog root.
+        for separator in ['/', '\\'] {
+            let with_trailing = format!("{root}{separator}");
+            assert_eq!(
+                normalize_workspace_root_text(&with_trailing),
+                Some(expected_root("repo")),
+                "a trailing separator must not survive normalization: {with_trailing:?}"
+            );
+        }
+
+        // Repeated trailing separators collapse as well, and nothing else changes.
+        assert_eq!(
+            normalize_workspace_root_text(&format!("{root}///")),
+            Some(expected_root("repo"))
+        );
+    }
+
+    /// On Windows one directory has two separator spellings, so the renderer unifies
+    /// them. This is the fact the legacy memory candidate comparison depends on.
+    #[cfg(windows)]
+    #[test]
+    fn workspace_intelligence_root_text_normalization_unifies_windows_separators() {
+        assert_eq!(
+            normalize_workspace_root_text(r"C:\data\repo"),
+            Some("C:/data/repo".to_owned())
+        );
+        assert_eq!(
+            normalize_workspace_root_text("C:/data/repo"),
+            Some("C:/data/repo".to_owned()),
+            "the unified spelling is already the normalized one"
+        );
+        assert_eq!(
+            normalize_workspace_root_text(r"C:\"),
+            Some("C:/".to_owned()),
+            "a drive root keeps exactly one separator"
+        );
+        assert_eq!(
+            normalize_workspace_root_text("C:/"),
+            Some("C:/".to_owned()),
+            "the drive root is already normalized"
+        );
+        assert_eq!(
+            normalize_workspace_root_text("C:"),
+            None,
+            "a bare drive prefix is drive-relative and not an absolute root, so it is refused instead of guessed"
+        );
+        assert_eq!(
+            normalize_workspace_root_text(r"\\server\share\repo"),
+            Some("//server/share/repo".to_owned()),
+            "a UNC root is unified without losing its leading separators"
+        );
+    }
+
+    /// On every other platform a backslash is an ordinary file-name byte, so unifying
+    /// it would alias two distinct roots onto one comparison fact.
+    #[cfg(not(windows))]
+    #[test]
+    fn workspace_intelligence_root_text_normalization_keeps_a_backslash_on_posix() {
+        assert_eq!(
+            normalize_workspace_root_text("/data/a\\b"),
+            Some("/data/a\\b".to_owned())
+        );
+        assert_eq!(
+            normalize_workspace_root_text("/data/a/b"),
+            Some("/data/a/b".to_owned())
+        );
+        assert_ne!(
+            normalize_workspace_root_text("/data/a\\b"),
+            normalize_workspace_root_text("/data/a/b")
+        );
+        assert_eq!(
+            normalize_workspace_root_text("/"),
+            Some("/".to_owned()),
+            "the filesystem root keeps exactly one separator"
+        );
+        assert_eq!(
+            normalize_workspace_root_text("//"),
+            Some("//".to_owned()),
+            "a text made only of separators is returned verbatim"
+        );
+    }
+
+    #[test]
+    fn workspace_intelligence_root_text_normalization_refuses_blank_and_relative_text() {
+        for text in ["", "   ", "\t\n", "relative/path", "./relative", "repo"] {
+            assert_eq!(
+                normalize_workspace_root_text(text),
+                None,
+                "text {text:?} is not a usable absolute workspace root"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_intelligence_root_text_normalization_is_idempotent() {
+        for text in [absolute_root("repo"), format!("{}/", absolute_root("repo"))] {
+            let once = normalize_workspace_root_text(&text).expect("an absolute root normalizes");
+            assert_eq!(
+                normalize_workspace_root_text(&once),
+                Some(once.clone()),
+                "normalizing an already normalized root must not change it"
+            );
+        }
+    }
+}

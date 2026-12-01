@@ -7416,6 +7416,12 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
                 .workspace_path
                 .clone()
                 .or(workspace_path.clone()),
+            // The stable workspace id of this turn's binding, when it has one. The
+            // memory startup task resolves this workspace's memory scope route from
+            // it; a session without a resolved workspace keeps the legacy chain.
+            workspace_id: session_workspace
+                .as_ref()
+                .and_then(|workspace| workspace.workspace_id.clone()),
             is_remote_workspace: session_workspace
                 .as_ref()
                 .map(|workspace| workspace.is_remote())

@@ -8,6 +8,12 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LocalSessionStorageRoot {
+    /// Stable workspace id this storage directory belongs to.
+    ///
+    /// It travels with the root because it is the only key a memory scope route can
+    /// be resolved for (D26); the execution path is never used to derive one. It is
+    /// an in-memory fact of one collection pass and is never persisted.
+    pub workspace_id: String,
     pub workspace_path: PathBuf,
     pub session_storage_path: PathBuf,
 }
@@ -42,6 +48,7 @@ pub(super) async fn collect_local_session_storage_roots() -> Vec<LocalSessionSto
         };
         if session_storage_path.exists() && seen.insert(session_storage_path.clone()) {
             paths.push(LocalSessionStorageRoot {
+                workspace_id: ws.id.clone(),
                 workspace_path: ws.root_path.clone(),
                 session_storage_path,
             });

@@ -489,12 +489,12 @@ fn classify_record(
 /// - A root that is not valid UTF-8 is refused instead of being rendered with
 ///   replacement characters, because the replacement would alias it onto a
 ///   different root.
-/// - Separators are unified only on Windows, where `\` and `/` name the same
-///   directory. On every other platform the stored string is kept as it is: a
-///   backslash is a legal file-name byte there, so rewriting it would alias two
-///   distinct roots. Only the trailing-separator rule applies, and a root that is
-///   exactly `/` keeps exactly one separator.
-/// - A Windows drive or filesystem root keeps exactly one separator too.
+/// - Blank text and a root this host does not treat as absolute are refused here,
+///   before the shared text rule runs.
+/// - The lexical text rule itself is [`super::normalize_workspace_root_text`], the
+///   same one the legacy memory fences compare a stored candidate path with. It is
+///   not repeated here: a second copy could drift from the comparison and make a
+///   real candidate unmappable while this reader still reported a normal root.
 ///
 /// Nothing here touches the filesystem, so a workspace whose folder is currently
 /// offline stays eligible.
@@ -505,28 +505,7 @@ fn normalize_local_root(root: &Path) -> Result<String, PersistedCatalogUnsupport
     if text.trim().is_empty() || !root.is_absolute() {
         return Err(PersistedCatalogUnsupported::MalformedRecord);
     }
-    #[cfg(windows)]
-    let text = text.replace('\\', "/");
-    #[cfg(not(windows))]
-    let text = text.to_owned();
-    let normalized = if text == "/" {
-        // A filesystem root keeps exactly one separator; trimming it would turn an
-        // absolute root into an empty string.
-        "/".to_owned()
-    } else {
-        let without_trailing = text.trim_end_matches('/');
-        if without_trailing.is_empty() {
-            // Only separators were stored: keep the stored spelling instead of
-            // collapsing distinct roots onto one string.
-            text.clone()
-        } else if without_trailing.ends_with(':') {
-            // A Windows drive root keeps exactly one separator.
-            format!("{without_trailing}/")
-        } else {
-            without_trailing.to_owned()
-        }
-    };
-    Ok(normalized)
+    super::normalize_workspace_root_text(text).ok_or(PersistedCatalogUnsupported::MalformedRecord)
 }
 
 /// The product identity this build writes into a new registry.

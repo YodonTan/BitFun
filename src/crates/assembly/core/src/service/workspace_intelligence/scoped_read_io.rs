@@ -25,6 +25,17 @@
 //! nothing. There is deliberately no default scope, no path-derived scope and no
 //! fallback to another workspace's partition.
 //!
+//! # Scope route (D26)
+//!
+//! [`resolve_scope_route`] turns the same one observation into the three-state
+//! route the memory paths consume: a routed scope, a scope no record routes, and
+//! a scope whose record exists but cannot be decided. The tier projection stays what
+//! it always was — [`observe_local_tier`] answers `Off` for a damaged record because
+//! the permission commit point depends on that fail-closed tier — and the route keeps
+//! the fact the tier alone loses: a damaged record is `Unavailable`, not `NotRouted`,
+//! so it never lets the legacy chain run (AC-20). Resolution is read-only throughout:
+//! it writes no control record, no anchor and no cognition row.
+//!
 //! Host tenure is not consulted in this slice: whether this process currently holds
 //! the scope's owner lease is not part of the decision, so the read is gated on the
 //! derived tier plus the partition content only. The P3 first-enable work must add
@@ -66,7 +77,9 @@ use openbitfun_services_core::workspace_intelligence_cognition::{
 };
 
 use crate::infrastructure::PathManager;
-use crate::service::workspace_intelligence::control::WorkspaceIntelligenceControl;
+use crate::service::workspace_intelligence::control::{
+    ControlAuthority, ControlObservation, WorkspaceIntelligenceControl,
+};
 use crate::service::workspace_intelligence::entries_contract::{
     project_for_injection, StoredEntryProjection,
 };
@@ -85,7 +98,7 @@ use crate::service::workspace_intelligence::scope::{
     HostExecutionDomainKey, WorkspaceControlScope,
 };
 use crate::service::workspace_intelligence::scoped_read::{
-    ScopedMemoryEntry, ScopedMemoryReadContext, ScopedReadDiagnostic,
+    ScopedMemoryEntry, ScopedMemoryReadContext, ScopedReadDiagnostic, ScopeRoute,
 };
 
 /// Why a local tier could not be observed. Stable codes, no path, no id.
@@ -117,8 +130,7 @@ impl ScopedTierRefusal {
     }
 }
 
-/// Resolves this host's persisted anchor, the local execution domain and the
-/// workspace scope, then reads the control record once.
+/// The derived tier of this host's control record for one workspace.
 ///
 /// Read-only; creates, repairs and deletes nothing. The one place a local tier is
 /// derived from persisted facts, so every caller that asks "what tier is this
@@ -132,10 +144,33 @@ impl ScopedTierRefusal {
 /// and a workspace whose record cannot be parsed both return. Only a handle that
 /// refuses to observe the scope it was built for is
 /// [`ScopedTierRefusal::ControlUnavailable`], which no caller may read as a tier.
+///
+/// The tier is a projection of [`observe_scope_control`]; a caller that must tell a
+/// damaged record from a missing one asks the route ([`resolve_scope_route`]) instead
+/// of widening this answer.
 pub(crate) async fn observe_local_tier(
     paths: &PathManager,
     workspace_id: &str,
 ) -> Result<WorkspaceIntelligenceTier, ScopedTierRefusal> {
+    observe_scope_control(paths, workspace_id)
+        .await
+        .map(|observation| observation.mode.tier)
+}
+
+/// Resolves this host's persisted anchor, the local execution domain and the
+/// workspace scope, then reads the control record once and returns the whole
+/// observation.
+///
+/// Read-only; creates, repairs and deletes nothing. The refusal mapping is the tier
+/// observer's own, so a caller that needs the authority keeps exactly the reasons
+/// [`observe_local_tier`] reports. An observation that did read a record but could
+/// not decode it is `Ok` with a non-authoritative authority, which is why the route
+/// can tell "no record" apart from "an unreadable record" while the tier projection
+/// cannot.
+async fn observe_scope_control(
+    paths: &PathManager,
+    workspace_id: &str,
+) -> Result<ControlObservation, ScopedTierRefusal> {
     let host_id = match read_persisted_host_id_state(paths).await {
         PersistedHostId::Present(host_id) => host_id,
         PersistedHostId::Absent => return Err(ScopedTierRefusal::AnchorAbsent),
@@ -152,48 +187,100 @@ pub(crate) async fn observe_local_tier(
 
     // The handle observes the same host and scope it was built for, so a refusal
     // here would be a programming fault. It is still reported as a refusal instead
-    // of a tier, because no caller may treat an unobserved record as switched on.
-    let observation = WorkspaceIntelligenceControl::for_host(paths, host)
+    // of an observation, because no caller may treat an unobserved record as
+    // switched on.
+    WorkspaceIntelligenceControl::for_host(paths, host)
         .observe(&scope, CapabilityDelivery::Delivered, |_| {
             WorkspaceModelResolution::Unresolvable
         })
-        .await;
-    match observation {
-        Ok(observation) => Ok(observation.mode.tier),
-        Err(_) => Err(ScopedTierRefusal::ControlUnavailable),
+        .await
+        .map_err(|_| ScopedTierRefusal::ControlUnavailable)
+}
+
+/// Resolves which memory circuit owns one workspace scope (D26).
+///
+/// This is the route the memory paths consume, and it is answered from the same
+/// single observation the tier projection uses, so no two callers can disagree about
+/// a scope. Read-only: it writes no control record, no anchor and no cognition row,
+/// and it never repairs or deletes a record it cannot decode.
+///
+/// - No storage anchor is [`ScopeRoute::NotRouted`]: a host that never minted one
+///   cannot have switched a scope, so a fresh install stays on the legacy chain (D3).
+/// - A damaged anchor, an unusable host key, an unusable workspace id and a control
+///   handle that refuses its own scope are [`ScopeRoute::Unavailable`] with their own
+///   stable reason code. Each one is a control surface that exists but cannot be
+///   decided, which is never the same fact as "this scope never switched".
+/// - An observation that read no record is [`ScopeRoute::NotRouted`]: a missing
+///   record and an explicitly disabled one both keep the legacy chain authoritative.
+/// - An observation that read a record and derived a tier permitting scoped reads is
+///   [`ScopeRoute::Routed`] at that generation; a record that was read but derives
+///   `Off` is [`ScopeRoute::NotRouted`].
+/// - A record that could not be decoded is [`ScopeRoute::Unavailable`] with the
+///   store's own fault code. AC-20: a known record that is corrupt or of an unknown
+///   schema version is never disguised as `Off`, so it cannot let the legacy chain
+///   run for a workspace that may well be switched on.
+///
+/// A `NotRouted` outcome stays quiet in the log because it is the normal state of
+/// every workspace that never switched; an `Unavailable` outcome logs one debug line
+/// with the reason code and the workspace id, and never a path.
+pub(crate) async fn resolve_scope_route(paths: &PathManager, workspace_id: &str) -> ScopeRoute {
+    let observation = match observe_scope_control(paths, workspace_id).await {
+        Ok(observation) => observation,
+        // A host with no anchor has no scope to have switched, so it is not an
+        // unavailable control surface: the legacy chain stays authoritative (D3).
+        Err(ScopedTierRefusal::AnchorAbsent) => return ScopeRoute::NotRouted,
+        Err(refusal) => {
+            let reason = refusal.as_str();
+            debug!(
+                "Workspace intelligence scope route unavailable: workspace_id={} reason={}",
+                workspace_id, reason
+            );
+            return ScopeRoute::Unavailable { reason };
+        }
+    };
+
+    let authority = observation.authority;
+    let tier = observation.mode.tier;
+    match authority {
+        ControlAuthority::NotObserved => ScopeRoute::NotRouted,
+        ControlAuthority::Observed { generation, .. } => {
+            if tier_permits_scoped_read(tier) {
+                ScopeRoute::Routed { tier, generation }
+            } else {
+                // The record was read and it disables the scope: an explicit off,
+                // which keeps the legacy chain authoritative.
+                ScopeRoute::NotRouted
+            }
+        }
+        ControlAuthority::Unavailable { fault } => {
+            let reason = fault.code();
+            debug!(
+                "Workspace intelligence scope route unavailable: workspace_id={} reason={}",
+                workspace_id, reason
+            );
+            ScopeRoute::Unavailable { reason }
+        }
     }
 }
 
 /// Resolves the scoped read decision of one workspace.
 ///
-/// Returns `Some` only when this host's control record for the workspace derives a
-/// tier that permits a read. Every other outcome (no anchor, unusable workspace id,
-/// unreadable record, `Off`) returns `None`, which means "keep the legacy path",
-/// never "read something else".
+/// Returns `Some` only when this host's control record for the workspace routes the
+/// scope to the scoped path. Every other outcome (no anchor, unusable workspace id,
+/// unreadable record, explicit `Off`, unavailable control) returns `None`, which
+/// means "keep the legacy path", never "read something else". The wrapper is the
+/// scoped content read path's entry point and is kept for that path and its tests; the
+/// route decision itself is [`resolve_scope_route`].
+// The route decision is `resolve_scope_route`; this wrapper survives for the scoped
+// content read path and tests.
+#[allow(dead_code)]
 pub(crate) async fn resolve_scoped_memory_context(
     paths: &PathManager,
     workspace_id: &str,
 ) -> Option<ScopedMemoryReadContext> {
-    let tier = match observe_local_tier(paths, workspace_id).await {
-        Ok(tier) => tier,
-        Err(refusal) => {
-            debug!(
-                "Workspace intelligence scoped read skipped: workspace_id={} reason={}",
-                workspace_id,
-                refusal.as_str()
-            );
-            return None;
-        }
-    };
-
-    if !tier_permits_scoped_read(tier) {
-        return None;
-    }
-
-    Some(ScopedMemoryReadContext {
-        workspace_id: workspace_id.to_owned(),
-        tier,
-    })
+    resolve_scope_route(paths, workspace_id)
+        .await
+        .read_context(workspace_id)
 }
 
 /// Reads the scoped cognition content of one workspace against the current clock.
@@ -316,8 +403,9 @@ fn now_unix_ms() -> i64 {
 /// machine, the device or the process stands in for either value.
 ///
 /// This is the partition read's key resolution only. A caller that needs the tier
-/// asks [`observe_local_tier`], which is the single place the control record is
-/// read, and which keeps "no anchor" and "an anchor this build cannot read" apart.
+/// asks [`observe_local_tier`], and a caller that needs the route asks
+/// [`resolve_scope_route`]; both observe the control record through the same single
+/// read, which keeps "no anchor" and "an anchor this build cannot read" apart.
 async fn scoped_read_host(
     paths: &PathManager,
     workspace_id: &str,
@@ -386,9 +474,9 @@ mod tests {
             .expect("the fixture host key is valid")
     }
 
-    /// Writes one control record as a confirmed enable leaves it: through the same
-    /// store and scope encoding the host uses, at the accepted schema version.
-    async fn write_enabled_control_record(paths: &PathManager, host_id: &str) {
+    /// Writes one control record through the same store and scope encoding the host
+    /// uses, at the accepted schema version, with the supplied switch value.
+    async fn write_control_record(paths: &PathManager, host_id: &str, enabled: bool) {
         let scope = WorkspaceControlScope::new(&host_key(host_id), FIXTURE_WORKSPACE_ID)
             .expect("the fixture scope is valid");
         let store = WorkspaceIntelligenceStore::new(
@@ -400,12 +488,17 @@ mod tests {
                 &scope.as_str(),
                 ControlGenerationExpectation::Absent,
                 WorkspaceIntelligenceControlPatch {
-                    enabled: ControlFieldUpdate::Set(true),
+                    enabled: ControlFieldUpdate::Set(enabled),
                     ..Default::default()
                 },
             )
             .await
             .expect("the fixture must be able to write one control record");
+    }
+
+    /// Writes one control record as a confirmed enable leaves it.
+    async fn write_enabled_control_record(paths: &PathManager, host_id: &str) {
+        write_control_record(paths, host_id, true).await;
     }
 
     /// The one control record the fixture wrote, found by its document extension
@@ -555,16 +648,21 @@ mod tests {
         );
     }
 
-    /// A control record that cannot be decoded is an observation, not a control
-    /// failure: the handle answers `Unavailable` and the tier derivation fails closed
-    /// to `Off`, so no caller reads the record as switched on.
+    /// AC-20: a record that cannot be decoded is `Unavailable`, never a silent `off`.
+    ///
+    /// The tier projection is unchanged and still fails closed to `Off`, because the
+    /// permission commit point depends on that answer. The route keeps the fact the
+    /// tier alone loses: the record exists and cannot be read, so the scope is
+    /// unavailable rather than unrouted, and neither the new path nor the legacy chain
+    /// may run for it.
     ///
     /// The `ControlUnavailable` refusal needs `observe` itself to fail, which only a
     /// host/scope mismatch does, and this entry point composes both from the one host
     /// it just read. What a damaged record must still satisfy is the safe path: no
-    /// tier is derived from it and the record is neither repaired nor rewritten.
+    /// tier is derived from it, the record is neither repaired nor rewritten, and the
+    /// route never becomes `NotRouted`.
     #[tokio::test]
-    async fn an_unreadable_control_record_derives_the_off_tier_and_permits_no_read() {
+    async fn an_unreadable_control_record_is_unavailable_and_never_routes_the_scope() {
         let root = tempfile::tempdir().expect("temporary root");
         let paths = fixture_paths(root.path());
         let host_id = mint_anchor(&paths).await;
@@ -579,6 +677,13 @@ mod tests {
             "an unreadable record derives no tier, so the fail-closed answer is Off"
         );
         assert_eq!(
+            resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await,
+            ScopeRoute::Unavailable {
+                reason: "corrupt_record"
+            },
+            "a known record that cannot be decoded is never disguised as an off scope"
+        );
+        assert_eq!(
             resolve_scoped_memory_context(&paths, FIXTURE_WORKSPACE_ID).await,
             None
         );
@@ -587,6 +692,152 @@ mod tests {
             damaged,
             "observing the tier must not repair or rewrite the record"
         );
+    }
+
+    /// D26: an enabled record routes the scope to the scoped path at the generation
+    /// it was observed at.
+    #[tokio::test]
+    async fn workspace_intelligence_enabled_record_routes_the_scope() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let host_id = mint_anchor(&paths).await;
+        write_enabled_control_record(&paths, &host_id).await;
+
+        let route = resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await;
+
+        assert_eq!(
+            route,
+            ScopeRoute::Routed {
+                tier: WorkspaceIntelligenceTier::Baseline,
+                generation: 1,
+            },
+            "an enabled record without a workspace model reference routes at baseline"
+        );
+        assert!(route.blocks_legacy_chain());
+        assert!(route.read_context(FIXTURE_WORKSPACE_ID).is_some());
+    }
+
+    /// An explicitly disabled record is still a record: it routes nothing and the
+    /// legacy chain stays authoritative.
+    #[tokio::test]
+    async fn workspace_intelligence_disabled_record_is_not_routed() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let host_id = mint_anchor(&paths).await;
+        write_control_record(&paths, &host_id, false).await;
+
+        let route = resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await;
+
+        assert_eq!(route, ScopeRoute::NotRouted);
+        assert!(route.permits_legacy_memory());
+        assert!(resolve_scoped_memory_context(&paths, FIXTURE_WORKSPACE_ID)
+            .await
+            .is_none());
+    }
+
+    /// D3: a workspace that never switched has no record, which is off and not an
+    /// unavailable control surface.
+    #[tokio::test]
+    async fn workspace_intelligence_without_a_control_record_is_not_routed() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        mint_anchor(&paths).await;
+
+        assert_eq!(
+            resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await,
+            ScopeRoute::NotRouted
+        );
+        assert!(
+            !paths.workspace_intelligence_control_dir().exists(),
+            "resolving the route must not create a control record or its root"
+        );
+    }
+
+    /// A host that never minted an anchor cannot have switched a scope, so a fresh
+    /// install is unrouted rather than unavailable.
+    #[tokio::test]
+    async fn workspace_intelligence_missing_anchor_is_not_routed() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+
+        assert_eq!(
+            resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await,
+            ScopeRoute::NotRouted
+        );
+        assert!(!paths.workspace_intelligence_dir().exists());
+    }
+
+    /// A damaged anchor is a control surface that exists but cannot be decided, which
+    /// is never the fresh case.
+    #[tokio::test]
+    async fn workspace_intelligence_damaged_anchor_is_unavailable() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        mint_anchor(&paths).await;
+        let anchor_path = paths
+            .workspace_intelligence_dir()
+            .join(HOST_ANCHOR_FILE_NAME);
+        let damaged = b"not a host anchor";
+        std::fs::write(&anchor_path, damaged).expect("the fixture anchor is writable");
+
+        assert_eq!(
+            resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await,
+            ScopeRoute::Unavailable {
+                reason: "anchor_unreadable"
+            }
+        );
+        assert_eq!(
+            std::fs::read(&anchor_path).expect("the fixture anchor is readable"),
+            damaged,
+            "resolving the route must not repair or rewrite the anchor"
+        );
+    }
+
+    /// AC-20: a record that declares a schema version this build does not accept is
+    /// unavailable, never a silent off, and its bytes stay untouched.
+    #[tokio::test]
+    async fn workspace_intelligence_unsupported_schema_version_is_unavailable() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        let host_id = mint_anchor(&paths).await;
+        write_enabled_control_record(&paths, &host_id).await;
+        let record_path = control_record_path(&paths);
+        let document = std::fs::read(&record_path).expect("the fixture record is readable");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&document).expect("the fixture record is JSON");
+        document["schema_version"] = serde_json::json!(999);
+        let rewritten = document.to_string();
+        std::fs::write(&record_path, &rewritten).expect("the fixture record is writable");
+
+        assert_eq!(
+            resolve_scope_route(&paths, FIXTURE_WORKSPACE_ID).await,
+            ScopeRoute::Unavailable {
+                reason: "schema_version_unsupported"
+            },
+            "an unknown schema version is unavailable, not off"
+        );
+        assert_eq!(
+            std::fs::read(&record_path).expect("the fixture record is readable"),
+            rewritten.as_bytes(),
+            "resolving the route must not rewrite or repair the record"
+        );
+    }
+
+    /// The workspace id composes the scope, so an unusable one is an unavailable
+    /// control surface rather than an unrouted scope.
+    #[tokio::test]
+    async fn workspace_intelligence_blank_workspace_id_is_unavailable() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+        mint_anchor(&paths).await;
+
+        assert_eq!(
+            resolve_scope_route(&paths, "   ").await,
+            ScopeRoute::Unavailable {
+                reason: "scope_unavailable"
+            }
+        );
+        assert!(!paths.workspace_intelligence_control_dir().exists());
     }
 
     /// The observer reports the real reason and the reader keeps its safe path.

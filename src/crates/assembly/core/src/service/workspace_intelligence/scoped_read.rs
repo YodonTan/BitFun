@@ -6,10 +6,12 @@
 //!
 //! # What this module is
 //!
-//! It owns five facts and no behavior beyond them: whether a tier permits the
+//! It owns six facts and no behavior beyond them: whether a tier permits the
 //! read, the narrow entry shape a read would return, the typed diagnostics of a
 //! read that returned nothing, the typed reasons a record outside the reader's
-//! partition is refused, and the rendering of a non-empty entry list.
+//! partition is refused, the rendering of a non-empty entry list, and the
+//! three-state scope route that decides which memory circuit owns a workspace
+//! ([`ScopeRoute`], D26).
 //!
 //! It performs no IO, reads no clock, writes no log line, and touches no store.
 //! The IO half lives in `scoped_read_io`, which resolves the persisted host anchor
@@ -75,6 +77,155 @@ impl ScopedMemoryReadContext {
     pub(crate) fn permits_scoped_read(&self) -> bool {
         tier_permits_scoped_read(self.tier)
     }
+}
+
+/// Which memory circuit owns one workspace scope (D26).
+///
+/// Every scope has exactly one of three routing facts, and every memory path is
+/// meant to read that fact from this one value instead of deciding for itself:
+///
+/// - [`ScopeRoute::Routed`]: the scope switch is on and a scoped tier owns the
+///   workspace. The new scoped path is authoritative for this scope, so the legacy
+///   memory chain must not run for it — no legacy collection, no legacy candidate,
+///   no legacy induction or database and global-summary write, and no legacy summary
+///   or rule-segment injection. The tier travels on the route so a reader can answer
+///   "may this scope read scoped content" without a second control read, and the
+///   control generation travels with it so a stale result can be fenced against the
+///   generation that produced it.
+/// - [`ScopeRoute::NotRouted`]: no route owns the scope. Either no control record
+///   exists at all (a workspace that never switched, which D3 keeps compatible by
+///   deriving off from a missing record) or the record explicitly disables the
+///   scope. The legacy chain stays authoritative and unchanged, which also means OFF
+///   keeps its pre-route behavior byte for byte: this state deliberately carries no
+///   generation and no cache identity.
+/// - [`ScopeRoute::Unavailable`]: a record exists but cannot be read, or its version
+///   cannot be decided. It is never the legacy chain and never a silent off: a
+///   record that failed to decode must not be disguised as "off" and let the legacy
+///   chain run (AC-20). Both circuits stay closed and the stable reason code is what
+///   an operator sees.
+///
+/// The payloads are a tier, a generation and a static reason code only: a route
+/// carries no path, no scope key and no record id, so it can be logged and handed to
+/// a prompt-facing caller without leaking storage identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopeRoute {
+    /// The scoped path owns this scope; the legacy chain must not run for it.
+    Routed {
+        /// Derived tier the scope is routed at.
+        tier: WorkspaceIntelligenceTier,
+        /// Control generation this route was observed at.
+        generation: u64,
+    },
+    /// No route owns the scope: no record, or an explicitly disabled record.
+    NotRouted,
+    /// A record exists but its state cannot be decided. Fail-closed: neither
+    /// circuit runs.
+    Unavailable {
+        /// Stable reason code of the fact that made the record unavailable.
+        reason: &'static str,
+    },
+}
+
+impl ScopeRoute {
+    /// True only when a routed scope may read its scoped cognition content.
+    ///
+    /// A route that is not [`ScopeRoute::Routed`] answers `false`, which never means
+    /// "read the global memory summary instead": the three states above are the whole
+    /// decision, and the tier check is the same one the read context applies.
+    pub(crate) fn permits_scoped_read(&self) -> bool {
+        match self {
+            Self::Routed { tier, .. } => tier_permits_scoped_read(*tier),
+            Self::NotRouted | Self::Unavailable { .. } => false,
+        }
+    }
+
+    /// True when the legacy memory chain must not run for this scope.
+    ///
+    /// Fail-closed: only [`ScopeRoute::NotRouted`] leaves the legacy chain running,
+    /// because only that state means "this scope never switched, or was explicitly
+    /// switched off". A routed scope is the D26 case this fence exists for, and an
+    /// unavailable scope is closed too, because an unreadable record must not be
+    /// turned into a silent "off".
+    pub(crate) fn blocks_legacy_chain(&self) -> bool {
+        !matches!(self, Self::NotRouted)
+    }
+
+    /// True only when the legacy memory chain stays authoritative for this scope.
+    ///
+    /// This is the readable form of [`Self::blocks_legacy_chain`]; both are answered
+    /// from one value, so no caller can reach two conclusions about one scope.
+    pub(crate) fn permits_legacy_memory(&self) -> bool {
+        matches!(self, Self::NotRouted)
+    }
+
+    /// Stable machine-readable route code for logs and diagnostics.
+    ///
+    /// `"routed"` and `"not_routed"` are this module's codes; an unavailable route
+    /// answers the fault code it was built from verbatim, so an operator sees the
+    /// store's own reason instead of a generic one. A code never carries a path, a
+    /// scope key or a record id.
+    pub(crate) fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::Routed { .. } => "routed",
+            Self::NotRouted => "not_routed",
+            Self::Unavailable { reason } => reason,
+        }
+    }
+
+    /// The cache identity this route fences local caches with, if it has one.
+    ///
+    /// [`ScopeRoute::NotRouted`] answers `None` on purpose: an off or never-routed
+    /// scope must stay byte-identical to the pre-route build, so it gets no new cache
+    /// identity, no new cache key to persist and nothing to invalidate.
+    ///
+    /// A routed scope is fenced by its control generation, so a switch that advances
+    /// the generation changes the fence and content cached under an older generation
+    /// can no longer be served. An unavailable scope is fenced by its reason code, so
+    /// content cached under a routed generation does not survive the transition into
+    /// an unreadable record either. The value carries the workspace id plus the
+    /// generation or the reason and nothing else; it deliberately has no path and no
+    /// `|` separator, so it is not a composite key that could be split apart or
+    /// confused with another cache family.
+    pub(crate) fn cache_fence(&self, workspace_id: &str) -> Option<String> {
+        match self {
+            Self::NotRouted => None,
+            Self::Routed { generation, .. } => {
+                Some(format!("wi:{workspace_id}:routed:{generation}"))
+            }
+            Self::Unavailable { reason } => {
+                Some(format!("wi:{workspace_id}:unavailable:{reason}"))
+            }
+        }
+    }
+
+    /// The scoped read context this route permits, if any.
+    ///
+    /// Only a routed scope yields a context, and the context carries the routed tier.
+    /// The generation stays on the route: it is the fence value, not a fact a read
+    /// needs, so it is not spread into the structure a prompt-facing caller receives.
+    pub(crate) fn read_context(&self, workspace_id: &str) -> Option<ScopedMemoryReadContext> {
+        match self {
+            Self::Routed { tier, .. } => Some(ScopedMemoryReadContext {
+                workspace_id: workspace_id.to_owned(),
+                tier: *tier,
+            }),
+            Self::NotRouted | Self::Unavailable { .. } => None,
+        }
+    }
+}
+
+/// True when work started under `observed` may not commit under `current` (D26).
+///
+/// Fail-closed twice over: a route that changed in any way since the work was
+/// observed is stale, and so is any route that does not leave the legacy chain
+/// authoritative. Only an unchanged [`ScopeRoute::NotRouted`] may commit legacy work,
+/// so a workspace that switched while a legacy job was in flight cannot be written,
+/// injected or resurrected by that job — and a legacy job may not commit even when
+/// both observations agree, if the agreed route is `Routed` or `Unavailable`.
+/// This compares the facts the route carries; it never re-reads a record and never
+/// invents a generation.
+pub(crate) fn legacy_commit_is_stale(observed: &ScopeRoute, current: &ScopeRoute) -> bool {
+    *current != *observed || !current.permits_legacy_memory()
 }
 
 /// One narrow cognition record a scoped read would carry into the prompt.
@@ -456,6 +607,192 @@ mod tests {
                     "explanation must agree with visible_in for reader={reader} record={record}"
                 );
             }
+        }
+    }
+
+    /// D26: a routed scope reads its own scoped content and never lets the legacy
+    /// chain run next to it.
+    #[test]
+    fn workspace_intelligence_scope_route_routed_permits_the_read_only() {
+        let route = ScopeRoute::Routed {
+            tier: WorkspaceIntelligenceTier::Baseline,
+            generation: 1,
+        };
+
+        assert!(route.permits_scoped_read());
+        assert!(route.blocks_legacy_chain());
+        assert!(
+            !route.permits_legacy_memory(),
+            "a routed scope owns both circuits: the legacy chain stays closed"
+        );
+    }
+
+    /// A scope that never switched, or that was explicitly switched off, keeps the
+    /// legacy chain and reads no scoped content.
+    #[test]
+    fn workspace_intelligence_scope_route_not_routed_permits_the_legacy_chain_only() {
+        let route = ScopeRoute::NotRouted;
+
+        assert!(route.permits_legacy_memory());
+        assert!(!route.blocks_legacy_chain());
+        assert!(!route.permits_scoped_read());
+    }
+
+    /// AC-20: an unreadable record closes both circuits instead of being disguised as
+    /// off, so neither the new path nor the legacy chain runs.
+    #[test]
+    fn workspace_intelligence_scope_route_unavailable_blocks_both_circuits() {
+        let route = ScopeRoute::Unavailable {
+            reason: "corrupt_record",
+        };
+
+        assert!(!route.permits_scoped_read());
+        assert!(route.blocks_legacy_chain());
+        assert!(
+            !route.permits_legacy_memory(),
+            "an unavailable route is never a silent off"
+        );
+    }
+
+    /// OFF must stay byte-identical: a not-routed scope gains no cache identity.
+    #[test]
+    fn workspace_intelligence_scope_route_cache_fence_is_absent_when_not_routed() {
+        assert_eq!(ScopeRoute::NotRouted.cache_fence("workspace-a"), None);
+    }
+
+    /// A routed fence names the workspace and the generation, an unavailable fence
+    /// names the reason, and neither carries a path or a composite separator.
+    #[test]
+    fn workspace_intelligence_scope_route_cache_fence_separates_generations_and_states() {
+        let generation_7 = ScopeRoute::Routed {
+            tier: WorkspaceIntelligenceTier::Intelligent,
+            generation: 7,
+        };
+        let generation_8 = ScopeRoute::Routed {
+            tier: WorkspaceIntelligenceTier::Intelligent,
+            generation: 8,
+        };
+        let unavailable = ScopeRoute::Unavailable {
+            reason: "corrupt_record",
+        };
+
+        let fence_7 = generation_7
+            .cache_fence("workspace-a")
+            .expect("a routed scope is fenced");
+        let fence_8 = generation_8
+            .cache_fence("workspace-a")
+            .expect("a routed scope is fenced");
+        let fence_unavailable = unavailable
+            .cache_fence("workspace-a")
+            .expect("an unavailable scope is fenced");
+
+        assert_ne!(
+            fence_7, fence_8,
+            "a newer control generation must fence older cached content"
+        );
+        assert_ne!(
+            fence_7, fence_unavailable,
+            "a route state change must fence cached content as well"
+        );
+        assert!(
+            fence_7.contains("workspace-a"),
+            "the fence names the workspace: {fence_7}"
+        );
+        assert!(
+            fence_7.contains('7'),
+            "the fence names the generation: {fence_7}"
+        );
+        for fence in [&fence_7, &fence_8, &fence_unavailable] {
+            assert!(
+                !fence.contains('|'),
+                "the fence is not a composite key: {fence}"
+            );
+        }
+    }
+
+    /// Only an unchanged not-routed route may commit legacy work.
+    #[test]
+    fn workspace_intelligence_legacy_commit_fence_only_accepts_an_unchanged_not_routed_route() {
+        let not_routed = ScopeRoute::NotRouted;
+        let routed_1 = ScopeRoute::Routed {
+            tier: WorkspaceIntelligenceTier::Baseline,
+            generation: 1,
+        };
+        let routed_2 = ScopeRoute::Routed {
+            tier: WorkspaceIntelligenceTier::Baseline,
+            generation: 2,
+        };
+        let unavailable = ScopeRoute::Unavailable {
+            reason: "corrupt_record",
+        };
+
+        assert!(!legacy_commit_is_stale(&not_routed, &not_routed));
+        assert!(legacy_commit_is_stale(&not_routed, &routed_1));
+        assert!(
+            legacy_commit_is_stale(&routed_1, &routed_2),
+            "a generation change is stale"
+        );
+        assert!(
+            legacy_commit_is_stale(&routed_1, &routed_1),
+            "an unchanged routed route still refuses legacy work"
+        );
+        assert!(legacy_commit_is_stale(&unavailable, &not_routed));
+        assert!(
+            legacy_commit_is_stale(&not_routed, &unavailable),
+            "a record that became unreadable is stale for the legacy chain"
+        );
+    }
+
+    /// Only a routed scope yields a read context, and it carries the routed tier.
+    #[test]
+    fn workspace_intelligence_scope_route_read_context_exists_only_when_routed() {
+        let routed = ScopeRoute::Routed {
+            tier: WorkspaceIntelligenceTier::Intelligent,
+            generation: 4,
+        };
+
+        let context = routed
+            .read_context("workspace-a")
+            .expect("a routed scope reads its own content");
+        assert_eq!(context.workspace_id, "workspace-a");
+        assert_eq!(context.tier, WorkspaceIntelligenceTier::Intelligent);
+        assert!(context.permits_scoped_read());
+
+        assert_eq!(ScopeRoute::NotRouted.read_context("workspace-a"), None);
+        assert_eq!(
+            ScopeRoute::Unavailable {
+                reason: "corrupt_record",
+            }
+            .read_context("workspace-a"),
+            None
+        );
+    }
+
+    /// Route codes are stable and an unavailable route answers its own fault code.
+    #[test]
+    fn workspace_intelligence_scope_route_diagnostic_codes_are_stable() {
+        assert_eq!(
+            ScopeRoute::Routed {
+                tier: WorkspaceIntelligenceTier::Baseline,
+                generation: 1,
+            }
+            .diagnostic_code(),
+            "routed"
+        );
+        assert_eq!(ScopeRoute::NotRouted.diagnostic_code(), "not_routed");
+        for reason in [
+            "anchor_unreadable",
+            "host_key_unavailable",
+            "scope_unavailable",
+            "control_unavailable",
+            "corrupt_record",
+            "schema_version_unsupported",
+        ] {
+            assert_eq!(
+                ScopeRoute::Unavailable { reason }.diagnostic_code(),
+                reason,
+                "an unavailable route answers its own reason code verbatim"
+            );
         }
     }
 }

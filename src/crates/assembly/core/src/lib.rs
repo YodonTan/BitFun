@@ -103,6 +103,13 @@ mod workspace_intelligence_app_tests;
     feature = "agent-runtime"
 ))]
 mod workspace_intelligence_entries_tests;
+#[cfg(all(
+    test,
+    feature = "test-support",
+    feature = "workspace-intelligence-host",
+    feature = "agent-runtime"
+))]
+mod workspace_intelligence_legacy_circuit_break_tests;
 
 #[cfg(feature = "remote-connect")]
 pub use openbitfun_services_integrations::remote_connect::{

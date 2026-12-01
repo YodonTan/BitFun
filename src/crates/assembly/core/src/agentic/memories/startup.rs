@@ -1,7 +1,11 @@
 use crate::agentic::memories::{MemoryPhase1Service, MemoryPhase2Runner};
 use crate::agentic::SessionKind;
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+use crate::infrastructure::{get_path_manager_arc, PathManager};
 use crate::service::config::get_global_config_service;
 use crate::service::config::types::GlobalConfig;
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+use crate::service::workspace_intelligence::scoped_read_io::resolve_scope_route;
 use log::{debug, info, warn};
 
 #[derive(Debug, Clone)]
@@ -10,6 +14,11 @@ pub struct MemoryStartupRequest {
     pub session_kind: SessionKind,
     pub agent_type: String,
     pub workspace_path: Option<String>,
+    /// Stable identifier of the workspace this turn runs in, when the caller knows
+    /// it. It is the only key a scope route can be resolved for: it is never
+    /// derived from a path, so a request without it keeps the legacy chain exactly
+    /// as it behaves today.
+    pub workspace_id: Option<String>,
     pub is_remote_workspace: bool,
     pub has_user_input: bool,
 }
@@ -35,6 +44,26 @@ pub async fn start_memory_startup_task(request: MemoryStartupRequest) {
             request.session_id
         );
         return;
+    }
+
+    // D26 legacy run-chain circuit break (per scope). A workspace whose scope
+    // routes memory to the scoped path must run no legacy memory pass at all, so
+    // this gate returns before the spawned task prunes, collects, extracts or
+    // dispatches anything. Only `ScopeRoute::NotRouted` (no record, or an
+    // explicitly off record) keeps the legacy chain, which is why an OFF or never
+    // switched workspace is unchanged byte for byte. The check is made in the turn
+    // that would have started the pass, so a scope that changed since is never
+    // reached through a stale decision of its own.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    if let Some(workspace_id) = request.workspace_id.as_deref() {
+        let path_manager = get_path_manager_arc();
+        if memory_startup_scope_is_blocked(path_manager.as_ref(), workspace_id).await {
+            warn!(
+                "Memory startup skipped because the workspace scope blocks the legacy memory chain: session_id={}, workspace_id={}",
+                request.session_id, workspace_id
+            );
+            return;
+        }
     }
 
     info!(
@@ -119,6 +148,38 @@ pub fn memory_startup_is_eligible(request: &MemoryStartupRequest) -> bool {
     !agent_type.is_empty() && agent_type != "MemoryPhase2"
 }
 
+/// True when this workspace scope owns the new memory path, so the legacy memory
+/// chain must not run for it (D26).
+///
+/// Read-only: it resolves the persisted route of one workspace and writes no
+/// control record, no anchor and no cognition row. Only `ScopeRoute::NotRouted`
+/// keeps the legacy chain authoritative, so an off scope and a scope that never
+/// switched both answer `false` while a routed scope answers `true`. An
+/// unreadable record also answers `true`: AC-20 forbids disguising a damaged
+/// record as off and letting the legacy chain run for a workspace that may well be
+/// switched on.
+///
+/// The gate is a function of its two arguments, so a test drives it against a
+/// temporary host root without a live application.
+///
+/// A build without the workspace-intelligence host cannot read a control record
+/// and compiles no version of this gate: every turn keeps the legacy behavior it
+/// has today. That build cannot read scoped content either, so no scope of it can
+/// be routed to the new path in the first place.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+async fn memory_startup_scope_is_blocked(paths: &PathManager, workspace_id: &str) -> bool {
+    let route = resolve_scope_route(paths, workspace_id).await;
+    if !route.blocks_legacy_chain() {
+        return false;
+    }
+    warn!(
+        "Memory legacy chain is blocked by the workspace scope route: workspace_id={}, reason={}",
+        workspace_id,
+        route.diagnostic_code()
+    );
+    true
+}
+
 async fn load_global_config() -> GlobalConfig {
     match get_global_config_service().await {
         Ok(service) => service.get_config(None).await.unwrap_or_default(),
@@ -136,6 +197,7 @@ mod tests {
             session_kind: SessionKind::Standard,
             agent_type: "Standard".to_string(),
             workspace_path: Some("workspace".to_string()),
+            workspace_id: None,
             is_remote_workspace: false,
             has_user_input: true,
         }
@@ -165,5 +227,62 @@ mod tests {
             workspace_path: None,
             ..request()
         }));
+    }
+
+    /// D26/AC-16: the startup circuit break is decided per scope, and only a
+    /// scope the new path routes is blocked.
+    ///
+    /// The three states are driven through the real fixture writer, so the answer
+    /// comes from the same persisted anchor and control record a production turn
+    /// reads: an enabled workspace is blocked, the same workspace after an explicit
+    /// disable is not, and a workspace that never switched is not either.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn memory_startup_workspace_intelligence_scope_gate_blocks_a_routed_workspace_and_keeps_off() {
+        use crate::service::workspace_intelligence::host_fixture;
+
+        const ROUTED_WORKSPACE_ID: &str = "workspace-legacy-circuit-routed";
+        const NEVER_SWITCHED_WORKSPACE_ID: &str = "workspace-legacy-circuit-unswitched";
+
+        let routed_root = tempfile::tempdir().expect("temporary root");
+        let routed_paths = host_fixture::test_path_manager(routed_root.path());
+        host_fixture::seed_local_workspace(
+            routed_paths.as_ref(),
+            ROUTED_WORKSPACE_ID,
+            &routed_root.path().join("workspace"),
+        )
+        .await
+        .expect("the fixture seeds one local workspace");
+        host_fixture::enable_workspace(routed_paths.as_ref(), ROUTED_WORKSPACE_ID)
+            .await
+            .expect("the fixture enables the scope");
+
+        assert!(
+            memory_startup_scope_is_blocked(routed_paths.as_ref(), ROUTED_WORKSPACE_ID).await,
+            "an enabled scope must run no legacy memory pass for the turn"
+        );
+
+        host_fixture::disable_workspace(routed_paths.as_ref(), ROUTED_WORKSPACE_ID, None)
+            .await
+            .expect("the fixture disables the scope");
+        assert!(
+            !memory_startup_scope_is_blocked(routed_paths.as_ref(), ROUTED_WORKSPACE_ID).await,
+            "an explicitly disabled scope keeps the legacy chain byte for byte"
+        );
+
+        let unswitched_root = tempfile::tempdir().expect("temporary root");
+        let unswitched_paths = host_fixture::test_path_manager(unswitched_root.path());
+        host_fixture::seed_local_workspace(
+            unswitched_paths.as_ref(),
+            NEVER_SWITCHED_WORKSPACE_ID,
+            &unswitched_root.path().join("workspace"),
+        )
+        .await
+        .expect("the fixture seeds one local workspace");
+        assert!(
+            !memory_startup_scope_is_blocked(unswitched_paths.as_ref(), NEVER_SWITCHED_WORKSPACE_ID)
+                .await,
+            "a workspace that never switched has no route and keeps the legacy chain"
+        );
     }
 }

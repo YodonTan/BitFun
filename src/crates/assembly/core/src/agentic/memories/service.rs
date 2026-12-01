@@ -1,6 +1,8 @@
 use crate::agentic::memories::db::{MemoryDatabase, MemoryPhase1ClaimOutcome, MemoryRow};
 use crate::agentic::memories::external_context::session_uses_external_context;
-use crate::agentic::memories::session_roots::collect_local_session_storage_roots;
+use crate::agentic::memories::session_roots::{
+    collect_local_session_storage_roots, LocalSessionStorageRoot,
+};
 use crate::agentic::memories::transcript::{
     redact_memory_secrets, render_memory_phase1_transcript,
 };
@@ -10,10 +12,13 @@ use crate::agentic::memories::types::{
 use crate::agentic::persistence::PersistenceManager;
 use crate::agentic::SessionKind;
 use crate::infrastructure::ai::get_global_ai_client_factory;
-use crate::infrastructure::get_path_manager_arc;
+use crate::infrastructure::{get_path_manager_arc, PathManager};
 use crate::service::config::get_global_config_service;
 use crate::service::config::types::{GlobalConfig, MemoryExternalContextPolicy};
 use crate::service::session::{SessionMemoryMode, SessionMetadata, SessionStatus};
+use crate::service::workspace_intelligence::scoped_read::{
+    legacy_commit_is_stale, ScopeRoute,
+};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use chrono::{SecondsFormat, Utc};
 use futures::future::BoxFuture;
@@ -29,6 +34,10 @@ const STAGE_ONE_CONTEXT_WINDOW_PERCENT: usize = 70;
 const STAGE_ONE_DEFAULT_MAX_TOKENS: usize = 8_192;
 const STAGE_ONE_PRUNE_BATCH_SIZE: usize = 200;
 const PHASE1_EXTRACTION_MAX_ATTEMPTS: usize = 3;
+/// Failure reason a legacy phase1 job records when its scope left the legacy chain
+/// while the job was in flight (D26). It is a bounded retry record, not a rewrite of
+/// anything the job produced.
+const LEGACY_CIRCUIT_BREAK_STALE: &str = "legacy_circuit_break_stale";
 const RAW_MEMORY_BEGIN_MARKER: &str = "<<<RAW_MEMORY_BEGIN>>>";
 const RAW_MEMORY_END_MARKER: &str = "<<<RAW_MEMORY_END>>>";
 const ROLLOUT_SUMMARY_BEGIN_MARKER: &str = "<<<ROLLOUT_SUMMARY_BEGIN>>>";
@@ -54,6 +63,75 @@ struct ClaimedMemorySourceSession {
     source: MemorySourceSession,
     session_storage_path: String,
     ownership_token: String,
+    /// Workspace the claimed session belongs to, when the collection pass could
+    /// name it. The commit fence re-resolves this workspace's route, so a job can
+    /// never commit output for a scope that has since left the legacy chain (D26).
+    workspace_id: Option<String>,
+    /// Route observed for this workspace when the session was claimed. It is the
+    /// "before" half of the commit fence and is never persisted.
+    observed_route: ScopeRoute,
+}
+
+/// One session storage root plus the memory scope route observed for its workspace.
+#[derive(Debug, Clone)]
+struct ScopedSessionRoot {
+    root: LocalSessionStorageRoot,
+    route: ScopeRoute,
+}
+
+/// Resolves the memory scope route of one workspace for a legacy-chain fence (D26).
+///
+/// This is the one place in the legacy memory chain where a route is read, so the
+/// phase1 collection pass and the phase1 commit fence cannot disagree about a scope.
+///
+/// A build without the workspace-intelligence host cannot read a control record, so
+/// it answers `NotRouted` for every workspace: that is the state which keeps the
+/// legacy chain authoritative, so such a build is never fenced off and OFF keeps its
+/// current behavior byte for byte. That build cannot read scoped content either, so
+/// no scope of it can be routed to the new path in the first place.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(super) async fn resolve_workspace_scope_route(
+    paths: &PathManager,
+    workspace_id: &str,
+) -> ScopeRoute {
+    crate::service::workspace_intelligence::scoped_read_io::resolve_scope_route(paths, workspace_id)
+        .await
+}
+
+#[cfg(not(all(feature = "workspace-intelligence-host", feature = "agent-runtime")))]
+pub(super) async fn resolve_workspace_scope_route(
+    _paths: &PathManager,
+    _workspace_id: &str,
+) -> ScopeRoute {
+    ScopeRoute::NotRouted
+}
+
+/// Drops every root whose workspace scope routed memory to the new path (D26).
+///
+/// A blocked root is dropped before any metadata is read and before any job is
+/// claimed, so a routed scope produces no legacy candidate at all. Each dropped root
+/// is one warning with its stable reason code; the execution path appears in the log
+/// because the operator needs to know which directory was skipped, and it never
+/// travels into a candidate, a job key or a stored row.
+async fn retain_unblocked_roots(
+    paths: &PathManager,
+    roots: Vec<LocalSessionStorageRoot>,
+) -> Vec<ScopedSessionRoot> {
+    let mut kept = Vec::with_capacity(roots.len());
+    for root in roots {
+        let route = resolve_workspace_scope_route(paths, &root.workspace_id).await;
+        if route.blocks_legacy_chain() {
+            warn!(
+                "Skipping memory session root because the workspace scope blocks the legacy memory chain: workspace_id={}, workspace_path={}, reason={}",
+                root.workspace_id,
+                root.workspace_path.display(),
+                route.diagnostic_code()
+            );
+            continue;
+        }
+        kept.push(ScopedSessionRoot { root, route });
+    }
+    kept
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +315,11 @@ impl MemoryPhase1Service {
 
         let mut candidates = Vec::new();
         let mut scanned_sessions = 0usize;
-        for root in collect_local_session_storage_roots().await {
+        let path_manager = get_path_manager_arc();
+        let session_roots = collect_local_session_storage_roots().await;
+        for ScopedSessionRoot { root, route } in
+            retain_unblocked_roots(path_manager.as_ref(), session_roots).await
+        {
             debug!(
                 "Memory phase1 scanning workspace sessions: workspace_path={}, session_storage_path={}",
                 root.workspace_path.display(),
@@ -398,6 +480,8 @@ impl MemoryPhase1Service {
                                 .to_string_lossy()
                                 .to_string(),
                             ownership_token,
+                            workspace_id: Some(root.workspace_id.clone()),
+                            observed_route: route,
                         });
                     }
                     outcome => {
@@ -442,6 +526,8 @@ async fn process_single_session(
         source,
         session_storage_path,
         ownership_token,
+        workspace_id,
+        observed_route,
     } = claimed;
     let session_storage_path_string = session_storage_path;
     let session_storage_path = Path::new(&session_storage_path_string);
@@ -601,6 +687,32 @@ async fn process_single_session(
         selected_for_phase2: 0,
         selected_for_phase2_source_updated_at: None,
     };
+    // D26 commit fence. The route was observed when this session was claimed; a
+    // scope that switched while the extraction ran must not receive the output, so
+    // the route is resolved once more immediately before the legacy write and the
+    // job is left as retryable evidence instead of being written. A record that
+    // cannot be read at this point is `Unavailable`, which is stale as well: a
+    // damaged control record never becomes a silent permission to write legacy
+    // output (AC-18, AC-20).
+    let current_route = resolve_legacy_commit_route(workspace_id.as_deref()).await;
+    if legacy_commit_is_stale(&observed_route, &current_route) {
+        record_failure(
+            &db,
+            &source,
+            &ownership_token,
+            config.retry_backoff_seconds,
+            LEGACY_CIRCUIT_BREAK_STALE.to_string(),
+        )
+        .await?;
+        warn!(
+            "Memory phase1 legacy commit refused because the scope route is stale: session_id={}, workspace_id={}, observed_reason={}, current_reason={}",
+            source.session_id,
+            workspace_id.as_deref().unwrap_or_default(),
+            observed_route.diagnostic_code(),
+            current_route.diagnostic_code()
+        );
+        return Ok(false);
+    }
     let persisted = db.mark_phase1_job_succeeded(&row, &ownership_token).await?;
     info!(
         "Memory phase1 session extraction completed: session_id={}, workspace_path={}, persisted={}, duration_ms={}",
@@ -617,6 +729,24 @@ async fn load_global_config() -> GlobalConfig {
         Ok(service) => service.get_config(None).await.unwrap_or_default(),
         Err(_) => GlobalConfig::default(),
     }
+}
+
+/// Re-resolves the route a claimed legacy job would commit under (D26).
+///
+/// Fail-closed: a job that cannot name its workspace answers `Unavailable`, which the
+/// commit fence treats as stale, because a job without a scope is not evidence that
+/// the scope is still off. The collection pass always names the workspace, so that arm
+/// is defensive rather than reachable. A build without the workspace-intelligence host
+/// resolves every workspace to `NotRouted` and therefore never contradicts the route
+/// the pass observed.
+async fn resolve_legacy_commit_route(workspace_id: Option<&str>) -> ScopeRoute {
+    let Some(workspace_id) = workspace_id else {
+        return ScopeRoute::Unavailable {
+            reason: "scope_unavailable",
+        };
+    };
+    let path_manager = get_path_manager_arc();
+    resolve_workspace_scope_route(path_manager.as_ref(), workspace_id).await
 }
 
 fn current_unix_ms() -> u64 {
@@ -1336,6 +1466,162 @@ mod tests {
         assert_eq!(
             stage_one_rollout_token_limit(&config),
             DEFAULT_ROLLOUT_TOKEN_LIMIT
+        );
+    }
+
+    /// D26/AC-16: a routed scope produces no legacy candidate at all.
+    ///
+    /// The retained list is exactly what the collection pass iterates, so a root
+    /// this helper drops is never metadata-scanned and never claimed. The two roots
+    /// are driven through the real fixture writer: one enabled scope (routed) and
+    /// one explicitly disabled scope (off), which must stay byte for byte on the
+    /// legacy chain.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn memory_phase1_workspace_intelligence_collection_skips_blocked_roots_and_keeps_off_roots()
+    {
+        use crate::service::workspace_intelligence::host_fixture;
+
+        const ROUTED_WORKSPACE_ID: &str = "workspace-phase1-routed";
+        const OFF_WORKSPACE_ID: &str = "workspace-phase1-off";
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = host_fixture::test_path_manager(root.path());
+        for workspace_id in [ROUTED_WORKSPACE_ID, OFF_WORKSPACE_ID] {
+            host_fixture::seed_local_workspace(
+                paths.as_ref(),
+                workspace_id,
+                &root.path().join(workspace_id),
+            )
+            .await
+            .expect("the fixture seeds one local workspace");
+        }
+        host_fixture::enable_workspace(paths.as_ref(), ROUTED_WORKSPACE_ID)
+            .await
+            .expect("the fixture enables the routed scope");
+        host_fixture::disable_workspace(paths.as_ref(), OFF_WORKSPACE_ID, None)
+            .await
+            .expect("the fixture disables the off scope");
+
+        let session_root = |workspace_id: &str| LocalSessionStorageRoot {
+            workspace_id: workspace_id.to_string(),
+            workspace_path: root.path().join(workspace_id),
+            session_storage_path: root.path().join(workspace_id).join("sessions"),
+        };
+        let roots = vec![
+            session_root(ROUTED_WORKSPACE_ID),
+            session_root(OFF_WORKSPACE_ID),
+        ];
+
+        let kept = retain_unblocked_roots(paths.as_ref(), roots).await;
+
+        assert_eq!(
+            kept.len(),
+            1,
+            "only the off root may reach the legacy collection pass"
+        );
+        assert_eq!(kept[0].root.workspace_id, OFF_WORKSPACE_ID);
+        assert_eq!(
+            kept[0].route,
+            ScopeRoute::NotRouted,
+            "the off root keeps the legacy chain and carries no route generation"
+        );
+        assert!(
+            !kept
+                .iter()
+                .any(|scoped| scoped.root.workspace_id == ROUTED_WORKSPACE_ID),
+            "the routed root must be dropped before any metadata scan, claim or extraction"
+        );
+    }
+
+    /// D26/AC-18, AC-20: the commit fence rejects a route change and a generation
+    /// change, and resolving a route writes nothing.
+    ///
+    /// The route is observed through the production resolver against the same
+    /// persisted anchor and control record a phase1 job would read. Three states are
+    /// covered: the enabled route the job observed, the explicitly disabled route
+    /// after the user switched the scope off, and the advanced generation after the
+    /// scope was enabled again.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn memory_phase1_workspace_intelligence_legacy_commit_fence_rejects_route_and_generation_changes(
+    ) {
+        use crate::service::workspace_intelligence::host_fixture;
+        use crate::service::workspace_intelligence::scoped_read_io::resolve_scope_route;
+
+        const WORKSPACE_ID: &str = "workspace-phase1-commit-fence";
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = host_fixture::test_path_manager(root.path());
+        host_fixture::seed_local_workspace(
+            paths.as_ref(),
+            WORKSPACE_ID,
+            &root.path().join("workspace"),
+        )
+        .await
+        .expect("the fixture seeds one local workspace");
+        host_fixture::enable_workspace(paths.as_ref(), WORKSPACE_ID)
+            .await
+            .expect("the fixture enables the scope");
+
+        let observed = resolve_scope_route(paths.as_ref(), WORKSPACE_ID).await;
+        let observed_generation = match observed {
+            ScopeRoute::Routed { generation, .. } => generation,
+            other => panic!("an enabled scope must be routed, observed {other:?}"),
+        };
+        assert!(
+            legacy_commit_is_stale(&observed, &observed),
+            "a routed scope refuses legacy work even when the route did not move"
+        );
+
+        // The user switches the scope off while the extraction is in flight.
+        host_fixture::disable_workspace(paths.as_ref(), WORKSPACE_ID, None)
+            .await
+            .expect("the fixture disables the scope");
+        let disabled = resolve_scope_route(paths.as_ref(), WORKSPACE_ID).await;
+        assert_eq!(disabled, ScopeRoute::NotRouted);
+        assert!(
+            legacy_commit_is_stale(&observed, &disabled),
+            "a route change since the claim is stale for the legacy commit"
+        );
+        assert!(
+            !legacy_commit_is_stale(&disabled, &disabled),
+            "an unchanged off route still commits, which is the legacy behavior this fence keeps"
+        );
+
+        // The scope is enabled again, which advances the control generation.
+        host_fixture::enable_workspace(paths.as_ref(), WORKSPACE_ID)
+            .await
+            .expect("the fixture re-enables the scope");
+        let reenabled = resolve_scope_route(paths.as_ref(), WORKSPACE_ID).await;
+        let reenabled_generation = match reenabled {
+            ScopeRoute::Routed { generation, .. } => generation,
+            other => panic!("a re-enabled scope must be routed, observed {other:?}"),
+        };
+        assert!(
+            reenabled_generation > observed_generation,
+            "re-enabling a scope must advance the control generation: before={observed_generation}, after={reenabled_generation}"
+        );
+        assert!(
+            legacy_commit_is_stale(&observed, &reenabled),
+            "a generation change since the claim is stale for the legacy commit"
+        );
+
+        // A host that never switched answers `NotRouted` and creates nothing: the
+        // resolver is read-only, so no control root appears on the way.
+        let fresh_root = tempfile::tempdir().expect("temporary root");
+        let fresh_paths = host_fixture::test_path_manager(fresh_root.path());
+        assert_eq!(
+            resolve_scope_route(fresh_paths.as_ref(), WORKSPACE_ID).await,
+            ScopeRoute::NotRouted
+        );
+        assert!(
+            !fresh_paths.workspace_intelligence_control_dir().exists(),
+            "resolving a route must not create a control record or its root"
+        );
+        assert!(
+            !fresh_paths.workspace_intelligence_dir().exists(),
+            "resolving a route must not mint an anchor or a host root"
         );
     }
 }

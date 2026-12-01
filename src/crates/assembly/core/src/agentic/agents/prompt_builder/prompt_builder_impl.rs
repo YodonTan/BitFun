@@ -1,4 +1,9 @@
 //! System prompts module providing main dialogue and agent dialogue prompts
+//!
+//! The user-context memory section is built from the workspace scope's memory route
+//! (D26), not from a bare "scoped read exists" flag: a routed scope reads only its own
+//! cognition content, an unavailable scope injects nothing at all, and only a not-routed
+//! scope keeps the legacy summary.
 use crate::agentic::memories::build_memory_read_path_reminder;
 use crate::agentic::memories::workspace::memory_root_dir;
 use crate::agentic::tools::implementations::ExecCommandTool;
@@ -17,12 +22,12 @@ use crate::service::instruction_context::build_workspace_instruction_files_conte
 use crate::service::remote_ssh::workspace_state::get_remote_workspace_manager;
 use crate::service::workspace::get_global_workspace_service;
 use crate::service::workspace::RelatedPath;
-use crate::service::workspace_intelligence::scoped_read::ScopedMemoryReadContext;
+use crate::service::workspace_intelligence::scoped_read::ScopeRoute;
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 use crate::service::workspace_intelligence::scoped_read::render_scoped_memory_reminder;
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 use crate::service::workspace_intelligence::scoped_read_io::{
-    read_scoped_memory, resolve_scoped_memory_context,
+    read_scoped_memory, resolve_scope_route,
 };
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use log::{debug, info, warn};
@@ -103,8 +108,12 @@ pub struct PromptBuilderContext {
     pub workspace_instruction_files_context_resolved: bool,
     /// Stable workspace identifier this context was built for, when the caller had one.
     pub(crate) workspace_id: Option<String>,
-    /// Scoped workspace intelligence read decision. `None` keeps the legacy memory path.
-    pub(crate) scoped_memory: Option<ScopedMemoryReadContext>,
+    /// Which memory circuit owns this workspace scope (D26).
+    ///
+    /// The route is resolved once per turn by [`build_prompt_context_for_workspace`], so
+    /// the prompt hot path reads a fact instead of deciding which memory chain to use.
+    /// The default is [`ScopeRoute::NotRouted`], which keeps the legacy memory path.
+    pub(crate) memory_route: ScopeRoute,
     /// Memory root the reminder reads from. Production always uses the global root;
     /// only a test sets this, so a fixture cannot read the developer's real memories.
     pub(crate) memory_root_override: Option<PathBuf>,
@@ -137,7 +146,7 @@ impl PromptBuilderContext {
             workspace_instruction_files_context: None,
             workspace_instruction_files_context_resolved: false,
             workspace_id: None,
-            scoped_memory: None,
+            memory_route: ScopeRoute::NotRouted,
             memory_root_override: None,
             #[cfg(test)]
             scoped_read_paths: None,
@@ -269,14 +278,14 @@ pub async fn build_prompt_context_for_workspace(
 
     base.workspace_id = workspace_id.map(str::to_string);
 
-    // The scoped read decision needs the persisted storage anchor and the control
-    // owner, so it only exists in a build that carries the host slice. Every other
-    // build keeps `scoped_memory = None`, which is the legacy path.
+    // The memory route needs the persisted storage anchor and the control owner, so it
+    // only resolves in a build that carries the host slice. Every other build keeps
+    // `ScopeRoute::NotRouted`, which is the legacy memory path.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     {
         if let Some(workspace_id) = workspace_id {
             if let Some(paths) = scoped_read_paths(&base) {
-                base.scoped_memory = resolve_scoped_memory_context(&paths, workspace_id).await;
+                base.memory_route = resolve_scope_route(&paths, workspace_id).await;
             }
         }
     }
@@ -513,42 +522,64 @@ impl PromptBuilder {
                 enabled
             );
             if enabled {
-                if let Some(scoped) = self.context.scoped_memory.as_ref() {
-                    // A permitted scoped read is the only memory source for this
-                    // workspace: an empty scoped read injects nothing and never falls
-                    // back to the global summary.
-                    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
-                    self.push_scoped_memory_section(scoped, &mut additional_sections)
+                match self.context.memory_route {
+                    // A routed scope is the only memory source for this workspace: the
+                    // scoped read owns the section, and an empty scoped read injects
+                    // nothing instead of falling back to the global summary (D26).
+                    ScopeRoute::Routed { .. } => {
+                        #[cfg(all(
+                            feature = "workspace-intelligence-host",
+                            feature = "agent-runtime"
+                        ))]
+                        self.push_scoped_memory_section(
+                            self.context.memory_route,
+                            &mut additional_sections,
+                        )
                         .await;
-                    #[cfg(not(all(
-                        feature = "workspace-intelligence-host",
-                        feature = "agent-runtime"
-                    )))]
-                    debug!(
-                        "Scoped memory read skipped: workspace_id={} reason=feature_disabled",
-                        scoped.workspace_id
-                    );
-                } else {
-                    let memory_root = self
-                        .context
-                        .memory_root_override
-                        .clone()
-                        .unwrap_or_else(memory_root_dir);
-                    if let Some(memory_read_path) = build_memory_read_path_reminder(&memory_root).await
-                    {
-                        info!(
-                            "Memory prompt injection added: session_id={:?}, memory_root={}, reminder_bytes={}",
-                            self.context.session_id,
-                            memory_root.display(),
-                            memory_read_path.len()
+                        #[cfg(not(all(
+                            feature = "workspace-intelligence-host",
+                            feature = "agent-runtime"
+                        )))]
+                        debug!(
+                            "Scoped memory read skipped: workspace_id={:?} reason=feature_disabled",
+                            self.context.workspace_id
                         );
-                        additional_sections.push(memory_read_path);
-                    } else {
-                        info!(
-                            "Memory prompt injection skipped because no reminder was available: session_id={:?}, memory_root={}",
-                            self.context.session_id,
-                            memory_root.display()
+                    }
+                    // AC-17/AC-20: a record that exists but cannot be decided is never
+                    // disguised as off, so the legacy summary stays out of the prompt as
+                    // well. Both circuits are closed, and the diagnosis stays
+                    // operator-side: the prompt gains no text about the blocked scope.
+                    ScopeRoute::Unavailable { reason } => {
+                        warn!(
+                            "Memory prompt injection blocked: session_id={:?}, workspace_id={:?}, reason={}",
+                            self.context.session_id, self.context.workspace_id, reason
                         );
+                    }
+                    // The legacy chain owns every scope that never switched, or that was
+                    // explicitly switched off, so the section is built exactly as before.
+                    ScopeRoute::NotRouted => {
+                        let memory_root = self
+                            .context
+                            .memory_root_override
+                            .clone()
+                            .unwrap_or_else(memory_root_dir);
+                        if let Some(memory_read_path) =
+                            build_memory_read_path_reminder(&memory_root).await
+                        {
+                            info!(
+                                "Memory prompt injection added: session_id={:?}, memory_root={}, reminder_bytes={}",
+                                self.context.session_id,
+                                memory_root.display(),
+                                memory_read_path.len()
+                            );
+                            additional_sections.push(memory_read_path);
+                        } else {
+                            info!(
+                                "Memory prompt injection skipped because no reminder was available: session_id={:?}, memory_root={}",
+                                self.context.session_id,
+                                memory_root.display()
+                            );
+                        }
                     }
                 }
             }
@@ -569,33 +600,46 @@ impl PromptBuilder {
         render_user_context_reminder(additional_sections)
     }
 
-    /// Pushes the scoped memory section of a permitted read, or nothing.
+    /// Pushes the scoped memory section of a routed scope, or nothing.
     ///
-    /// A read that returns no entries pushes no section: the diagnostics are logged
-    /// and the prompt stays without a memory block. This method never consults the
-    /// legacy memory root, so another workspace's content cannot appear here.
+    /// Only a routed route reaches this method, and the scope's own scoped read is the
+    /// only memory source it consults: a read that returns no entries pushes no section
+    /// and logs its diagnostics. This method never consults the legacy memory root, so
+    /// another workspace's content cannot appear here and a blocked scope cannot fall
+    /// back to the global summary.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     async fn push_scoped_memory_section(
         &self,
-        scoped: &ScopedMemoryReadContext,
+        route: ScopeRoute,
         additional_sections: &mut Vec<String>,
     ) {
+        // The workspace this prompt belongs to is the only scope this section may read.
+        // A context without one injects nothing rather than guess a scope to read.
+        let Some(workspace_id) = self.context.workspace_id.as_deref() else {
+            warn!(
+                "Scoped memory prompt injection skipped: session_id={:?}, reason=workspace_id_unavailable",
+                self.context.session_id
+            );
+            return;
+        };
+
+        let Some(scoped) = route.read_context(workspace_id) else {
+            // Only a routed scope yields a read context; any other route injects nothing
+            // here instead of falling back to the legacy summary.
+            debug!(
+                "Scoped memory read skipped: workspace_id={} reason={}",
+                workspace_id,
+                route.diagnostic_code()
+            );
+            return;
+        };
         if !scoped.permits_scoped_read() {
             debug!(
                 "Scoped memory read skipped: workspace_id={} reason=tier_off",
-                scoped.workspace_id
+                workspace_id
             );
             return;
         }
-
-        // The context field is the workspace this prompt belongs to; the scoped
-        // decision carries the same id, so the field is authoritative and the
-        // decision is the fallback when a caller built the context without one.
-        let workspace_id = self
-            .context
-            .workspace_id
-            .as_deref()
-            .unwrap_or(scoped.workspace_id.as_str());
 
         let Some(paths) = scoped_read_paths(&self.context) else {
             debug!(
@@ -1409,7 +1453,7 @@ mod tests {
     #[tokio::test]
     async fn a_permitted_scoped_read_never_falls_back_to_the_global_summary() {
         use crate::service::workspace_intelligence::scoped_read::{
-            ScopedMemoryReadContext, ScopedReadDiagnostic,
+            ScopeRoute, ScopedReadDiagnostic,
         };
         use crate::service::workspace_intelligence::scoped_read_io::read_scoped_memory;
         use crate::service::workspace_intelligence::mode::WorkspaceIntelligenceTier;
@@ -1429,10 +1473,10 @@ mod tests {
             .with_memory_enabled_for_tests(true)
             .with_scoped_read_paths_for_tests(paths);
         context.workspace_id = Some(workspace_id.to_string());
-        context.scoped_memory = Some(ScopedMemoryReadContext {
-            workspace_id: workspace_id.to_string(),
+        context.memory_route = ScopeRoute::Routed {
             tier: WorkspaceIntelligenceTier::Baseline,
-        });
+            generation: 1,
+        };
 
         let reminder = PromptBuilder::new(context)
             .build_user_context_reminder(
@@ -1453,7 +1497,7 @@ mod tests {
     #[cfg(feature = "workspace-intelligence-host")]
     #[tokio::test]
     async fn a_remote_turn_never_injects_the_scoped_memory_section() {
-        use crate::service::workspace_intelligence::scoped_read::ScopedMemoryReadContext;
+        use crate::service::workspace_intelligence::scoped_read::ScopeRoute;
         use crate::service::workspace_intelligence::mode::WorkspaceIntelligenceTier;
 
         let root = tempfile::tempdir().expect("temporary root");
@@ -1474,10 +1518,10 @@ mod tests {
                 None,
             );
         context.workspace_id = Some("workspace-fixture-remote".to_string());
-        context.scoped_memory = Some(ScopedMemoryReadContext {
-            workspace_id: "workspace-fixture-remote".to_string(),
+        context.memory_route = ScopeRoute::Routed {
             tier: WorkspaceIntelligenceTier::Intelligent,
-        });
+            generation: 1,
+        };
 
         let reminder = PromptBuilder::new(context)
             .build_user_context_reminder(
@@ -1490,6 +1534,76 @@ mod tests {
 
         assert!(!reminder.contains("## Memory"));
         assert!(!reminder.contains(MEMORY_FIXTURE_SUMMARY));
+        assert!(!reminder.contains("Scoped workspace records"));
+    }
+
+    /// AC-17/AC-20: a known record that cannot be decided is never disguised as off, so
+    /// the legacy summary stays out of the prompt as well. The fixture root still holds a
+    /// summary, so a fallback to the legacy chain would be visible in the reminder.
+    #[tokio::test]
+    async fn a_workspace_intelligence_unavailable_route_never_injects_the_legacy_summary() {
+        use crate::service::workspace_intelligence::scoped_read::ScopeRoute;
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let memory_root = root.path().join("memories");
+        write_memory_fixture(&memory_root);
+
+        let mut context = PromptBuilderContext::new("/fixtures/wi-d26/workspace", None, None)
+            .with_memory_root_for_tests(memory_root.clone())
+            .with_memory_enabled_for_tests(true);
+        context.workspace_id = Some("workspace-fixture-unavailable".to_string());
+        context.memory_route = ScopeRoute::Unavailable {
+            reason: "corrupt_record",
+        };
+
+        let reminder = PromptBuilder::new(context)
+            .build_user_context_reminder(
+                &UserContextPolicy::empty()
+                    .with_workspace_context()
+                    .with_memory_summary(),
+            )
+            .await
+            .expect("the workspace context section still produces a reminder");
+
+        assert!(
+            !reminder.contains("## Memory"),
+            "a blocked scope injects no memory section: {reminder}"
+        );
+        assert!(
+            !reminder.contains(MEMORY_FIXTURE_SUMMARY),
+            "a blocked scope never falls back to the legacy summary: {reminder}"
+        );
+        assert!(
+            !reminder.contains(&memory_root.display().to_string()),
+            "a blocked scope injects none of the legacy read-path text: {reminder}"
+        );
+        assert!(!reminder.contains("Scoped workspace records"));
+    }
+
+    /// The not-routed arm keeps the legacy section. This test sets the route explicitly,
+    /// so it proves the match arm rather than the struct default.
+    #[tokio::test]
+    async fn a_workspace_intelligence_not_routed_route_keeps_the_legacy_section() {
+        use crate::service::workspace_intelligence::scoped_read::ScopeRoute;
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let memory_root = root.path().join("memories");
+        write_memory_fixture(&memory_root);
+
+        let mut context = PromptBuilderContext::new("/fixtures/wi-d26/workspace", None, None)
+            .with_memory_root_for_tests(memory_root.clone())
+            .with_memory_enabled_for_tests(true);
+        context.workspace_id = Some("workspace-fixture-not-routed".to_string());
+        context.memory_route = ScopeRoute::NotRouted;
+
+        let reminder = PromptBuilder::new(context)
+            .build_user_context_reminder(&UserContextPolicy::empty().with_memory_summary())
+            .await
+            .expect("the legacy memory section must produce a reminder");
+
+        assert!(reminder.contains("## Memory"));
+        assert!(reminder.contains(MEMORY_FIXTURE_SUMMARY));
+        assert!(reminder.contains(&memory_root.display().to_string()));
         assert!(!reminder.contains("Scoped workspace records"));
     }
 }

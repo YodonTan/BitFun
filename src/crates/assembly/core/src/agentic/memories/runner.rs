@@ -12,9 +12,13 @@ use crate::agentic::memories::workspace::{
 use crate::agentic::persistence::PersistenceManager;
 use crate::agentic::tools::{ToolPathPolicy, ToolRuntimeRestrictions};
 use crate::agentic::SessionKind;
-use crate::infrastructure::get_path_manager_arc;
+use crate::infrastructure::{get_path_manager_arc, PathManager};
 use crate::service::config::get_global_config_service;
 use crate::service::session::SessionMemoryMode;
+use crate::service::workspace_intelligence::normalize_workspace_root_text;
+use crate::service::workspace_intelligence::scoped_read::{
+    legacy_commit_is_stale, ScopeRoute,
+};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use async_trait::async_trait;
 use log::{debug, info, warn};
@@ -25,6 +29,10 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const PHASE2_JOB_KEY: &str = MEMORY_PHASE2_GLOBAL_JOB_KEY;
+
+/// Stable code of a phase2 pass refused because a selected scope left the legacy
+/// memory chain (D26). It travels in the job's bounded retry record and in the log.
+const LEGACY_CIRCUIT_BREAK_STALE: &str = "legacy_circuit_break_stale";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Phase2RunReport {
@@ -313,6 +321,51 @@ impl MemoryPhase2Runner {
                 row.rollout_summary.len()
             );
         }
+        // D26 phase2 candidate exclusion. The routes are observed once for this
+        // pass, and a candidate owned by a scope that left the legacy chain is
+        // excluded before it can be selected, synced into the memory workspace or
+        // handed to the consolidation agent. A catalog this build cannot enumerate
+        // is a refused pass, not an empty observation: assuming nothing is blocked
+        // would consolidate a routed scope's rows into the legacy memory workspace.
+        let path_manager = get_path_manager_arc();
+        let scope_roots = match observe_phase2_scope_roots(path_manager.as_ref()).await {
+            Ok(roots) => roots,
+            Err(reason) => {
+                warn!(
+                    "Memory phase2 run skipped because the workspace scope catalog could not be read: reason={}, job_key={}",
+                    reason, PHASE2_JOB_KEY
+                );
+                return Ok(None);
+            }
+        };
+        let loaded_candidate_count = candidate_rows.len();
+        let split = partition_phase2_candidates(candidate_rows, &scope_roots);
+        log_phase2_scope_partition(&split, loaded_candidate_count, scope_roots.len());
+        if loaded_candidate_count > 0 && split.kept.is_empty() {
+            // Every candidate belongs to a blocked scope. The pass stops before the
+            // selection is persisted, so `selected_for_phase2` stays 0 on those rows as
+            // retryable evidence, and the job is closed as an explicit bounded failure
+            // instead of being left to its lease: the next pass retries after the
+            // configured delay, and the reason is readable on the job record. No new
+            // job state is invented and the consolidation agent never runs.
+            let _ = self
+                .complete_phase2_job_failure(
+                    &ownership_token,
+                    format!(
+                        "{}: all candidates belong to scopes whose legacy chain is blocked (loaded_count={}, excluded_count={})",
+                        LEGACY_CIRCUIT_BREAK_STALE, loaded_candidate_count, split.excluded.len()
+                    ),
+                )
+                .await;
+            warn!(
+                "Memory phase2 stale: all candidates belong to scopes whose legacy chain is blocked; loaded_count={}, excluded_count={}, job_key={}",
+                loaded_candidate_count,
+                split.excluded.len(),
+                PHASE2_JOB_KEY
+            );
+            return Ok(None);
+        }
+        let candidate_rows = split.kept;
         let has_candidate_rows = !candidate_rows.is_empty();
         if !has_candidate_rows {
             info!(
@@ -358,6 +411,35 @@ impl MemoryPhase2Runner {
             "Memory phase2 selection persisted: input_watermark={}",
             selection.input_watermark
         );
+
+        // D26 dispatch fence. The selection above was decided from routes observed
+        // earlier in this pass; re-resolving them here refuses a pass whose selected
+        // workspace left the legacy chain in between (a route change or a generation
+        // change). The refusal happens before any workspace-diff write and before the
+        // consolidation agent runs, and it leaves bounded retry evidence in the job
+        // instead of a partial write.
+        if let Some(stale) =
+            find_stale_selected_scope(path_manager.as_ref(), &selected, &scope_roots).await
+        {
+            let _ = self
+                .complete_phase2_job_failure(
+                    &ownership_token,
+                    format!(
+                        "{}: selected scope route changed before dispatch (observed={}, current={})",
+                        LEGACY_CIRCUIT_BREAK_STALE, stale.observed_code, stale.current_code
+                    ),
+                )
+                .await;
+            warn!(
+                "Memory phase2 dispatch refused because the scope route is stale: workspace_id={}, observed_reason={}, current_reason={}, selected_count={}, job_key={}",
+                stale.workspace_id,
+                stale.observed_code,
+                stale.current_code,
+                selected.len(),
+                PHASE2_JOB_KEY
+            );
+            return Ok(None);
+        }
 
         if has_candidate_rows {
             if let Err(error) =
@@ -846,6 +928,253 @@ async fn get_phase2_runtime_config() -> crate::service::config::types::GlobalCon
     }
 }
 
+/// One eligible catalog workspace with the memory scope route observed for it.
+///
+/// `root` is the catalog owner's normalized rendering of the persisted workspace
+/// root, kept verbatim: it is compared against a stored candidate's
+/// `workspace_path` through [`observed_root_for`] and is never used as an IO path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedScopeRoot {
+    workspace_id: String,
+    root: String,
+    route: ScopeRoute,
+}
+
+/// The observed scope root one stored candidate path belongs to, if this pass can
+/// name it.
+///
+/// This is the one comparison rule of the phase2 fence, and both sides are rendered
+/// by the same lexical owner before they meet: a stored candidate carries the native
+/// `WorkspaceInfo.root_path` spelling (`D:\repo` on Windows) while a catalog root
+/// carries the unified spelling (`D:/repo`), so comparing the raw strings would leave
+/// every real Windows candidate unmapped and the fence inert. The stored text goes
+/// through [`normalize_workspace_root_text`] and the observed root is already in that
+/// form.
+///
+/// It stays a strict, exact comparison otherwise: no case folding, no inference from a
+/// neighbouring path, and a stored text that cannot be normalized answers `None` (the
+/// caller then keeps the row and counts it as unmapped) rather than being guessed onto
+/// a scope.
+fn observed_root_for<'a>(
+    stored_path: &str,
+    observed_roots: &'a [ObservedScopeRoot],
+) -> Option<&'a ObservedScopeRoot> {
+    let normalized = normalize_workspace_root_text(stored_path)?;
+    observed_roots
+        .iter()
+        .find(|observed| observed.root == normalized)
+}
+
+/// One candidate row a phase2 pass must not consolidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExcludedPhase2Candidate {
+    session_id: String,
+    workspace_id: String,
+    reason: &'static str,
+}
+
+/// How one phase2 candidate list splits against the observed scope routes.
+///
+/// `kept` preserves the input order exactly, so an OFF-only list is unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Phase2CandidateSplit {
+    kept: Vec<MemoryPhase2CandidateRow>,
+    excluded: Vec<ExcludedPhase2Candidate>,
+    /// Rows whose stored `workspace_path` matches no observed catalog root.
+    ///
+    /// They are kept, not excluded: the interim decision excludes only what maps,
+    /// because no evidence in this tree proves that an unmapped stored path belongs
+    /// to a blocked scope (see `partition_phase2_candidates`).
+    unmapped: usize,
+}
+
+/// Splits phase2 candidates into the rows this pass may consolidate and the rows a
+/// routed scope owns (D26).
+///
+/// The decision is a pure function of the stored `workspace_path`, the observed
+/// catalog roots and the routes observed for them, so it can be tested without a
+/// database, a filesystem or a clock:
+///
+/// - a candidate whose stored path names one observed catalog root whose route blocks
+///   the legacy chain is excluded, and the reason it was excluded is kept for the log;
+/// - a candidate whose stored path names one observed catalog root that keeps the
+///   legacy chain is kept, which is every OFF and never-switched workspace;
+/// - a candidate whose stored path names no observed root — including a text that
+///   cannot be rendered as an absolute root at all — is kept and counted as unmapped.
+///
+/// The mapping is [`observed_root_for`], the one comparison rule shared with the
+/// dispatch fence.
+///
+/// The unmapped rule is deliberate and is **not** a settled answer. The legacy rows
+/// carry a workspace path and nothing else, so a stored path that the catalog does
+/// not render identically (a relocated workspace, a workspace this host no longer
+/// lists, a path outside every observed root) cannot be attributed to a scope from
+/// evidence available here. Attribution semantics for that case (II-1) are still
+/// pending, so this fence excludes only what it can prove and never guesses: the
+/// count is reported as a diagnostic and those rows stay on the legacy chain.
+fn partition_phase2_candidates(
+    rows: Vec<MemoryPhase2CandidateRow>,
+    observed_roots: &[ObservedScopeRoot],
+) -> Phase2CandidateSplit {
+    let mut split = Phase2CandidateSplit {
+        kept: Vec::with_capacity(rows.len()),
+        ..Default::default()
+    };
+    for row in rows {
+        match observed_root_for(&row.workspace_path, observed_roots) {
+            Some(observed) if observed.route.blocks_legacy_chain() => {
+                split.excluded.push(ExcludedPhase2Candidate {
+                    session_id: row.session_id,
+                    workspace_id: observed.workspace_id.clone(),
+                    reason: observed.route.diagnostic_code(),
+                });
+            }
+            Some(_) => split.kept.push(row),
+            None => {
+                split.unmapped += 1;
+                split.kept.push(row);
+            }
+        }
+    }
+    split
+}
+
+/// Reads the eligible catalog workspaces of this host as `(workspace id, root
+/// rendering)` pairs.
+///
+/// A catalog that cannot be enumerated is an error, never an empty observation: an
+/// empty observation would claim that no candidate belongs to a blocked scope.
+///
+/// A build without the workspace-intelligence host cannot read a scope route at all,
+/// so it observes no workspace: no candidate can be shown to belong to a blocked
+/// scope and the phase2 pass keeps today's behavior byte for byte. That build cannot
+/// read scoped content either, so no scope of it can be routed to the new path.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+async fn read_observed_workspaces(
+    paths: &PathManager,
+) -> Result<Vec<(String, String)>, &'static str> {
+    use crate::service::workspace_intelligence::catalog_readonly::read_persisted_catalog;
+
+    let catalog = read_persisted_catalog(paths)
+        .await
+        .map_err(|error| error.code())?;
+    Ok(catalog
+        .eligible()
+        .map(|workspace| (workspace.id().to_owned(), workspace.root().to_owned()))
+        .collect())
+}
+
+#[cfg(not(all(feature = "workspace-intelligence-host", feature = "agent-runtime")))]
+async fn read_observed_workspaces(
+    _paths: &PathManager,
+) -> Result<Vec<(String, String)>, &'static str> {
+    Ok(Vec::new())
+}
+
+/// Reads the eligible catalog workspaces of this host and the memory scope route of
+/// each one, once per phase2 pass (D26).
+async fn observe_phase2_scope_roots(
+    paths: &PathManager,
+) -> Result<Vec<ObservedScopeRoot>, &'static str> {
+    let mut observed = Vec::new();
+    for (workspace_id, root) in read_observed_workspaces(paths).await? {
+        // The catalog owner already renders this root through the same lexical rule,
+        // so this is idempotent. It is done anyway because both sides of the candidate
+        // comparison must be one form: a root that cannot be rendered is observed as
+        // no scope at all, which keeps its rows on the legacy chain instead of
+        // excluding them on a guess.
+        let Some(root) = normalize_workspace_root_text(&root) else {
+            debug!(
+                "Memory phase2 scope observation skipped an unrenderable workspace root: workspace_id={}, reason=root_not_renderable",
+                workspace_id
+            );
+            continue;
+        };
+        let route = super::service::resolve_workspace_scope_route(paths, &workspace_id).await;
+        observed.push(ObservedScopeRoot {
+            workspace_id,
+            root,
+            route,
+        });
+    }
+    Ok(observed)
+}
+
+/// Logs how one candidate list split against the observed scope routes.
+///
+/// A pass that observed no scope keeps its historical log output: a build without the
+/// workspace-intelligence host, and a host whose catalog holds no eligible workspace,
+/// can attribute no candidate to a scope, so this fence excluded nothing and the new
+/// diagnostic would only describe its own absence.
+fn log_phase2_scope_partition(
+    split: &Phase2CandidateSplit,
+    loaded_count: usize,
+    observed_scope_count: usize,
+) {
+    if observed_scope_count == 0 || (split.excluded.is_empty() && split.unmapped == 0) {
+        return;
+    }
+    info!(
+        "Memory phase2 scope exclusion applied: loaded_count={}, kept_count={}, excluded_count={}, unmapped_count={}",
+        loaded_count,
+        split.kept.len(),
+        split.excluded.len(),
+        split.unmapped
+    );
+    for excluded in &split.excluded {
+        debug!(
+            "Memory phase2 candidate excluded because its scope blocks the legacy memory chain: session_id={}, workspace_id={}, reason={}",
+            excluded.session_id, excluded.workspace_id, excluded.reason
+        );
+    }
+    if split.unmapped > 0 {
+        debug!(
+            "Memory phase2 candidates kept without a mapped scope route: unmapped_count={}, reason=workspace_path_unmapped (II-1 attribution pending; kept on the legacy chain)",
+            split.unmapped
+        );
+    }
+}
+
+/// One selected candidate whose workspace scope left the legacy chain between the
+/// candidate split and the dispatch (D26).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StaleSelectedScope {
+    workspace_id: String,
+    observed_code: &'static str,
+    current_code: &'static str,
+}
+
+/// Finds the first selected candidate whose workspace scope is stale for a legacy
+/// dispatch.
+///
+/// The route is resolved again for every selected workspace, and the same commit
+/// predicate the phase1 write uses decides staleness, so a route change and a
+/// generation change are both refused. A selected candidate whose stored path names
+/// no observed root (by the same [`observed_root_for`] rule the candidate partition
+/// uses) cannot be re-resolved and is skipped for the same reason it was kept: II-1
+/// attribution is pending and this fence does not guess.
+async fn find_stale_selected_scope(
+    paths: &PathManager,
+    selected: &[MemoryPhase2CandidateRow],
+    observed_roots: &[ObservedScopeRoot],
+) -> Option<StaleSelectedScope> {
+    for row in selected {
+        let Some(observed) = observed_root_for(&row.workspace_path, observed_roots) else {
+            continue;
+        };
+        let current =
+            super::service::resolve_workspace_scope_route(paths, &observed.workspace_id).await;
+        if legacy_commit_is_stale(&observed.route, &current) {
+            return Some(StaleSelectedScope {
+                workspace_id: observed.workspace_id.clone(),
+                observed_code: observed.route.diagnostic_code(),
+                current_code: current.diagnostic_code(),
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1320,5 +1649,253 @@ mod tests {
         .await
         .unwrap();
         assert!(summary.starts_with("v1\n"));
+    }
+
+    /// One synthetic phase2 candidate row for the scope-partition tests.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    fn candidate_row(session_id: &str, workspace_path: &str) -> MemoryPhase2CandidateRow {
+        MemoryPhase2CandidateRow {
+            session_id: session_id.to_string(),
+            workspace_path: workspace_path.to_string(),
+            rollout_path: format!("{workspace_path}/sessions/{session_id}"),
+            source_updated_at_unix_secs: 1_775_204_205,
+            raw_memory: format!("memory {session_id}"),
+            rollout_summary: format!("summary {session_id}"),
+            rollout_slug: Some(format!("slug-{session_id}")),
+            generated_at_unix_secs: 1_775_204_206,
+            usage_count: 1,
+            last_usage_unix_secs: None,
+            selected_for_phase2: 0,
+            selected_for_phase2_source_updated_at: None,
+        }
+    }
+
+    /// D26/AC-16, AC-19: the candidate partition excludes a blocked scope, keeps an
+    /// off scope and keeps a row it cannot map.
+    ///
+    /// The routes come from the real catalog reader and the real control record, so
+    /// the split is decided from the same persisted facts a phase2 pass reads. The
+    /// candidate rows are built from the PRODUCTION spelling of a workspace root — the
+    /// native `WorkspaceInfo.root_path` rendering a phase1 row stores — and not from
+    /// the catalog's already-normalized string, so this test fails if the two sides
+    /// are ever compared without the shared lexical rule. The unmapped row is kept on
+    /// purpose: II-1 attribution is pending, and this fence excludes only what it can
+    /// prove.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn memory_phase2_workspace_intelligence_partition_excludes_blocked_and_keeps_unmapped() {
+        use crate::service::workspace_intelligence::host_fixture;
+
+        const ROUTED_WORKSPACE_ID: &str = "workspace-phase2-routed";
+        const OFF_WORKSPACE_ID: &str = "workspace-phase2-off";
+
+        let temp = tempdir().unwrap();
+        let paths = host_fixture::test_path_manager(temp.path());
+        for workspace_id in [ROUTED_WORKSPACE_ID, OFF_WORKSPACE_ID] {
+            host_fixture::seed_local_workspace(
+                paths.as_ref(),
+                workspace_id,
+                &temp.path().join(workspace_id),
+            )
+            .await
+            .expect("the fixture seeds one local workspace");
+        }
+        host_fixture::enable_workspace(paths.as_ref(), ROUTED_WORKSPACE_ID)
+            .await
+            .expect("the fixture enables the routed scope");
+        host_fixture::disable_workspace(paths.as_ref(), OFF_WORKSPACE_ID, None)
+            .await
+            .expect("the fixture disables the off scope");
+
+        let observed = observe_phase2_scope_roots(paths.as_ref())
+            .await
+            .expect("the seeded catalog is readable");
+        // The production spelling a phase1 row carries: the native rendering of the
+        // persisted workspace root, exactly as `session_roots` hands it to
+        // `process_single_session`.
+        let stored_root = |workspace_id: &str| {
+            temp.path()
+                .join(workspace_id)
+                .to_string_lossy()
+                .to_string()
+        };
+        let routed_root = stored_root(ROUTED_WORKSPACE_ID);
+        let off_root = stored_root(OFF_WORKSPACE_ID);
+        assert!(
+            observed
+                .iter()
+                .find(|scope| scope.workspace_id == ROUTED_WORKSPACE_ID)
+                .is_some_and(|scope| scope.route.blocks_legacy_chain()),
+            "an enabled scope must be observed as blocking the legacy chain"
+        );
+        assert!(
+            observed
+                .iter()
+                .find(|scope| scope.workspace_id == OFF_WORKSPACE_ID)
+                .is_some_and(|scope| scope.route.permits_legacy_memory()),
+            "an explicitly disabled scope must stay on the legacy chain"
+        );
+
+        // On Windows the stored spelling carries backslashes and the catalog spelling
+        // does not, which is the case a raw string comparison gets wrong. The row below
+        // must still map, so this branch proves the shared rule is doing the work.
+        #[cfg(windows)]
+        {
+            let catalog_root = observed
+                .iter()
+                .find(|scope| scope.workspace_id == ROUTED_WORKSPACE_ID)
+                .map(|scope| scope.root.as_str())
+                .expect("the routed workspace is in the catalog");
+            assert!(
+                routed_root.contains('\\'),
+                "the production spelling keeps native separators: {routed_root:?}"
+            );
+            assert_ne!(
+                routed_root, catalog_root,
+                "the two owner spellings differ on Windows before normalization"
+            );
+            assert_eq!(
+                observed_root_for(&routed_root, &observed)
+                    .map(|scope| scope.workspace_id.as_str()),
+                Some(ROUTED_WORKSPACE_ID),
+                "a natively spelled candidate path must still map to its scope"
+            );
+        }
+
+        let unmapped_root = temp
+            .path()
+            .join("workspace-not-in-catalog")
+            .to_string_lossy()
+            .to_string();
+        let rows = vec![
+            candidate_row("session-routed", &routed_root),
+            candidate_row("session-off", &off_root),
+            candidate_row("session-unmapped", &unmapped_root),
+        ];
+
+        let split = partition_phase2_candidates(rows, &observed);
+
+        assert_eq!(split.excluded.len(), 1);
+        assert_eq!(split.excluded[0].session_id, "session-routed");
+        assert_eq!(split.excluded[0].workspace_id, ROUTED_WORKSPACE_ID);
+        assert_eq!(split.excluded[0].reason, "routed");
+        assert_eq!(split.unmapped, 1, "the unmapped row is counted");
+        assert_eq!(
+            split
+                .kept
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["session-off", "session-unmapped"],
+            "the off row and the unmapped row are kept in their original order"
+        );
+
+        // A stored path with one trailing separator names the same workspace, so it
+        // maps to the same scope on every platform: excluded when that scope is routed,
+        // kept when it is off.
+        let trailing = |workspace_id: &str| {
+            format!("{}{}", stored_root(workspace_id), std::path::MAIN_SEPARATOR)
+        };
+        let with_trailing_separator = vec![
+            candidate_row("session-routed-trailing", &trailing(ROUTED_WORKSPACE_ID)),
+            candidate_row("session-off-trailing", &trailing(OFF_WORKSPACE_ID)),
+        ];
+        let split = partition_phase2_candidates(with_trailing_separator, &observed);
+        assert_eq!(
+            split
+                .excluded
+                .iter()
+                .map(|excluded| excluded.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["session-routed-trailing"],
+            "a trailing separator must not turn a routed row into an unmapped one"
+        );
+        assert_eq!(
+            split
+                .kept
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["session-off-trailing"],
+            "the off row stays on the legacy chain whatever separator it was stored with"
+        );
+        assert_eq!(split.unmapped, 0);
+
+        // An all-blocked list leaves nothing to consolidate: the pass stops before
+        // persisting a selection, so those rows stay retryable evidence.
+        let all_blocked = vec![candidate_row("session-routed-2", &routed_root)];
+        let split = partition_phase2_candidates(all_blocked, &observed);
+        assert!(split.kept.is_empty());
+        assert_eq!(split.excluded.len(), 1);
+        assert_eq!(split.unmapped, 0);
+    }
+
+    /// D26/AC-18: a workspace that switches between the candidate split and the
+    /// dispatch makes the pass stale, so the consolidation agent never runs.
+    ///
+    /// The selected rows are built from the production spelling of the workspace root,
+    /// so the re-resolved fence is exercised through the same lexical rule a real
+    /// phase2 pass uses.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn memory_phase2_workspace_intelligence_dispatch_fence_refuses_a_scope_that_switched() {
+        use crate::service::workspace_intelligence::host_fixture;
+
+        const WORKSPACE_ID: &str = "workspace-phase2-switch";
+
+        let temp = tempdir().unwrap();
+        let paths = host_fixture::test_path_manager(temp.path());
+        host_fixture::seed_local_workspace(
+            paths.as_ref(),
+            WORKSPACE_ID,
+            &temp.path().join(WORKSPACE_ID),
+        )
+        .await
+        .expect("the fixture seeds one local workspace");
+        host_fixture::disable_workspace(paths.as_ref(), WORKSPACE_ID, None)
+            .await
+            .expect("the fixture disables the scope");
+
+        let observed = observe_phase2_scope_roots(paths.as_ref())
+            .await
+            .expect("the seeded catalog is readable");
+        let workspace_root = temp
+            .path()
+            .join(WORKSPACE_ID)
+            .to_string_lossy()
+            .to_string();
+        let selected = vec![candidate_row("session-switch", &workspace_root)];
+        assert_eq!(
+            find_stale_selected_scope(paths.as_ref(), &selected, &observed).await,
+            None,
+            "a selected row of an off scope is not stale"
+        );
+
+        // The user switches the scope on while the pass runs, which is exactly the
+        // in-flight case AC-18 refuses.
+        host_fixture::enable_workspace(paths.as_ref(), WORKSPACE_ID)
+            .await
+            .expect("the fixture enables the scope");
+        let stale = find_stale_selected_scope(paths.as_ref(), &selected, &observed)
+            .await
+            .expect("a selected row of a routed scope is stale");
+        assert_eq!(stale.workspace_id, WORKSPACE_ID);
+        assert_eq!(stale.observed_code, "not_routed");
+        assert_eq!(stale.current_code, "routed");
+
+        // A row no observed scope maps to cannot be re-resolved and stays kept, the
+        // same interim rule the candidate partition applies.
+        let unmapped = vec![candidate_row(
+            "session-unmapped",
+            &temp
+                .path()
+                .join("workspace-not-in-catalog")
+                .to_string_lossy()
+                .to_string(),
+        )];
+        assert_eq!(
+            find_stale_selected_scope(paths.as_ref(), &unmapped, &observed).await,
+            None
+        );
     }
 }

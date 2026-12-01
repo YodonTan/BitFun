@@ -70,6 +70,7 @@ use crate::service::instruction_context::{
     build_workspace_instruction_files_context_detailed,
     build_workspace_instruction_files_context_with_fs, InstructionContextBuild,
 };
+use crate::service::workspace_intelligence::scoped_read::ScopeRoute;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use crate::util::token_counter::TokenCounter;
 use crate::util::types::Message as AIMessage;
@@ -712,6 +713,42 @@ struct RoundExecutionModel {
     client: RoundExecutionClient,
     model_facts: PrimaryModelFacts,
     routing: Option<openbitfun_events::agentic::ModelRoutingDecision>,
+}
+
+/// The user-context cache identity of one prompt, fenced by the memory circuit route.
+///
+/// The agent's own scope key is the base identity, and this adds exactly the facts that
+/// can change the user-context text: the remote connection of a remote turn first, then
+/// the memory circuit fence of a routed or unavailable scope (D26). A not-routed scope
+/// contributes no fence, so an off or never-routed workspace keeps the byte-identical
+/// identity it had before the route existed, while a switch to the new memory path, a
+/// control-generation advance or an unreadable record changes the scope key and can
+/// therefore never serve a user-context cached under the legacy chain (AC-23).
+///
+/// The fence is the route's own value, which carries the workspace id plus the
+/// generation or the reason code and nothing else; this function adds no path and
+/// re-reads no record.
+fn user_context_identity_for_prompt(
+    base: UserContextCacheIdentity,
+    workspace_id: Option<&str>,
+    route: &ScopeRoute,
+    remote_connection: Option<&str>,
+) -> UserContextCacheIdentity {
+    let mut scope_key = base.scope_key;
+    // Append the remote connection to the cache scope so a failed overlay (cached
+    // without remote hints) does not persist across reconnects.
+    if let Some(connection) = remote_connection {
+        scope_key = format!("{}|remote:{}", scope_key, connection);
+    }
+    // Without a workspace id there is no fence value to append, and a scope cannot be
+    // routed without one: the identity stays what it was.
+    let Some(workspace_id) = workspace_id else {
+        return UserContextCacheIdentity::new(scope_key);
+    };
+    match route.cache_fence(workspace_id) {
+        Some(fence) => UserContextCacheIdentity::new(format!("{}|{}", scope_key, fence)),
+        None => UserContextCacheIdentity::new(scope_key),
+    }
 }
 
 /// Execution engine
@@ -1715,19 +1752,12 @@ impl ExecutionEngine {
                 session_id
             );
         }
-        let user_context_identity = {
-            let base_identity = current_agent.user_context_cache_identity();
-            // Append the remote connection to the cache scope so a failed overlay
-            // (cached without remote hints) does not persist across reconnects.
-            if let Some(connection) = &remote_connection_for_cache {
-                UserContextCacheIdentity::new(format!(
-                    "{}|remote:{}",
-                    base_identity.scope_key, connection
-                ))
-            } else {
-                base_identity
-            }
-        };
+        let user_context_identity = user_context_identity_for_prompt(
+            current_agent.user_context_cache_identity(),
+            prompt_context.workspace_id.as_deref(),
+            &prompt_context.memory_route,
+            remote_connection_for_cache.as_deref(),
+        );
         let user_context = if let Some(cached_user_context) = self
             .session_manager
             .cached_user_context(session_id, &user_context_identity)
@@ -6150,8 +6180,9 @@ mod tests {
         build_skill_agent_tool_listing_sections_from_snapshot, deferred_tool_listing_reminder,
         manual_compaction_terminal_error, reached_fixed_model_round_limit,
         resolve_round_permission_mode, runtime_context_needs_for_manifest,
-        skill_agent_listing_reminders, CompressionTriggerBudget, ContextHealthSnapshot,
-        ExecutionEngine, ExecutionEngineConfig, RoundResult, TurnPromptScaffold,
+        skill_agent_listing_reminders, user_context_identity_for_prompt, CompressionTriggerBudget,
+        ContextHealthSnapshot, ExecutionEngine, ExecutionEngineConfig, RoundResult,
+        TurnPromptScaffold,
     };
     use crate::agentic::agents::{
         PrependedPromptReminders, PromptBuilderContext, ToolListingSections, UserContextPolicy,
@@ -8758,6 +8789,118 @@ mod tests {
         let request_context = ExecutionEngine::model_request_context("session-1", &context);
 
         assert_eq!(request_context.output_schema, Some(schema));
+    }
+
+    /// AC-23 at the cache-identity level: a not-routed scope keeps exactly today's
+    /// user-context identity, while a routed or unavailable scope changes it. A cached
+    /// legacy user-context therefore cannot survive a switch to the new memory path, a
+    /// control-generation advance or an unreadable control record.
+    #[test]
+    fn workspace_intelligence_user_context_identity_fence_tracks_route_and_generation() {
+        use crate::agentic::session::UserContextCacheIdentity;
+        use crate::service::workspace_intelligence::mode::WorkspaceIntelligenceTier;
+        use crate::service::workspace_intelligence::scoped_read::ScopeRoute;
+
+        let base = UserContextCacheIdentity::new("agent:fixture");
+        let workspace_id = Some("workspace-fixture-d26");
+        let routed_1 = ScopeRoute::Routed {
+            tier: WorkspaceIntelligenceTier::Intelligent,
+            generation: 1,
+        };
+        let routed_2 = ScopeRoute::Routed {
+            tier: WorkspaceIntelligenceTier::Intelligent,
+            generation: 2,
+        };
+        let unavailable = ScopeRoute::Unavailable {
+            reason: "corrupt_record",
+        };
+        let unavailable_other = ScopeRoute::Unavailable {
+            reason: "schema_version_unsupported",
+        };
+
+        // Off and never-routed scopes: byte-identical to today's identity, with and
+        // without the remote connection suffix.
+        let not_routed = user_context_identity_for_prompt(
+            base.clone(),
+            workspace_id,
+            &ScopeRoute::NotRouted,
+            None,
+        );
+        assert_eq!(
+            not_routed, base,
+            "a not-routed scope gains no cache identity"
+        );
+        let not_routed_remote = user_context_identity_for_prompt(
+            base.clone(),
+            workspace_id,
+            &ScopeRoute::NotRouted,
+            Some("dev-server"),
+        );
+        assert_eq!(
+            not_routed_remote,
+            UserContextCacheIdentity::new(format!("{}|remote:dev-server", base.scope_key)),
+            "a remote turn of a not-routed scope keeps today's identity exactly"
+        );
+
+        let fence_1 =
+            user_context_identity_for_prompt(base.clone(), workspace_id, &routed_1, None);
+        let fence_2 =
+            user_context_identity_for_prompt(base.clone(), workspace_id, &routed_2, None);
+        let fence_unavailable =
+            user_context_identity_for_prompt(base.clone(), workspace_id, &unavailable, None);
+        let fence_unavailable_other = user_context_identity_for_prompt(
+            base.clone(),
+            workspace_id,
+            &unavailable_other,
+            None,
+        );
+
+        assert_ne!(
+            fence_1, not_routed,
+            "a switch to the new memory path must not reuse the legacy identity"
+        );
+        assert_ne!(
+            fence_1, fence_2,
+            "a control-generation advance must fence the cached user context"
+        );
+        assert_ne!(
+            fence_1, fence_unavailable,
+            "a route state change must fence the cached user context"
+        );
+        assert_ne!(
+            fence_unavailable, fence_unavailable_other,
+            "an unavailable reason change must fence the cached user context"
+        );
+        assert_eq!(
+            fence_1,
+            UserContextCacheIdentity::new(format!(
+                "{}|wi:workspace-fixture-d26:routed:1",
+                base.scope_key
+            )),
+            "a routed scope appends the route fence after the base identity"
+        );
+
+        let routed_remote = user_context_identity_for_prompt(
+            base.clone(),
+            workspace_id,
+            &routed_1,
+            Some("dev-server"),
+        );
+        assert_eq!(
+            routed_remote,
+            UserContextCacheIdentity::new(format!(
+                "{}|remote:dev-server|wi:workspace-fixture-d26:routed:1",
+                base.scope_key
+            )),
+            "a remote turn keeps the remote suffix and then appends the fence"
+        );
+
+        // Without a workspace id there is no fence value, which is the identity the
+        // agent already had; a scope cannot be routed without one.
+        assert_eq!(
+            user_context_identity_for_prompt(base.clone(), None, &routed_1, None),
+            base
+        );
     }
 
     fn command_result(tool_name: &str, success: bool, exit_code: Option<i32>) -> Message {
