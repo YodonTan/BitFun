@@ -22,6 +22,7 @@ pub mod surface;
 pub mod token_estimate;
 pub mod tool_image_attachment;
 pub mod tool_presentation;
+pub mod user_message_provenance;
 pub mod worktree;
 
 pub use ai::{

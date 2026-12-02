@@ -179,6 +179,10 @@ const SERVICES_CORE_TOKIO_FEATURES = new Map([
   ['json-io', ['fs', 'rt', 'sync', 'time']],
   // Scoped workspace-intelligence facts reuse the reviewed atomic JSON IO closure; no processes or network.
   ['workspace-intelligence-store', ['fs', 'rt', 'sync', 'time']],
+  // The rules sidecar composes only the reviewed atomic JSON IO owner through
+  // `json-io`, which is what brings tokio/fs, tokio/rt, tokio/sync and tokio/time
+  // (plus fs2 and windows); no processes, network or runtime ownership.
+  ['workspace-intelligence-rules-sidecar', ['fs', 'rt', 'sync', 'time']],
   // Governed commits inherit exactly the json-io closure through the control store.
   ['workspace-intelligence-commit', ['fs', 'rt', 'sync', 'time']],
   ['workspace-intelligence-claim', ['fs', 'rt', 'sync', 'time']],

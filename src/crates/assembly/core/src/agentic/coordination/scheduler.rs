@@ -456,6 +456,25 @@ impl Drop for RecoveryActiveTurnAdmission {
     }
 }
 
+
+/// Metadata `kind` value that marks the app-generated `/init` prompt.
+///
+/// `/init` submits a fixed instruction through an attested desktop-UI policy, so the persisted
+/// turn also carries the owner-written provenance record of a direct desktop submission. The
+/// text is not the user's, so the turn is marked here instead: without this marker a reader that
+/// admits desktop-UI user text (the rules-learning input) learns from the instruction and cites
+/// a provenance id that names text the human never typed. The spelling is repeated once in
+/// `service::workspace_intelligence::rules_contract`, whose marker table pins it by test.
+pub(crate) const INIT_AGENTS_MD_METADATA_KIND: &str = "init_agents_md";
+
+/// User-message metadata of the `/init` turn.
+///
+/// The one caller is `submit_init_agents_md`, and a test asserts the exact object this returns,
+/// so the marker cannot be dropped from the submission without failing that test.
+fn init_agents_md_user_message_metadata() -> serde_json::Value {
+    serde_json::json!({ "kind": INIT_AGENTS_MD_METADATA_KIND })
+}
+
 fn queued_submission_outcome(
     session_id: String,
     resolved_turn_id: String,
@@ -966,7 +985,9 @@ impl DialogScheduler {
             remote_ssh_host,
             policy,
             None,
-            None,
+            // The prompt is app-generated, so the turn carries its synthetic marker on top of
+            // the provenance record the submission owner writes for this policy.
+            Some(init_agents_md_user_message_metadata()),
             prepended_messages,
             None,
         )
@@ -3812,6 +3833,73 @@ mod tests {
             QueuedTurnExecution::default(),
             QueuedTurnExecution::Standard
         ));
+    }
+
+
+    /// The persisted spelling of the `/init` marker is a contract with the rules-learning marker
+    /// table: a rename would silently re-open the admission hole this marker closes.
+    #[test]
+    fn init_agents_md_marker_kind_is_the_documented_spelling() {
+        assert_eq!(INIT_AGENTS_MD_METADATA_KIND, "init_agents_md");
+        assert_eq!(
+            init_agents_md_user_message_metadata(),
+            serde_json::json!({ "kind": "init_agents_md" })
+        );
+    }
+
+    /// `/init` submits a fixed instruction under an attested desktop-UI policy, so the persisted
+    /// turn otherwise looks exactly like a direct human prompt to the rules-learning input: it
+    /// carries the provenance record of a desktop submission and no marker. The submission must
+    /// keep passing the synthetic marker, or the instruction becomes learning material whose
+    /// cited provenance id names text the user never typed.
+    #[tokio::test]
+    async fn init_agents_md_submission_marks_its_synthetic_prompt() {
+        let (scheduler, manager, _, root) = test_scheduler();
+        let workspace = fixture_workspace_dir(root.path().join("init-marker"));
+        let session = manager
+            .create_session(
+                "Owner".into(),
+                "Standard".into(),
+                SessionConfig {
+                    tool_presentation_mode: Default::default(),
+                    workspace_path: Some(workspace.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create session");
+        manager
+            .update_session_state(
+                &session.session_id,
+                SessionState::Processing {
+                    current_turn_id: "running".into(),
+                    phase: ProcessingPhase::Thinking,
+                },
+            )
+            .await
+            .expect("mark the session busy so the init turn is queued instead of started");
+
+        let outcome = scheduler
+            .submit_init_agents_md(
+                session.session_id.clone(),
+                Some(workspace.to_string_lossy().into_owned()),
+                None,
+                None,
+                DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi),
+            )
+            .await
+            .expect("submit /init");
+
+        let DialogSubmitOutcome::Queued { turn_id, .. } = outcome else {
+            panic!("a busy session must queue the init turn, got {outcome:?}");
+        };
+        let queued = remove_queued_turn_by_id(&scheduler.queues, &session.session_id, &turn_id)
+            .expect("the queued init turn");
+        assert_eq!(
+            queued.user_message_metadata,
+            Some(init_agents_md_user_message_metadata()),
+            "the /init turn must carry exactly its synthetic marker"
+        );
     }
 
     #[tokio::test]

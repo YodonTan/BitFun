@@ -537,6 +537,16 @@ impl HostCore {
         self.advance_cursors(&published, &bindings, &mut cursors)
             .await;
 
+        // The rules stage runs after the source cursors of this pass, for the same published
+        // set, and under the same in-flight account, so a drain waits for it instead of racing
+        // it. It holds no book lock. It reads no user text, calls no model and writes no
+        // cursor: no owner holds the durable per-item processing record it would have to
+        // record a disposition in, so an eligible scope is refused and every input stays
+        // pending. The single position this stage used to write into the cursor column is
+        // gone, replaced by the per-item record that has to exist first.
+        #[cfg(feature = "ai-adapter-runtime")]
+        self.run_rules_stage(&published, &bindings).await;
+
         #[cfg(test)]
         if let Some(book_pause) = self.before_book.as_ref() {
             // Test-only: every claim of this pass is committed and the book has

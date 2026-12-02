@@ -290,6 +290,44 @@ pub(crate) mod cursor_record;
 #[allow(dead_code)]
 #[cfg(feature = "workspace-intelligence-host")]
 pub(crate) mod cursor_consumer;
+// Rules-learning input contract (shared values, bounds, rejection reasons, counters), the pure
+// eligibility projection over one persisted turn and the deterministic bounded batch
+// projection. No model call, no persistence, no host entry point and no consumer yet.
+#[allow(dead_code)]
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) mod rules_contract;
+#[allow(dead_code)]
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) mod rules_input;
+#[allow(dead_code)]
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) mod rules_batch;
+// The scan's dual-cursor seam: verify a settled position, freeze the upper bound of one batch,
+// page the bounded interval in authoritative order and map the candidate owner's acceptance into
+// the rule sidecar store. Pure except for that one acceptance call; no model call, no Session read
+// and no host trigger, so no production caller reaches it in this build.
+#[allow(dead_code)]
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) mod rules_cursor;
+// The one generation request: the documented system prompt plus the deterministic user payload
+// that carries every admitted item verbatim. Pure, no model call, no persistence and no consumer
+// yet.
+#[allow(dead_code)]
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) mod rules_request;
+// Structured-output validation: it closes the provenance of every rule it returns against the
+// batch that was actually sent. Pure like the input contract; no model call and no consumer yet.
+#[allow(dead_code)]
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) mod rules_candidates;
+// The explicit workspace model seam: re-resolve the workspace's own model reference at call
+// time, then one attempt through one aggregate entry point. Gated on `ai-adapter-runtime` as
+// well, because the client type and the client factory belong to that capability and the host
+// feature deliberately does not carry it: a host-only build must not compile a model call it
+// cannot make.
+#[allow(dead_code)]
+#[cfg(all(feature = "workspace-intelligence-host", feature = "ai-adapter-runtime"))]
+pub(crate) mod rules_model;
 #[allow(dead_code)]
 #[cfg(feature = "workspace-intelligence-control")]
 pub(crate) mod control;

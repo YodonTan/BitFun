@@ -503,6 +503,10 @@ workspace-intelligence-host = [
     "openbitfun-services-core/workspace-persistence",
     "openbitfun-services-core/local-storage",
     "openbitfun-services-core/runtime-ownership",
+    # The rules scan's durable sidecar: the per-Session settled and frozen cursors plus the
+    # accepted candidates. The host feature is its only consumer in this crate, so the capability
+    # is attached here rather than to `default` or to a product capability.
+    "openbitfun-services-core/workspace-intelligence-rules-sidecar",
     "tokio/macros",
     "tokio/rt",
     "tokio/sync",

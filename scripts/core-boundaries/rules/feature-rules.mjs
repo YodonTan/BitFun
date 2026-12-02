@@ -92,6 +92,7 @@ export const optionalDependencyFeatureOwnerRules = [
           'resource-capacity',
           'workspace-identity',
           'workspace-intelligence-cognition',
+          'workspace-intelligence-rules-sidecar',
           'workspace-intelligence-store',
           'workspace-transfer',
         ],
@@ -1719,6 +1720,14 @@ export const coreClosedFeatureProfileRules = [
   },
   {
     manifestPath: 'src/crates/services/services-core/Cargo.toml',
+    featureName: 'workspace-intelligence-rules-sidecar',
+    requiredFeatureRefs: ['json-io', 'dep:sha2'],
+    exact: true,
+    reason:
+      'services-core workspace-intelligence-rules-sidecar must own only the durable per-Session settled and frozen rule cursors plus the accepted-candidate sidecar over generic atomic JSON IO and content hashing, without product policy, rule generation, runtime, process, network, or a second control write path',
+  },
+  {
+    manifestPath: 'src/crates/services/services-core/Cargo.toml',
     featureName: 'workspace-intelligence-commit',
     requiredFeatureRefs: ['workspace-intelligence-store', 'workspace-intelligence-cognition'],
     allowedTransitiveFeatureRefs: ['json-io'],
@@ -1807,6 +1816,7 @@ export const coreClosedFeatureProfileRules = [
       'openbitfun-services-core/workspace-persistence',
       'openbitfun-services-core/local-storage',
       'openbitfun-services-core/runtime-ownership',
+      'openbitfun-services-core/workspace-intelligence-rules-sidecar',
       'tokio/macros',
       'tokio/rt',
       'tokio/sync',
@@ -1814,7 +1824,7 @@ export const coreClosedFeatureProfileRules = [
     ],
     exact: true,
     reason:
-      'openbitfun-core workspace-intelligence-host must select exactly the host anchor, control/cognition/commit/claim owners, the persisted workspace registry, local storage, runtime ownership and the four Tokio capabilities it uses, without a workspace runtime, an agent tool contract, a process runtime, a scheduler, a second control write path, or UI',
+      'openbitfun-core workspace-intelligence-host must select exactly the host anchor, control/cognition/commit/claim owners, the rule-sidecar storage owner, the persisted workspace registry, local storage, runtime ownership and the four Tokio capabilities it uses, without a workspace runtime, an agent tool contract, a process runtime, a scheduler, a second control write path, or UI',
   },
   {
     manifestPath: 'src/crates/assembly/core/Cargo.toml',

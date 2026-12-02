@@ -769,7 +769,10 @@ function parseManifestFeatures(manifest) {
   const features = {};
 
   for (const match of section.matchAll(/^([a-zA-Z0-9_-]+)\s*=\s*\[([\s\S]*?)\]/gm)) {
-    features[match[1]] = [...match[2].matchAll(/["']([^"']+)["']/g)].map((value) => value[1]);
+    // Feature arrays may carry explanatory comments; strip them first so an
+    // apostrophe inside a comment is not read as a quoted feature reference.
+    const body = match[2].replace(/^\s*#.*$/gm, '');
+    features[match[1]] = [...body.matchAll(/["']([^"']+)["']/g)].map((value) => value[1]);
   }
 
   return features;
@@ -4315,6 +4318,7 @@ test('Services Core accepts only the reviewed feature-owned Tokio runtime graph'
       'routing-state': ['json-io'],
       'resource-capacity': ['json-io'],
       'workspace-intelligence-store': ['json-io', 'dep:sha2'],
+      'workspace-intelligence-rules-sidecar': ['json-io', 'dep:sha2'],
       'workspace-intelligence-cognition': ['dep:rusqlite', 'dep:sha2'],
       'workspace-intelligence-commit': ['workspace-intelligence-store', 'workspace-intelligence-cognition'],
       'exclusive-file-lease': ['dep:fs2'],
@@ -4533,6 +4537,64 @@ test('workspace intelligence store stays out of the empty default and product-fu
   );
 });
 
+// P4 rules sidecar: the durable per-Session settled/frozen cursor and accepted
+// candidate store. It composes the reviewed atomic JSON IO owner only, so every
+// optional dependency it pulls is owned by its own feature list, and its Tokio
+// contract is exactly the JSON IO closure.
+test('workspace intelligence rules sidecar owns only the reviewed JSON IO closure', async () => {
+  const manifestPath = 'src/crates/services/services-core/Cargo.toml';
+  const manifest = await readFile(new URL(`../${manifestPath}`, import.meta.url), 'utf8');
+  const features = parseManifestFeatures(manifest);
+  const expectedReferences = ['json-io', 'dep:sha2'];
+  assert.deepEqual(features['workspace-intelligence-rules-sidecar'], expectedReferences);
+  assert.ok(!features.default.includes('workspace-intelligence-rules-sidecar'));
+
+  const servicesCoreOwners = optionalDependencyFeatureOwnerRules.find(
+    (candidate) => candidate.crateName === 'services-core',
+  );
+  // The sidecar declares exactly `json-io` and `dep:sha2`, so only the hashing
+  // dependency needs its own owner entry: fs2, windows and tokio stay owned by
+  // the reviewed `json-io` closure the sidecar composes.
+  const sha2Owner = servicesCoreOwners.dependencies.find(
+    (candidate) => candidate.depName === 'sha2',
+  );
+  assert.ok(sha2Owner.ownerFeatures.includes('workspace-intelligence-rules-sidecar'));
+
+  const rule = coreClosedFeatureProfileRules.find(
+    (candidate) => candidate.manifestPath === manifestPath
+      && candidate.featureName === 'workspace-intelligence-rules-sidecar',
+  );
+  assert.equal(rule?.exact, true);
+  assert.deepEqual(rule.requiredFeatureRefs, expectedReferences);
+  assert.match(rule.reason, /rule generation/);
+  assert.match(rule.reason, /without product policy/);
+
+  const sidecarMessages = (refs) => findTokioDependencyFeatureViolations([{
+    name: 'openbitfun-services-core',
+    manifest_path: manifestPath,
+    dependencies: [{ name: 'tokio', kind: null, optional: true, features: [] }],
+    features: {
+      'json-io': ['dep:tokio', 'tokio/fs', 'tokio/rt', 'tokio/sync', 'tokio/time'],
+      'workspace-intelligence-rules-sidecar': refs,
+    },
+  }]).map((violation) => violation.message)
+    .filter((message) => message.includes(':workspace-intelligence-rules-sidecar '));
+
+  assert.deepEqual(sidecarMessages(expectedReferences), []);
+  for (const [reference, capability] of [
+    ['tokio/process', 'process'],
+    ['tokio/net', 'net'],
+  ]) {
+    assert.ok(
+      sidecarMessages([...expectedReferences, reference]).includes(
+        'openbitfun-services-core:workspace-intelligence-rules-sidecar has unexpected effective '
+        + `Tokio capabilities: ${capability}`,
+      ),
+      `workspace-intelligence-rules-sidecar must reject ${reference} widening`,
+    );
+  }
+});
+
 // P1 core control slice: WP1.1 core assembly + WP1.2a control-vs-control.
 // The control slice stays internal to the crate: it selects only the store
 // owner and enters no empty default, product-full, or agent-runtime assembly.
@@ -4707,6 +4769,7 @@ test('workspace intelligence host selects only the narrow host owner set', async
     'openbitfun-services-core/workspace-persistence',
     'openbitfun-services-core/local-storage',
     'openbitfun-services-core/runtime-ownership',
+    'openbitfun-services-core/workspace-intelligence-rules-sidecar',
     'tokio/macros',
     'tokio/rt',
     'tokio/sync',
@@ -4740,6 +4803,8 @@ test('workspace intelligence host selects only the narrow host owner set', async
   );
   assert.equal(rule?.exact, true);
   assert.deepEqual(rule.requiredFeatureRefs, expectedReferences);
+  assert.match(rule.reason, /rule-sidecar storage owner/);
+  assert.match(rule.reason, /without a workspace runtime, an agent tool contract, a process runtime/);
 
   // The reviewed Tokio contract is exactly `macros`, `rt`, `sync` and `time`: the
   // host drives owner futures with a bounded drain and fallback backoff, names

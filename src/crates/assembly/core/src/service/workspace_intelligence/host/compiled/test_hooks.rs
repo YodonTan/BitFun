@@ -13,6 +13,8 @@ use crate::infrastructure::PathManager;
 use crate::service::workspace_intelligence::confirm::{ConfirmOutcome, ConfirmRefusal};
 #[cfg(feature = "agent-runtime")]
 use crate::service::workspace_intelligence::migration::MigrationDecision;
+#[cfg(all(test, feature = "ai-adapter-runtime"))]
+use crate::service::workspace_intelligence::mode::WorkspaceModelResolution;
 
 #[cfg(all(feature = "test-support", feature = "agent-runtime"))]
 use super::initial_enable::InitialEnablePending;
@@ -252,4 +254,76 @@ impl WorkspaceIntelligenceHost {
             _registration: registration,
         }
     }
+}
+
+/// The two seams and the model-resolution fact one fixture installs for the rules stage.
+///
+/// Test-only model resolution one fixture states for a user-data root.
+///
+/// The rules stage normally reads the model library from the configuration owner, which a
+/// unit-test binary does not have. This seam states the one fact the admission chain needs -
+/// whether the configured reference resolves right now - and nothing else, so a case can reach
+/// the stage's own decision without a configuration service, a network or a model.
+#[cfg(all(test, feature = "ai-adapter-runtime"))]
+mod rules_model_resolution {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::WorkspaceModelResolution;
+
+    /// The resolution each registered user-data root states.
+    static RESOLUTIONS: Mutex<BTreeMap<PathBuf, WorkspaceModelResolution>> =
+        Mutex::new(BTreeMap::new());
+
+    fn resolutions() -> MutexGuard<'static, BTreeMap<PathBuf, WorkspaceModelResolution>> {
+        // A panic in one case must not turn every later read into a panic of its own.
+        RESOLUTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn install(root: PathBuf, resolution: WorkspaceModelResolution) {
+        resolutions().insert(root, resolution);
+    }
+
+    pub(super) fn get(root: &Path) -> Option<WorkspaceModelResolution> {
+        resolutions().get(root).copied()
+    }
+
+    pub(super) fn remove(root: &Path) {
+        resolutions().remove(root);
+    }
+}
+
+/// One installed model resolution. Dropping it removes the registration.
+#[cfg(all(test, feature = "ai-adapter-runtime"))]
+pub(crate) struct RulesModelResolutionRegistration {
+    root: PathBuf,
+}
+
+#[cfg(all(test, feature = "ai-adapter-runtime"))]
+impl Drop for RulesModelResolutionRegistration {
+    fn drop(&mut self) {
+        rules_model_resolution::remove(&self.root);
+    }
+}
+
+/// The model resolution one host reads, or `None` when no fixture installed one.
+#[cfg(all(test, feature = "ai-adapter-runtime"))]
+pub(super) fn rules_model_resolution_for(
+    paths: &PathManager,
+) -> Option<WorkspaceModelResolution> {
+    rules_model_resolution::get(paths.user_root_dir())
+}
+
+/// States the model resolution of one user-data root and returns the guard that keeps it.
+#[cfg(all(test, feature = "ai-adapter-runtime"))]
+pub(crate) fn install_rules_model_resolution_for_tests(
+    paths: &PathManager,
+    resolution: WorkspaceModelResolution,
+) -> RulesModelResolutionRegistration {
+    let root = paths.user_root_dir().to_path_buf();
+    rules_model_resolution::install(root.clone(), resolution);
+    RulesModelResolutionRegistration { root }
 }

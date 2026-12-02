@@ -22,6 +22,15 @@ mod initial_enable_preparation;
 mod latch;
 mod profile_and_process;
 mod publish_windows;
+// The rules stage is gated on the model seam it calls, exactly as the stage itself is: a
+// host-only test build cannot drive a stage it does not compile.
+#[cfg(feature = "ai-adapter-runtime")]
+mod rules_stage;
+// The rule sidecar's per-Session dual cursor: freeze, page, verify and accept against the real
+// sidecar store over a temporary root. It pins the paging seam this crate owns, so a change that
+// skips a gap, re-reads settled input or books a failure as progress fails here.
+#[cfg(feature = "ai-adapter-runtime")]
+mod rules_dual_cursor;
 mod unsupported_records;
 
 use super::compiled::{

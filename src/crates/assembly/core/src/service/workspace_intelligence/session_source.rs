@@ -98,7 +98,9 @@
 use std::path::Path;
 use std::time::SystemTime;
 
-use openbitfun_services_core::session::types::StoredSessionMetadataFile;
+use openbitfun_services_core::session::types::{
+    DialogTurnData, SessionTurnCatalog, StoredSessionMetadataFile,
+};
 use openbitfun_services_core::session::SessionStorageLayout;
 use sha2::{Digest, Sha256};
 
@@ -840,6 +842,267 @@ fn hex_digest(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// Largest number of turns one Session contributes to the rules input.
+///
+/// Only the newest turns are useful: a rules generation takes the user's most recent
+/// instructions, and a Session with a long history must not turn one pass into a full
+/// transcript read. The bound is a reviewed starting value, not a measurement, and the
+/// calibration of it belongs to a later owner.
+pub(crate) const MAX_RULES_TURNS_PER_SESSION: usize = 8;
+
+/// File name of the owner's per-Session staged-revert marker.
+///
+/// The owner builds this path itself in `agentic/persistence/manager.rs`
+/// (`session_revert_path`): the Session directory plus this exact file name. The file stays on
+/// disk while the turns it hides stay on disk too, which is what makes redo possible.
+const SESSION_REVERT_FILE_NAME: &str = "session-revert.json";
+
+/// Schema version of the revert marker this reader understands.
+///
+/// The owner's constant is `agentic::session::revert::SESSION_REVERT_SCHEMA_VERSION`, which is
+/// compiled only with the `agent-runtime` feature this module is not gated on. The value is
+/// kept here once, and a test pins it to the owner constant in every build that compiles the
+/// owner module.
+const SESSION_REVERT_SCHEMA_VERSION: u32 = 1;
+
+/// The part of the owner's `SessionRevertState` this read decides by.
+///
+/// The owner writes camelCase JSON with `schemaVersion`, `boundaryTurn`, `originalTurnEnd`,
+/// `phase` and `workspaceCheckpoint`. Only the version and the boundary are decoded, so a field
+/// the owner adds later does not make the marker unreadable here, while a version this build
+/// does not know is refused instead of guessed. A wrong boundary would either admit a reverted
+/// turn into the learning input or drop turns the user still sees, so neither default is safe.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionRevertBoundary {
+    schema_version: u32,
+    boundary_turn: usize,
+}
+
+/// What one Session's persisted revert marker states about its visible turns.
+enum SessionRevertMarker {
+    /// No marker was written: every catalog turn is visible.
+    Absent,
+    /// A readable marker hides the turns at and after this index.
+    Boundary(usize),
+    /// A marker exists but this build cannot read it, so the visible set is unknown.
+    Unreadable,
+}
+
+/// Reads the persisted revert marker of one Session.
+///
+/// [`SessionRevertMarker::Absent`] is the ordinary state of a Session that was never reverted.
+/// [`SessionRevertMarker::Unreadable`] means the marker exists but cannot be used here -
+/// unreadable, linked, over the read bound, not the documented shape, or a schema version this
+/// build does not know. The caller refuses the whole Session in that case instead of guessing
+/// which turns the owner's own visible-turn projection would hide.
+fn read_revert_boundary(layout: &SessionStorageLayout, session_id: &str) -> SessionRevertMarker {
+    let path = layout
+        .session_dir(session_id)
+        .join(SESSION_REVERT_FILE_NAME);
+    match read_capped(&path, MAX_FILE_BYTES) {
+        FileRead::Absent => SessionRevertMarker::Absent,
+        FileRead::Bytes(bytes) => match serde_json::from_slice::<SessionRevertBoundary>(&bytes) {
+            Ok(boundary) if boundary.schema_version == SESSION_REVERT_SCHEMA_VERSION => {
+                SessionRevertMarker::Boundary(boundary.boundary_turn)
+            }
+            Ok(_) | Err(_) => SessionRevertMarker::Unreadable,
+        },
+        FileRead::Linked | FileRead::TooLarge | FileRead::Unreadable => {
+            SessionRevertMarker::Unreadable
+        }
+    }
+}
+
+/// One Session of a workspace's own Session storage, with the facts the rules input needs.
+///
+/// Nothing here is derived from a path, a name or a URI of the Session: the kind and the
+/// parent fact are the persisted metadata's own, and the turns are the persisted files the
+/// catalog names.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionScopeSession {
+    /// The Session identifier, copied verbatim from the set authority.
+    pub(crate) session_id: String,
+    /// The workspace this Session was written for, copied from its persisted metadata.
+    ///
+    /// `None` when the stored metadata predates the field. It is never derived from a path, a
+    /// directory name or the root the Session was found under: a shared project Session root
+    /// holds the Sessions of a whole worktree group, so only the persisted value can say which
+    /// workspace one Session belongs to.
+    pub(crate) workspace_id: Option<String>,
+    /// The project workspace that owns this Session's storage, when the metadata records it.
+    ///
+    /// It proves that two workspaces share one Session root, which is what a worktree child and
+    /// its main workspace do. It is carried for the caller's diagnostics; admission is decided
+    /// by [`Self::workspace_id`].
+    pub(crate) project_workspace_id: Option<String>,
+    /// Persisted Session kind.
+    pub(crate) session_kind: openbitfun_core_types::SessionKind,
+    /// Whether the Session was delegated by another Session.
+    pub(crate) has_parent_relationship: bool,
+    /// The newest persisted turns of this Session, newest first and bounded by
+    /// [`MAX_RULES_TURNS_PER_SESSION`].
+    pub(crate) newest_turns: Vec<DialogTurnData>,
+}
+
+/// One bounded read of a workspace's own Session storage for the rules input.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionScopeFacts {
+    /// Sessions this read could attribute, ordered by Session identifier.
+    pub(crate) sessions: Vec<SessionScopeSession>,
+    /// Why this read is not a complete view, when a documented bound was reached.
+    pub(crate) incomplete: Option<IncompleteReason>,
+    /// Entries this read could not attribute to a readable Session.
+    pub(crate) invalid_sessions: usize,
+}
+
+/// Reads the newest turns of every attributable Session of one Session storage root.
+///
+/// The rules input needs the user's most recent text of each Session, so this read reuses
+/// the snapshot source's own rules instead of a second filesystem implementation: the
+/// index is the set authority, every file is read through the capped reader, a linked entry
+/// is never followed, no documented bound is exceeded, and nothing is created, repaired or
+/// written. It stops after [`MAX_RULES_TURNS_PER_SESSION`] turns of each Session, newest
+/// first.
+///
+/// A root that does not exist is an empty read, exactly as it is an empty observation
+/// there. An index this read cannot trust yields no Session at all rather than falling back
+/// to a directory enumeration: the turns of a directory it cannot attribute must not become
+/// the learning input of the workspace that asked.
+pub(crate) fn read_session_scope_facts(
+    sessions_root: &Path,
+) -> Result<SessionScopeFacts, SourceReadError> {
+    let root_metadata = match std::fs::symlink_metadata(sessions_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SessionScopeFacts::default())
+        }
+        Err(_) => return Err(SourceReadError::RootUnreadable),
+    };
+    if !root_metadata.is_dir() || entry_is_linked(&root_metadata) {
+        return Err(SourceReadError::RootNotDirectory);
+    }
+
+    let layout = SessionStorageLayout::new(sessions_root);
+    let mut incomplete = None;
+    let (_, indexed_keys) = read_index(&layout, MAX_FILE_BYTES, &mut incomplete);
+    let Some(mut keys) = indexed_keys else {
+        // No usable set authority: every entry of the root is unattributable. Counting them
+        // keeps the state visible instead of reporting an empty workspace.
+        let entries = enumerate_entries(sessions_root)?;
+        return Ok(SessionScopeFacts {
+            sessions: Vec::new(),
+            incomplete,
+            invalid_sessions: entries.len(),
+        });
+    };
+    keys.sort();
+    keys.dedup();
+    if keys.len() > MAX_SESSIONS {
+        incomplete.get_or_insert(IncompleteReason::SessionLimitExceeded);
+        keys.truncate(MAX_SESSIONS);
+    }
+
+    let mut sessions = Vec::new();
+    let mut invalid_sessions = 0usize;
+    for key in keys {
+        match read_scope_session(&layout, &key) {
+            Some(session) => sessions.push(session),
+            None => invalid_sessions += 1,
+        }
+    }
+    Ok(SessionScopeFacts {
+        sessions,
+        incomplete,
+        invalid_sessions,
+    })
+}
+
+/// Reads one Session's metadata and its newest bounded turns, or `None` when it is not
+/// attributable.
+///
+/// The metadata document has to name the entry it was read from, and the turn catalog has
+/// to name the same Session: a mismatch is refused whole instead of being resolved in favor
+/// of either side. A turn whose own `session_id` disagrees is dropped, and a turn file that
+/// cannot be read inside the bound is skipped, so one damaged turn never removes the whole
+/// Session.
+///
+/// A staged revert is the one exception to "one damaged file never removes the Session": its
+/// marker decides which turns a user can still see, so a marker this build cannot read makes
+/// the visible set unknowable, and the Session is refused whole instead of being read as if it
+/// had never been reverted.
+fn read_scope_session(
+    layout: &SessionStorageLayout,
+    session_id: &str,
+) -> Option<SessionScopeSession> {
+    if openbitfun_core_types::validate_session_id(session_id).is_err() {
+        return None;
+    }
+    let metadata_bytes = match read_capped(&layout.metadata_path(session_id), MAX_FILE_BYTES) {
+        FileRead::Bytes(bytes) => bytes,
+        _ => return None,
+    };
+    let stored: StoredSessionMetadataFile = serde_json::from_slice(&metadata_bytes).ok()?;
+    if stored.metadata.session_id != session_id {
+        return None;
+    }
+    let revert_boundary = match read_revert_boundary(layout, session_id) {
+        SessionRevertMarker::Absent => None,
+        SessionRevertMarker::Boundary(boundary) => Some(boundary),
+        // A marker this build cannot read makes the visible set unknowable, so the Session is
+        // refused whole instead of being read as if it had never been reverted.
+        SessionRevertMarker::Unreadable => return None,
+    };
+    let catalog_bytes = match read_capped(&layout.turn_catalog_path(session_id), MAX_FILE_BYTES) {
+        FileRead::Bytes(bytes) => bytes,
+        _ => return None,
+    };
+    let catalog: SessionTurnCatalog = serde_json::from_slice(&catalog_bytes).ok()?;
+    if catalog.session_id != session_id {
+        return None;
+    }
+
+    let mut entries = catalog.entries;
+    if let Some(boundary) = revert_boundary {
+        // The turn files of a staged revert stay on disk so redo can restore them; the owner's
+        // visible-turn projection keeps only `turn_index < boundary_turn`. Dropping them before
+        // the count bound keeps that bound about turns a user can still see, and it avoids
+        // reading bytes this pass would discard.
+        entries.retain(|entry| entry.storage_turn_index < boundary);
+    }
+    entries.sort_by(|left, right| right.storage_turn_index.cmp(&left.storage_turn_index));
+    entries.truncate(MAX_RULES_TURNS_PER_SESSION);
+    let mut newest_turns = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let turn_path = layout.turn_path(session_id, entry.storage_turn_index);
+        let bytes = match read_capped(&turn_path, MAX_FILE_BYTES) {
+            FileRead::Bytes(bytes) => bytes,
+            _ => continue,
+        };
+        let Some(turn) = serde_json::from_slice::<DialogTurnData>(&bytes).ok() else {
+            continue;
+        };
+        if turn.session_id != session_id {
+            continue;
+        }
+        if revert_boundary.is_some_and(|boundary| turn.turn_index >= boundary) {
+            // The catalog entry and the turn's own index disagree; the owner compares the
+            // turn's own index, so that is the authority here too.
+            continue;
+        }
+        newest_turns.push(turn);
+    }
+
+    Some(SessionScopeSession {
+        session_id: session_id.to_owned(),
+        workspace_id: stored.metadata.workspace_id.clone(),
+        project_workspace_id: stored.metadata.project_workspace_id.clone(),
+        session_kind: stored.metadata.session_kind,
+        has_parent_relationship: stored.metadata.relationship.is_some(),
+        newest_turns,
+    })
 }
 
 /// Test-only counters of the two reads one root can cost: a full observation and a cheap
@@ -1845,6 +2108,247 @@ mod tests {
             "the marker alphabet is clean, got {text}"
         );
         assert!(text.starts_with("s1-usable-1-0-"), "got {text}");
+    }
+
+    /// One persisted user turn of a scope-read fixture.
+    fn scope_turn(session_id: &str, index: usize) -> DialogTurnData {
+        use openbitfun_services_core::session::types::{
+            DialogTurnKind, TurnStatus, UserMessageData,
+        };
+
+        DialogTurnData {
+            published_figures: Default::default(),
+            turn_id: format!("{session_id}-turn-{index}"),
+            turn_index: index,
+            session_id: session_id.to_owned(),
+            timestamp: index as u64,
+            kind: DialogTurnKind::UserDialog,
+            agent_type: Some("coder".to_owned()),
+            user_message: UserMessageData {
+                id: format!("{session_id}-message-{index}"),
+                content: format!("prompt {index}"),
+                timestamp: index as u64,
+                metadata: None,
+            },
+            model_rounds: Vec::new(),
+            start_time: index as u64,
+            end_time: Some(index as u64 + 1),
+            duration_ms: Some(1),
+            token_usage: None,
+            finish_reason: None,
+            has_final_response: Some(true),
+            error: None,
+            error_detail: None,
+            recovery: None,
+            recovery_epoch: None,
+            status: TurnStatus::Completed,
+        }
+    }
+
+    /// Writes the turn-catalog document that names these absolute turn indices.
+    fn write_turn_catalog(root: &Path, session_id: &str, indices: &[usize]) {
+        use openbitfun_services_core::session::types::{
+            SessionTurnCatalog, SessionTurnCatalogEntry,
+        };
+
+        let catalog = SessionTurnCatalog {
+            schema_version: 1,
+            session_id: session_id.to_owned(),
+            revision: "rev-1".to_owned(),
+            total_turn_count: indices.len(),
+            complete: true,
+            entries: indices
+                .iter()
+                .enumerate()
+                .map(
+                    |(ordinal, storage_turn_index)| SessionTurnCatalogEntry {
+                        ordinal,
+                        storage_turn_index: *storage_turn_index,
+                        turn_id: Some(format!("{session_id}-turn-{storage_turn_index}")),
+                        preview: None,
+                        preview_truncated: false,
+                        capsule_preview: None,
+                    },
+                )
+                .collect(),
+        };
+        std::fs::write(
+            root.join(session_id).join("turn-catalog.json"),
+            serde_json::to_vec(&catalog).expect("the fixture turn catalog serializes"),
+        )
+        .expect("write the fixture turn catalog");
+    }
+
+    /// Writes one turn file per index, at the path the storage layout names.
+    fn write_scope_turns(root: &Path, session_id: &str, indices: &[usize]) {
+        let layout = SessionStorageLayout::new(root);
+        for index in indices {
+            let path = layout.turn_path(session_id, *index);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create the turns directory");
+            }
+            std::fs::write(
+                path,
+                serde_json::to_vec(&scope_turn(session_id, *index))
+                    .expect("the fixture turn serializes"),
+            )
+            .expect("write the fixture turn");
+        }
+    }
+
+    /// The path the owner writes its staged-revert marker to.
+    fn revert_marker_path(root: &Path, session_id: &str) -> PathBuf {
+        root.join(session_id).join(SESSION_REVERT_FILE_NAME)
+    }
+
+    /// The persisted turn indices one scope read returned, newest first, plus the invalid count.
+    fn scope_turn_indices(root: &Path) -> (Vec<usize>, usize) {
+        let facts = read_session_scope_facts(root).expect("the fixture root is readable");
+        let indices = facts
+            .sessions
+            .first()
+            .map(|session| {
+                session
+                    .newest_turns
+                    .iter()
+                    .map(|turn| turn.turn_index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        (indices, facts.invalid_sessions)
+    }
+
+    /// Blocks the regression where a Session that was never reverted starts losing turns: with
+    /// no marker, every catalog turn below the read bound is still returned, and the read
+    /// writes nothing.
+    #[test]
+    fn a_missing_revert_marker_keeps_every_catalog_turn() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_session(&root, "session-a", 10);
+        write_index(&root, &["session-a"], 1);
+        write_turn_catalog(&root, "session-a", &[0, 1, 2]);
+        write_scope_turns(&root, "session-a", &[0, 1, 2]);
+
+        let before = tree_fingerprint(&root);
+        let (indices, invalid) = scope_turn_indices(&root);
+
+        assert_eq!(indices, vec![2, 1, 0]);
+        assert_eq!(invalid, 0);
+        assert_eq!(tree_fingerprint(&root), before, "the read writes nothing");
+    }
+
+    /// Blocks the regression where a staged revert is ignored: the owner keeps the hidden turn
+    /// files on disk so redo can restore them, so a reader that trusts the catalog alone would
+    /// learn from a turn the user already reverted.
+    #[test]
+    fn a_reverted_turn_is_excluded_and_turns_below_the_boundary_survive() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_session(&root, "session-a", 10);
+        write_index(&root, &["session-a"], 1);
+        write_turn_catalog(&root, "session-a", &[0, 1, 2, 3]);
+        write_scope_turns(&root, "session-a", &[0, 1, 2, 3]);
+        std::fs::write(
+            revert_marker_path(&root, "session-a"),
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": SESSION_REVERT_SCHEMA_VERSION,
+                "boundaryTurn": 2,
+                "originalTurnEnd": 4,
+                "phase": "staged",
+            }))
+            .expect("the fixture revert marker serializes"),
+        )
+        .expect("write the fixture revert marker");
+
+        let before = tree_fingerprint(&root);
+        let (indices, invalid) = scope_turn_indices(&root);
+
+        assert_eq!(
+            indices,
+            vec![1, 0],
+            "the reverted turns stay out while the turns below the boundary survive"
+        );
+        assert_eq!(invalid, 0, "a readable marker keeps the Session attributable");
+        assert_eq!(tree_fingerprint(&root), before, "the read writes nothing");
+    }
+
+    /// Blocks the regression where an unreadable revert marker is treated as "never reverted".
+    /// The owner refuses the Session in that state, and guessing would either admit a reverted
+    /// turn or drop a visible one, so no Session may be produced for that id.
+    #[test]
+    fn a_revert_marker_this_build_cannot_read_yields_no_session() {
+        for marker in [
+            b"not json".to_vec(),
+            br#"{"schemaVersion":2,"boundaryTurn":0}"#.to_vec(),
+            br#"{"schemaVersion":1}"#.to_vec(),
+        ] {
+            let temp = temp_root();
+            let root = root_path(&temp);
+            write_session(&root, "session-a", 10);
+            write_index(&root, &["session-a"], 1);
+            write_turn_catalog(&root, "session-a", &[0, 1]);
+            write_scope_turns(&root, "session-a", &[0, 1]);
+            std::fs::write(revert_marker_path(&root, "session-a"), &marker)
+                .expect("write the fixture revert marker");
+
+            let facts = read_session_scope_facts(&root).expect("the fixture root is readable");
+
+            assert!(
+                facts.sessions.is_empty(),
+                "marker {:?} must yield no Session",
+                String::from_utf8_lossy(&marker)
+            );
+            assert_eq!(
+                facts.invalid_sessions, 1,
+                "the refused Session must stay visible as invalid"
+            );
+        }
+    }
+
+    /// Pins the two facts of the owner's revert marker that this reader duplicates: its schema
+    /// version and its camelCase field names. Only compiled with the owner module, which is the
+    /// build that can disagree.
+    #[cfg(feature = "agent-runtime")]
+    #[test]
+    fn the_revert_boundary_reader_matches_the_owner_state_shape() {
+        use crate::agentic::session::revert::{
+            SessionRevertPhase, SessionRevertState,
+            SESSION_REVERT_SCHEMA_VERSION as OWNER_REVERT_SCHEMA_VERSION,
+        };
+
+        assert_eq!(
+            SESSION_REVERT_SCHEMA_VERSION, OWNER_REVERT_SCHEMA_VERSION,
+            "the local version must track the owner's"
+        );
+
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_session(&root, "session-a", 10);
+        write_index(&root, &["session-a"], 1);
+        write_turn_catalog(&root, "session-a", &[0, 1, 2, 3, 4]);
+        write_scope_turns(&root, "session-a", &[0, 1, 2, 3, 4]);
+        let owner_state = SessionRevertState {
+            schema_version: OWNER_REVERT_SCHEMA_VERSION,
+            boundary_turn: 4,
+            original_turn_end: 5,
+            phase: SessionRevertPhase::Staged,
+            workspace_checkpoint: Vec::new(),
+        };
+        std::fs::write(
+            revert_marker_path(&root, "session-a"),
+            serde_json::to_vec(&owner_state).expect("the owner state serializes"),
+        )
+        .expect("write the owner-shaped revert marker");
+
+        let (indices, invalid) = scope_turn_indices(&root);
+
+        assert_eq!(
+            indices,
+            vec![3, 2, 1, 0],
+            "an owner-written marker must be read with the same boundary"
+        );
+        assert_eq!(invalid, 0);
     }
 
     #[test]

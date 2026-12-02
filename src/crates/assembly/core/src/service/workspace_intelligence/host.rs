@@ -239,8 +239,9 @@
 //! - `host/compiled/initial_enable.rs`: the first-enable admission, its queued
 //!   reservation, the OFF mutation and the preparation/confirmation entry points.
 //! - `host/compiled/support.rs`: the small helpers the other bodies share.
-//! - `host/compiled/test_hooks.rs`: the test-only pause handle, fixture accessors and
-//!   the crate-root confirmation bridges.
+//! - `host/compiled/test_hooks.rs`: the test-only pause handle, fixture accessors, the
+//!   model-resolution double the rules stage's admission chain reads (a unit-test binary has
+//!   no configuration service) and the crate-root confirmation bridges.
 //! - `host/pauses.rs`: the test-only pause registry those hooks read.
 //! - `host/tests/`: the host test suite, one file per concern over a shared fixture.
 
@@ -757,11 +758,26 @@ mod compiled {
     pub(crate) use self::tenure::WorkspaceCatalogSource;
     #[cfg(test)]
     pub(crate) use self::test_hooks::HostPause;
+    // The rules stage's typed outcome and code-only report, plus the model-resolution fact a
+    // fixture has to state because a unit-test binary has no configuration service. Compiled
+    // for the host test suite only: no product build names either of them.
+    #[cfg(all(test, feature = "ai-adapter-runtime"))]
+    pub(crate) use self::rules::{RulesStageOutcome, RulesStageReport};
+    #[cfg(all(test, feature = "ai-adapter-runtime"))]
+    pub(crate) use self::test_hooks::{
+        install_rules_model_resolution_for_tests, RulesModelResolutionRegistration,
+    };
 
     mod initial_enable;
     mod pass;
     mod support;
     mod tenure;
+
+    // The rules stage that decides whether this host may scan a workspace's input at all.
+    // Gated on the model seam it would have to call, exactly as `entries` is gated on the owner
+    // it writes through: a host-only build must not compile a model call it cannot make.
+    #[cfg(feature = "ai-adapter-runtime")]
+    mod rules;
 
     #[cfg(feature = "agent-runtime")]
     mod entries;
@@ -975,6 +991,22 @@ mod compiled {
         /// Anchor reads this host handle performed, counted like the forward above.
         pub(crate) fn anchor_reads_for_tests(&self) -> usize {
             self.core.anchor_reads_for_tests()
+        }
+    }
+
+    /// Test-only forwarding of the rules stage's own report.
+    ///
+    /// The report carries a typed outcome and counts only: never a marker, an item id, a
+    /// prompt or a reply. It exists so the host test suite can prove which arm a pass took
+    /// without a log sink and without persisting a diagnostic.
+    #[cfg(all(test, feature = "ai-adapter-runtime"))]
+    impl WorkspaceIntelligenceHost {
+        /// The last rules-stage run this process performed for one scope key.
+        pub(crate) fn rules_stage_report_for_tests(
+            &self,
+            scope_key: &str,
+        ) -> Option<RulesStageReport> {
+            rules::report_for_scope(scope_key)
         }
     }
 
