@@ -46,6 +46,34 @@
 //! derived tier plus the partition content only. The P3 first-enable work must add
 //! the tenure gate before a read is treated as proof that this host owns the scope.
 //!
+//! # Legacy commit fence and the anchor bootstrap fence (D26/R29)
+//!
+//! [`lock_legacy_scope`] is the serialization the legacy phase 1 commit re-validates
+//! its claim witness under, and it holds two cross-process guards, in this order:
+//!
+//! 1. the owner anchor bootstrap fence ([`acquire_legacy_anchor_bootstrap`]) over
+//!    `host-anchor.json.lock`, the same inert entry the anchor mint uses;
+//! 2. the scope's own control record lock, and only when this host has an anchor to
+//!    compose a scope from.
+//!
+//! The fence comes first and exists for exactly one window: a host that has not
+//! minted its storage anchor yet cannot name a scope, so it has no control record and
+//! no record lock, and the confirmed first enable always mints the anchor before it
+//! writes anything. Without the fence the enable's final source fingerprint plus its
+//! promotion and a legacy job's check plus write could interleave, and the enable's
+//! source-staleness preview would be the only thing standing between them. The fence
+//! makes the two one linearized decision instead: the confirmation takes the same
+//! fence before it re-reads the legacy source and holds it through the promotion, so
+//! either the legacy commit ran entirely before the enable observed the source and
+//! committed its output, or it runs entirely after and sees the stored ON record and
+//! refuses.
+//!
+//! The fence mints nothing and proves nothing: taking it creates the inert lock entry
+//! and its directory only, the anchor document stays absent, and a fresh scope keeps
+//! its proved-absence `NoRecord` route so the legacy chain still runs. Release order
+//! is control guard first, fence second, and neither is ever held across model, turn
+//! or session work.
+//!
 //! The global `memories.use_memories` switch still gates the scoped section on the
 //! prompt side: a permitted tier is necessary but not sufficient, so an enabled tier
 //! never overrides the user's global switch.
@@ -77,9 +105,11 @@
 //! keeps a prompt build from reaching a model provider.
 
 use log::debug;
+use openbitfun_services_core::json_store::JsonFileStore;
 use openbitfun_services_core::workspace_intelligence_cognition::{
     StoredCognitionEntry, WorkspaceIntelligenceCognitionError,
 };
+use openbitfun_services_core::workspace_intelligence_host_anchor::HOST_ANCHOR_FILE_NAME;
 
 use crate::infrastructure::PathManager;
 use crate::service::workspace_intelligence::control::{
@@ -103,8 +133,9 @@ use crate::service::workspace_intelligence::scope::{
     HostExecutionDomainKey, WorkspaceControlScope,
 };
 use crate::service::workspace_intelligence::scoped_read::{
-    LegacyControlEvidence, LegacyScopeObservation, ScopedMemoryEntry, ScopedMemoryReadContext,
-    ScopedReadDiagnostic, ScopeRoute,
+    LegacyAnchorBootstrap, LegacyControlEvidence, LegacyScopeGuards, LegacyScopeObservation,
+    LockedLegacyScope, ScopedMemoryEntry, ScopedMemoryReadContext, ScopedReadDiagnostic,
+    ScopeRoute,
 };
 
 /// Why a local tier could not be observed. Stable codes, no path, no id.
@@ -121,6 +152,9 @@ pub(crate) enum ScopedTierRefusal {
     ScopeUnavailable,
     /// The control record could not be observed for this host and scope.
     ControlUnavailable,
+    /// The owner anchor bootstrap fence could not be taken, so no writer of this
+    /// namespace could be excluded and no check may be linearized with a write.
+    AnchorBootstrapUnavailable,
 }
 
 impl ScopedTierRefusal {
@@ -132,6 +166,7 @@ impl ScopedTierRefusal {
             Self::HostKeyUnavailable => "host_key_unavailable",
             Self::ScopeUnavailable => "scope_unavailable",
             Self::ControlUnavailable => "control_unavailable",
+            Self::AnchorBootstrapUnavailable => "anchor_bootstrap_unavailable",
         }
     }
 }
@@ -163,6 +198,33 @@ pub(crate) async fn observe_local_tier(
         .map(|observation| observation.mode.tier)
 }
 
+/// Resolves this host's persisted storage anchor, its local execution domain and one
+/// workspace scope, then builds the control handle that owns that scope.
+///
+/// This is the single anchor-to-scope resolution of the read side: every caller that
+/// must name this host's control record for a workspace goes through it, so no two
+/// callers can compose a different host key, a different execution domain or a
+/// different scope encoding. Read-only; mints no anchor and creates nothing.
+async fn resolve_scope_handle(
+    paths: &PathManager,
+    workspace_id: &str,
+) -> Result<(WorkspaceIntelligenceControl, WorkspaceControlScope), ScopedTierRefusal> {
+    let host_id = match read_persisted_host_id_state(paths).await {
+        PersistedHostId::Present(host_id) => host_id,
+        PersistedHostId::Absent => return Err(ScopedTierRefusal::AnchorAbsent),
+        // The anchor exists but this build cannot read it. That is a different fact
+        // from a host that never minted one, so it is reported separately.
+        PersistedHostId::Unreadable => return Err(ScopedTierRefusal::AnchorUnreadable),
+    };
+    let Some(host) = HostExecutionDomainKey::new(&host_id, LOCAL_EXECUTION_DOMAIN) else {
+        return Err(ScopedTierRefusal::HostKeyUnavailable);
+    };
+    let Some(scope) = WorkspaceControlScope::new(&host, workspace_id) else {
+        return Err(ScopedTierRefusal::ScopeUnavailable);
+    };
+    Ok((WorkspaceIntelligenceControl::for_host(paths, host), scope))
+}
+
 /// Resolves this host's persisted anchor, the local execution domain and the
 /// workspace scope, then reads the control record once and returns the whole
 /// observation.
@@ -177,30 +239,42 @@ async fn observe_scope_control(
     paths: &PathManager,
     workspace_id: &str,
 ) -> Result<ControlObservation, ScopedTierRefusal> {
-    let host_id = match read_persisted_host_id_state(paths).await {
-        PersistedHostId::Present(host_id) => host_id,
-        PersistedHostId::Absent => return Err(ScopedTierRefusal::AnchorAbsent),
-        // The anchor exists but this build cannot read it. That is a different fact
-        // from a host that never minted one, so it is reported separately.
-        PersistedHostId::Unreadable => return Err(ScopedTierRefusal::AnchorUnreadable),
-    };
-    let Some(host) = HostExecutionDomainKey::new(&host_id, LOCAL_EXECUTION_DOMAIN) else {
-        return Err(ScopedTierRefusal::HostKeyUnavailable);
-    };
-    let Some(scope) = WorkspaceControlScope::new(&host, workspace_id) else {
-        return Err(ScopedTierRefusal::ScopeUnavailable);
-    };
+    let (control, scope) = resolve_scope_handle(paths, workspace_id).await?;
 
     // The handle observes the same host and scope it was built for, so a refusal
     // here would be a programming fault. It is still reported as a refusal instead
     // of an observation, because no caller may treat an unobserved record as
     // switched on.
-    WorkspaceIntelligenceControl::for_host(paths, host)
+    control
         .observe(&scope, CapabilityDelivery::Delivered, |_| {
             WorkspaceModelResolution::Unresolvable
         })
         .await
         .map_err(|_| ScopedTierRefusal::ControlUnavailable)
+}
+
+/// Maps one control observation of this host's own scope to the legacy evidence a
+/// memory job is fenced by.
+///
+/// This is the whole evidence contract in one place, so the lock-free observer and
+/// the locked one answer with the same codes for the same observation: a missing
+/// record is [`LegacyControlEvidence::NoRecord`], a decoded record keeps its
+/// generation and its derived tier (so an `Off` record still names the generation a
+/// route would lose), and an unreadable record keeps the store's own stable fault
+/// code instead of becoming an absence.
+fn legacy_evidence_of(observation: &ControlObservation) -> LegacyControlEvidence {
+    match observation.authority {
+        ControlAuthority::NotObserved => LegacyControlEvidence::NoRecord,
+        // The generation travels even when the tier is `Off`, which is the fact a
+        // `ScopeRoute::NotRouted` answer loses.
+        ControlAuthority::Observed { generation, .. } => LegacyControlEvidence::Recorded {
+            generation,
+            tier: observation.mode.tier,
+        },
+        ControlAuthority::Unavailable { fault } => LegacyControlEvidence::Unavailable {
+            reason: fault.code(),
+        },
+    }
 }
 
 /// Observes the authoritative control evidence one legacy memory job is fenced by
@@ -232,30 +306,27 @@ async fn observe_legacy_control_evidence(
     workspace_id: &str,
 ) -> LegacyControlEvidence {
     match observe_scope_control(paths, workspace_id).await {
-        Ok(observation) => match observation.authority {
-            ControlAuthority::NotObserved => LegacyControlEvidence::NoRecord,
-            // The generation travels even when the tier is `Off`, which is the fact a
-            // `ScopeRoute::NotRouted` answer loses.
-            ControlAuthority::Observed { generation, .. } => LegacyControlEvidence::Recorded {
-                generation,
-                tier: observation.mode.tier,
-            },
-            ControlAuthority::Unavailable { fault } => LegacyControlEvidence::Unavailable {
-                reason: fault.code(),
-            },
-        },
-        Err(ScopedTierRefusal::AnchorAbsent) => {
-            if control_directory_has_entries(paths) {
-                LegacyControlEvidence::Unavailable {
-                    reason: WorkspaceIntelligenceHostReason::AnchorMissingWithRecords.code(),
-                }
-            } else {
-                LegacyControlEvidence::NoRecord
-            }
-        }
+        Ok(observation) => legacy_evidence_of(&observation),
+        Err(ScopedTierRefusal::AnchorAbsent) => absent_anchor_evidence(paths),
         Err(refusal) => LegacyControlEvidence::Unavailable {
             reason: refusal.as_str(),
         },
+    }
+}
+
+/// Evidence of a host that has no persisted storage anchor.
+///
+/// A missing anchor means no scope can be named, so the control root is the only
+/// fact left: vacant means this host never switched a scope (the fresh-install
+/// compatibility case), and any entry means a record exists that this build cannot
+/// attribute to a workspace, which must never be read as a fresh OFF.
+fn absent_anchor_evidence(paths: &PathManager) -> LegacyControlEvidence {
+    if control_directory_has_entries(paths) {
+        LegacyControlEvidence::Unavailable {
+            reason: WorkspaceIntelligenceHostReason::AnchorMissingWithRecords.code(),
+        }
+    } else {
+        LegacyControlEvidence::NoRecord
     }
 }
 
@@ -273,6 +344,195 @@ pub(crate) async fn observe_legacy_scope(
         workspace_id,
         observe_legacy_control_evidence(paths, workspace_id).await,
     )
+}
+
+/// Takes the owner anchor bootstrap fence of this host's workspace-intelligence
+/// namespace (D26/R29).
+///
+/// The fence is the owner's own cross-process OS lock over the anchor's own lock
+/// entry, `host-anchor.json.lock`, exactly the entry the anchor mint already uses. It
+/// is the outermost guard of the workspace-intelligence write order, and it is the
+/// only guard that exists for a scope that has no persisted anchor yet — such a scope
+/// has no control record and therefore no record lock, so without this fence the
+/// confirmed first enable and a legacy memory commit of the same fresh scope could
+/// only be ordered by timing.
+///
+/// Taking it creates nothing but that inert lock entry and the directory holding it:
+/// it never mints the anchor document, never writes a control record, never opens a
+/// cognition partition and never creates a SQLite file. The anchor document stays
+/// absent, so a fresh scope stays fresh.
+///
+/// A fence that cannot be taken is [`ScopedTierRefusal::AnchorBootstrapUnavailable`]:
+/// no writer of this namespace can be excluded then, so every caller fails closed
+/// instead of taking an unfenced decision.
+///
+/// # Order
+///
+/// The fence is taken before any control-record lock and before any SQLite work, and
+/// it is never taken while a control lock or a transaction is held, so adding it
+/// leaves the owner's `control -> SQLite` edge untouched. The one caller that already
+/// holds a scope lease when it takes the fence is the confirmed initial enable, whose
+/// tenure was taken by its own preparation long before; the resulting order
+/// `lease -> fence -> control -> SQLite` is a chain, not a cycle, because no path
+/// takes a lease while holding the fence.
+///
+/// It is released by dropping it — or, when one caller fences several scopes, by
+/// dropping the last clone of it — and it must never be held across model, turn or
+/// session work.
+pub(crate) async fn acquire_legacy_anchor_bootstrap(
+    paths: &PathManager,
+) -> Result<LegacyAnchorBootstrap, ScopedTierRefusal> {
+    let anchor_entry = paths
+        .workspace_intelligence_dir()
+        .join(HOST_ANCHOR_FILE_NAME);
+    match JsonFileStore.acquire_cross_process_lock(&anchor_entry).await {
+        Ok(guard) => Ok(LegacyAnchorBootstrap::from_owner_guard(guard)),
+        Err(_) => Err(ScopedTierRefusal::AnchorBootstrapUnavailable),
+    }
+}
+
+/// Observes the legacy memory scope of one workspace while holding an already-taken
+/// owner anchor bootstrap fence (D26/R29).
+///
+/// This is [`observe_legacy_scope`] under the fence every legacy commit fence is
+/// taken under, so the observation cannot be overtaken by a first enable of the same
+/// fresh scope: the enable needs the same fence before it fingerprints the legacy
+/// source and promotes the switch, so one of the two runs entirely before the other.
+/// The caller supplies the fence instead of this function taking it, which is what
+/// lets one owner fence several scopes — a phase 2 publish over a cohort, for
+/// instance — without taking the same OS lock twice.
+pub(crate) async fn lock_legacy_scope_with_bootstrap(
+    paths: &PathManager,
+    workspace_id: &str,
+    bootstrap: &LegacyAnchorBootstrap,
+) -> LockedLegacyScope {
+    let (control, scope) = match resolve_scope_handle(paths, workspace_id).await {
+        Ok(resolved) => resolved,
+        // No anchor: no scope, no record path and no record lock. The fence is still
+        // held, because a first enable of this scope is exactly what could arrive now.
+        Err(ScopedTierRefusal::AnchorAbsent) => {
+            return LockedLegacyScope {
+                observation: LegacyScopeObservation::new(
+                    workspace_id,
+                    absent_anchor_evidence(paths),
+                ),
+                guard: Some(LegacyScopeGuards::bootstrap_only(bootstrap.clone())),
+            };
+        }
+        Err(refusal) => {
+            return LockedLegacyScope {
+                observation: LegacyScopeObservation::new(
+                    workspace_id,
+                    LegacyControlEvidence::Unavailable {
+                        reason: refusal.as_str(),
+                    },
+                ),
+                guard: Some(LegacyScopeGuards::bootstrap_only(bootstrap.clone())),
+            };
+        }
+    };
+
+    // The handle observes the same host and scope it was built for, so a refusal here
+    // is a programming fault. It is mapped to the same unavailable evidence the
+    // lock-free observer reports, so a refused scope is stale instead of permitted,
+    // and no guard is handed back: a scope nobody could serialize is never one the
+    // caller may write. Dropping the fence here releases it at once.
+    match control
+        .lock_and_observe(&scope, CapabilityDelivery::Delivered, |_| {
+            WorkspaceModelResolution::Unresolvable
+        })
+        .await
+    {
+        Ok(locked) => LockedLegacyScope {
+            observation: LegacyScopeObservation::new(
+                workspace_id,
+                legacy_evidence_of(&locked.observation),
+            ),
+            guard: Some(LegacyScopeGuards::with_control(
+                locked.guard,
+                bootstrap.clone(),
+            )),
+        },
+        Err(_) => LockedLegacyScope {
+            observation: LegacyScopeObservation::new(
+                workspace_id,
+                LegacyControlEvidence::Unavailable {
+                    reason: ScopedTierRefusal::ControlUnavailable.as_str(),
+                },
+            ),
+            guard: None,
+        },
+    }
+}
+
+/// Observes the legacy memory scope of one workspace while holding that scope's own
+/// control lock and the owner anchor bootstrap fence (D26/LP8/R29).
+///
+/// This is [`observe_legacy_scope`] with the owner's serialization primitives around
+/// it: the anchor and the scope are resolved by the same [`resolve_scope_handle`] the
+/// lock-free observer uses, and the record is read through the control owner's locked
+/// read, so the returned observation is exactly the record a concurrent writer of this
+/// scope could not replace until the guard is dropped. A caller that owns an
+/// already-authorized decision about this scope — the legacy phase 1 commit fence is
+/// the only one — re-validates that decision from this observation, and its check plus
+/// its own write are then one linearized step against an enable, a disable, any other
+/// control mutation of the same record, and the first enable of a scope that has no
+/// record yet.
+///
+/// The two guards are runtime-only: they carry no payload, are never persisted, change
+/// no stored shape, id or generation, and release by being dropped. A caller must drop
+/// them as soon as its own write is done: they serialize one scope plus the anchor
+/// namespace, not the workspace, and they must never be held across model, turn or
+/// session work.
+///
+/// The refusal mapping is the lock-free observer's own, with these deliberate
+/// differences:
+///
+/// - no persisted anchor beside a vacant control root is
+///   [`LegacyControlEvidence::NoRecord`] **with the fence and without a control
+///   guard**. A host that never minted an anchor cannot compose a scope, so it has
+///   neither a record path nor a record lock; the fence is what keeps that proved
+///   absence from being overtaken by a first enable of the same scope, which needs the
+///   same fence before it fingerprints the legacy source and promotes the switch;
+/// - no persisted anchor beside any control entry stays
+///   [`LegacyControlEvidence::Unavailable`] with `anchor_missing_with_records`, also
+///   under the fence;
+/// - a damaged anchor, an unusable host key or workspace id stays unavailable with its
+///   own stable code, also under the fence;
+/// - a scope whose own lock or read failed is [`LegacyControlEvidence::Unavailable`]
+///   with the store's own fault code, **under the fence and without a control guard**
+///   ([`LegacyScopeGuards::with_control`] over `None`), so a scope that could not be
+///   serialized is never handed back as one the caller may write;
+/// - a fence that cannot be taken is [`LegacyControlEvidence::Unavailable`] with
+///   `anchor_bootstrap_unavailable` and no guard;
+/// - a control handle that refuses the scope it was built for is
+///   [`LegacyControlEvidence::Unavailable`] with `control_unavailable` and no guard
+///   either: that is a programming fault, and the fence is released at once because no
+///   scope can be named for it.
+///
+/// Only the last two cases hand back no guard at all; every other outcome above keeps
+/// the fence, and any observation that is not the proved absence fails closed.
+///
+/// Nothing here mints, resets, repairs or writes: the only side effects are the owner's
+/// own lock entries beside the anchor and the record this host would write.
+pub(crate) async fn lock_legacy_scope(
+    paths: &PathManager,
+    workspace_id: &str,
+) -> LockedLegacyScope {
+    match acquire_legacy_anchor_bootstrap(paths).await {
+        Ok(bootstrap) => {
+            lock_legacy_scope_with_bootstrap(paths, workspace_id, &bootstrap).await
+        }
+        Err(refusal) => LockedLegacyScope {
+            observation: LegacyScopeObservation::new(
+                workspace_id,
+                LegacyControlEvidence::Unavailable {
+                    reason: refusal.as_str(),
+                },
+            ),
+            guard: None,
+        },
+    }
 }
 
 /// Resolves which memory circuit owns one workspace scope (D26).
@@ -1010,6 +1270,86 @@ mod tests {
         assert_eq!(routed.diagnostic_code(), "recorded_routed");
         assert_eq!(routed.generation(), Some(1));
         assert!(!routed.permits_legacy_memory());
+    }
+
+    /// A fresh scope is fenced even though it has no scope to lock (D26/R29).
+    ///
+    /// The locked observation is still the proved absence the legacy chain needs, but it
+    /// now comes with the owner anchor bootstrap fence: a first enable of the same fresh
+    /// scope would require the same fence before it records the legacy source and
+    /// promotes the switch. The fence is inert — it creates the anchor's own lock entry
+    /// and nothing else, so no anchor document, no control record and no record lock
+    /// appear and the fresh scope stays fresh.
+    #[tokio::test]
+    async fn a_fresh_scope_is_fenced_by_the_inert_anchor_bootstrap_lock() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+
+        let locked = lock_legacy_scope(&paths, FIXTURE_WORKSPACE_ID).await;
+
+        assert_eq!(locked.observation.diagnostic_code(), "no_record");
+        assert_eq!(locked.observation.generation(), None);
+        assert!(locked.observation.permits_legacy_memory());
+        assert!(
+            locked.holds_bootstrap_fence(),
+            "a fresh scope is fenced by the anchor bootstrap lock"
+        );
+        assert!(
+            !locked.holds_control_guard(),
+            "a scope with no anchor has no control record and no record lock to take"
+        );
+        let anchor_root = paths.workspace_intelligence_dir();
+        assert!(
+            !anchor_root.join(HOST_ANCHOR_FILE_NAME).exists(),
+            "the fence must not mint the anchor document"
+        );
+        assert!(
+            anchor_root
+                .join(format!("{HOST_ANCHOR_FILE_NAME}.lock"))
+                .is_file(),
+            "the fence is the owner's own inert anchor lock entry"
+        );
+        assert!(
+            !paths.workspace_intelligence_control_dir().exists(),
+            "the fence must not create a control record or its root"
+        );
+
+        // The fence is released with the observation, and nothing it left behind blocks
+        // the next one.
+        drop(locked);
+        let again = lock_legacy_scope(&paths, FIXTURE_WORKSPACE_ID).await;
+        assert!(again.holds_bootstrap_fence());
+        assert_eq!(again.observation.diagnostic_code(), "no_record");
+    }
+
+    /// The bootstrap fence really excludes a second holder: while one is held the next
+    /// legacy scope lock does not get its observation, and it completes once the first is
+    /// released.
+    ///
+    /// This is the property the fresh-scope case depends on, so it is asserted on the
+    /// lock itself instead of through a commit: a scope with no anchor has no control
+    /// lock, and the fence is the only thing that can hold it back.
+    #[tokio::test]
+    async fn a_held_anchor_bootstrap_fence_blocks_the_next_legacy_scope_lock() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let paths = fixture_paths(root.path());
+
+        let fence = acquire_legacy_anchor_bootstrap(&paths)
+            .await
+            .expect("the owner anchor bootstrap fence is takeable");
+        let mut blocked = Box::pin(lock_legacy_scope(&paths, FIXTURE_WORKSPACE_ID));
+
+        let timeout =
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut blocked).await;
+        assert!(
+            timeout.is_err(),
+            "a second legacy scope lock must wait for the held bootstrap fence"
+        );
+
+        drop(fence);
+        let locked = blocked.await;
+        assert_eq!(locked.observation.diagnostic_code(), "no_record");
+        assert!(locked.holds_bootstrap_fence());
     }
 
     /// A damaged anchor is a control surface that exists but cannot be decided, which

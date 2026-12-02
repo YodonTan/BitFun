@@ -372,6 +372,160 @@ impl LegacyScopeObservation {
     }
 }
 
+/// The owner's cross-process anchor bootstrap fence.
+///
+/// One inert cross-process OS lock over this host's own `host-anchor.json` lock
+/// entry, and the outermost guard of the workspace-intelligence write order. It
+/// exists for the one window that has no scope to fence: a host that has not minted
+/// its storage anchor yet cannot name a scope, so it has no control record and no
+/// control lock, and the confirmed first enable and a legacy memory commit of the
+/// same fresh scope would otherwise race between the enable's final source
+/// fingerprint plus promotion and the legacy job's check plus write. Without this
+/// fence the enable can store its ON record at generation `1` after the legacy job
+/// proved the scope absent, and the legacy job then still writes its output.
+///
+/// Taking it creates nothing but the owner's own inert `host-anchor.json.lock` (and
+/// the directory that holds it): no anchor document, no control record, no cognition
+/// row and no SQLite file. It never mints the anchor, so the fresh scope stays fresh,
+/// and it is not a tenancy marker — no read path treats it as evidence of anything.
+///
+/// Runtime-only: it carries no payload, is never persisted, changes no stored shape,
+/// id or generation, and releases by being dropped. Cloning shares the same physical
+/// OS lock, and the fence is released when the last clone is dropped, so a caller
+/// that must fence several scopes takes it once and passes clones instead of taking
+/// it a second time — a second acquisition in one process would block on the same
+/// inode forever.
+#[derive(Clone)]
+pub(crate) struct LegacyAnchorBootstrap {
+    guard: std::sync::Arc<openbitfun_services_core::json_store::JsonFileCrossProcessLock>,
+}
+
+impl LegacyAnchorBootstrap {
+    /// Binds an already-acquired owner guard.
+    ///
+    /// Only the owner of the anchor bootstrap path constructs this, so a fence always
+    /// describes the OS lock that was really taken.
+    pub(crate) fn from_owner_guard(
+        guard: openbitfun_services_core::json_store::JsonFileCrossProcessLock,
+    ) -> Self {
+        Self {
+            guard: std::sync::Arc::new(guard),
+        }
+    }
+}
+
+/// The two cross-process guards one locked legacy scope holds.
+///
+/// The scope's own control guard is kept separately from the anchor bootstrap fence
+/// so the release order is structural rather than incidental: the control guard is
+/// released strictly before the fence, because the fence is the outer of the two and
+/// holding it while a scope lock is still closing would widen the one step it exists
+/// to serialize.
+pub(crate) struct LegacyScopeGuards {
+    /// The scope's own cross-process control guard; released first.
+    control: Option<openbitfun_services_core::json_store::JsonFileCrossProcessLock>,
+    /// The owner anchor bootstrap fence; released last.
+    #[allow(
+        dead_code,
+        reason = "held for its Drop: the fence is released when this value goes away"
+    )]
+    bootstrap: LegacyAnchorBootstrap,
+}
+
+impl LegacyScopeGuards {
+    /// The fence alone, for the no-anchor case where no scope and therefore no record
+    /// lock can be named.
+    pub(crate) fn bootstrap_only(bootstrap: LegacyAnchorBootstrap) -> Self {
+        Self {
+            control: None,
+            bootstrap,
+        }
+    }
+
+    /// The fence plus the control guard of the scope it fenced.
+    ///
+    /// The control guard is optional only because the owner's locked read reports it
+    /// that way; a successful locked read always carries one, and
+    /// [`Self::control_is_locked`] answers from it instead of assuming.
+    pub(crate) fn with_control(
+        control: Option<openbitfun_services_core::json_store::JsonFileCrossProcessLock>,
+        bootstrap: LegacyAnchorBootstrap,
+    ) -> Self {
+        Self {
+            control,
+            bootstrap,
+        }
+    }
+
+    /// True while the scope's own control lock is held.
+    pub(crate) fn control_is_locked(&self) -> bool {
+        self.control.is_some()
+    }
+}
+
+impl Drop for LegacyScopeGuards {
+    /// Releases the scope's control guard and then the fence, in that order.
+    fn drop(&mut self) {
+        // Explicit: the per-scope control guard goes first, and the fence only after
+        // this body returned.
+        let control = self.control.take();
+        drop(control);
+    }
+}
+
+/// One legacy scope observation taken while that scope's control lock, or at least
+/// the owner anchor bootstrap fence, is held.
+///
+/// This is the witness a legacy phase 1 commit is fenced by, read under the owner
+/// serialization primitives instead of beside them: the observation and the guards
+/// come from one locked read, so the commit's staleness check and its own write are
+/// one linearized step against every other writer of the same control record — and,
+/// because the bootstrap fence is always held here, against the confirmed first
+/// enable of a scope that has no record and no record lock at all. Both guards are
+/// runtime-only and never persisted: they carry no payload, they are released by
+/// being dropped, and no stored shape, id or generation changes because of them.
+///
+/// Which guard a locked observation carries, and what `None` means:
+///
+/// - a fresh scope — no persisted anchor — is the proved absence with
+///   `Some(LegacyScopeGuards::bootstrap_only(..))`: no control record and no record lock
+///   can exist, but the fence still covers the commit's check and write;
+/// - a scope this host cannot name (a damaged anchor, an unusable host key, a blank
+///   workspace id, or control entries beside a missing anchor) is `Unavailable` with
+///   `Some(LegacyScopeGuards::bootstrap_only(..))` as well;
+/// - a scope whose own lock or read failed is `Unavailable` with
+///   `Some(LegacyScopeGuards::with_control(None, ..))`: the fence is still held and only
+///   the control guard is missing, so a scope nobody could serialize is never one the
+///   caller may write while a first enable is still fenced out;
+/// - `guard: None` is deliberate in exactly two cases, and [`Self::observation`] is
+///   `Unavailable` in both: the bootstrap fence itself could not be taken, or the control
+///   handle refused the scope it was built for (a programming fault, which releases the
+///   fence at once). A build that does not compile the host has no control evidence and
+///   no fence to take, and constructs the proved absence the way it always has.
+pub(crate) struct LockedLegacyScope {
+    /// The scope observation, projected exactly like [`LegacyScopeObservation`].
+    pub(crate) observation: LegacyScopeObservation,
+    /// The cross-process guards held until this value is dropped.
+    pub(crate) guard: Option<LegacyScopeGuards>,
+}
+
+impl LockedLegacyScope {
+    /// True while this observation still holds the owner anchor bootstrap fence.
+    ///
+    /// Every lock of the legacy commit fence is covered by it, so this is the fact a
+    /// test asserts instead of naming the OS guard.
+    pub(crate) fn holds_bootstrap_fence(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    /// True while the scope's own control lock is held as well.
+    pub(crate) fn holds_control_guard(&self) -> bool {
+        self.guard
+            .as_ref()
+            .is_some_and(LegacyScopeGuards::control_is_locked)
+    }
+}
+
 /// True when a legacy job observed through `observed` may not commit or dispatch
 /// under `current` (D26).
 ///

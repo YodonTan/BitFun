@@ -2,6 +2,8 @@ pub mod citation;
 pub mod db;
 pub(crate) mod external_context;
 pub mod phase2_agent;
+pub(crate) mod phase2_publish;
+mod phase2_stage;
 pub(crate) mod read_path;
 pub mod runner;
 pub mod service;

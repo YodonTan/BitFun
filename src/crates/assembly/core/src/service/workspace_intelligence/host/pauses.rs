@@ -55,6 +55,14 @@ pub(super) enum PausePoint {
     /// confirmation to park, so the point would be a dead variant there.
     #[cfg(feature = "agent-runtime")]
     AfterConfirmTakeReservation,
+    /// After one confirmation took the owner anchor bootstrap fence and strictly
+    /// before it re-reads the legacy source, so a fixture can park the enable while a
+    /// legacy commit of the same fresh scope tries to take the same fence.
+    ///
+    /// Gated like the confirmation itself: a build without `agent-runtime` has no
+    /// confirmation to park, so the point would be a dead variant there.
+    #[cfg(feature = "agent-runtime")]
+    AfterConfirmFence,
     /// In the drain loop, between the in-flight check and the wait.
     DrainWait,
     /// After the cursor stage of a pass observed both the Session snapshot and the

@@ -21,7 +21,14 @@ pub const RAW_MEMORIES_FILENAME: &str = "raw_memories.md";
 pub const PHASE2_WORKSPACE_DIFF_FILE_NAME: &str = "phase2_workspace_diff.md";
 pub const ROLLOUT_SUMMARIES_DIR_NAME: &str = "rollout_summaries";
 pub const AD_HOC_INSTRUCTIONS_FILE_NAME: &str = "instructions.md";
-const AD_HOC_INSTRUCTIONS: &str = r#"# Ad-hoc notes
+/// Prompt artifacts a phase 2 turn used to write beside the memory files.
+///
+/// They are model-turn inputs, never memory content, and the phase 2 stage runner never
+/// writes them into the official memory root. They are still removed from the official
+/// root as bounded cleanup of an older install.
+pub const PHASE2_PROMPT_FILE_NAME: &str = "phase2_prompt.md";
+pub const PHASE2_USER_PROMPT_FILE_NAME: &str = "phase2_user_prompt.md";
+pub(crate) const AD_HOC_INSTRUCTIONS: &str = r#"# Ad-hoc notes
 
 ## Instructions
 
@@ -304,6 +311,116 @@ pub async fn reset_memory_workspace_baseline(root: &Path) -> OpenBitFunResult<()
     openbitfun_services_core::session::reset_memory_workspace_git_baseline(root)
         .await
         .map_err(map_memory_workspace_baseline_error)
+}
+
+/// Removes the phase 2 prompt artifacts of an older install from `root`.
+///
+/// The stage runner hands the model a private stage, so this build writes no prompt
+/// artifact into the official memory root at all: the only remaining reason to look for
+/// them is to clean up after a version that did. A missing file is not an error.
+pub(crate) async fn remove_phase2_prompt_artifacts(root: &Path) -> OpenBitFunResult<()> {
+    for name in [PHASE2_PROMPT_FILE_NAME, PHASE2_USER_PROMPT_FILE_NAME] {
+        let path = root.join(name);
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(OpenBitFunError::io(format!(
+                    "Failed to remove memory prompt artifact {}: {}",
+                    path.display(),
+                    error
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drops every owner-derived phase 2 input from one workspace diff.
+///
+/// `raw_memories.md` and `rollout_summaries/**` are the owner's own computation for the
+/// current cohort. They are written into the stage on every pass, so the stage diff always
+/// describes them as additions or modifications even when nothing else changed. That is
+/// exactly the material a model must not be fed back: the previous cohort's rows are
+/// already consolidated, and handing them to the next turn invites re-summarizing them.
+///
+/// The returned diff keeps every other change, in the same order, so a hand-written note
+/// or a model output is still visible. `changes` is filtered by path and `unified_diff` by
+/// whole `diff --git` section, so the rendered `phase2_workspace_diff.md` cannot carry a
+/// derived path through either half.
+pub(crate) fn filter_memory_workspace_diff(full: &MemoryWorkspaceDiff) -> MemoryWorkspaceDiff {
+    MemoryWorkspaceDiff {
+        changes: full
+            .changes
+            .iter()
+            .filter(|change| !is_phase2_derived_input(&change.path))
+            .cloned()
+            .collect(),
+        unified_diff: filter_derived_input_sections(&full.unified_diff),
+    }
+}
+
+/// True when one relative path is an owner-derived phase 2 input.
+fn is_phase2_derived_input(relative_path: &str) -> bool {
+    crate::agentic::memories::phase2_publish::is_phase2_derived_input(relative_path)
+}
+
+/// Keeps every unified-diff section whose paths are not owner-derived inputs.
+///
+/// A section starts at a line beginning with `diff --git ` and runs to the next such line.
+/// A patch *content* line always carries a leading ` `, `+` or `-`, so a memory file whose
+/// text contains the literal `diff --git` cannot open a section.
+fn filter_derived_input_sections(unified_diff: &str) -> String {
+    let mut kept = String::with_capacity(unified_diff.len());
+    let mut skipping = false;
+    for line in unified_diff.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        if text.starts_with("diff --git ") {
+            skipping = diff_section_is_derived(text);
+        }
+        if !skipping {
+            kept.push_str(line);
+        }
+    }
+    kept
+}
+
+/// True when one `diff --git` header names an owner-derived input on either side.
+fn diff_section_is_derived(header: &str) -> bool {
+    let Some(rest) = header.strip_prefix("diff --git ") else {
+        return false;
+    };
+    let rest = rest.trim_end();
+
+    let (old, new) = if rest.starts_with('"') {
+        // Git quotes both paths when one of them needs escaping. Our owner-derived names are
+        // plain ASCII, so a quoted section is only derived when the unquoted text still names
+        // a derived prefix.
+        match rest.rfind("\" \"") {
+            Some(split) => (Some(&rest[..split]), Some(&rest[split + 3..])),
+            None => (Some(rest), None),
+        }
+    } else {
+        match rest.rfind(" b/") {
+            Some(split) => (Some(&rest[..split]), Some(&rest[split + 3..])),
+            None => (Some(rest), None),
+        }
+    };
+
+    header_side_names_derived(old) || header_side_names_derived(new)
+}
+
+/// True when one side of a `diff --git` header starts at an owner-derived input.
+fn header_side_names_derived(side: Option<&str>) -> bool {
+    let Some(side) = side else {
+        return false;
+    };
+    let side = side.trim_start_matches('"').trim_end_matches('"');
+    let path = side
+        .strip_prefix("a/")
+        .or_else(|| side.strip_prefix("b/"))
+        .unwrap_or(side);
+    is_phase2_derived_input(path)
 }
 
 pub async fn clear_phase2_workspace_diff(root: &Path) -> OpenBitFunResult<()> {
@@ -737,6 +854,149 @@ mod tests {
         assert!(diff
             .unified_diff
             .contains("Remember to keep memory review notes concise."));
+    }
+
+    /// R29 LP8: the model-facing diff of a phase 2 stage never carries an owner-derived
+    /// input, in either half of the value.
+    ///
+    /// The input is assembled from the exact shape libgit2 renders, so the section rule is
+    /// exercised against real headers instead of a hand-simplified form. The last section's
+    /// content line spells `diff --git` literally: it must stay inside its own section and
+    /// must not open a new one.
+    #[test]
+    fn filter_memory_workspace_diff_drops_derived_inputs_from_changes_and_sections() {
+        let full = MemoryWorkspaceDiff {
+            changes: vec![
+                MemoryWorkspaceChange {
+                    status: MemoryWorkspaceChangeStatus::Modified,
+                    path: MEMORY_FILE_NAME.to_string(),
+                },
+                MemoryWorkspaceChange {
+                    status: MemoryWorkspaceChangeStatus::Added,
+                    path: RAW_MEMORIES_FILENAME.to_string(),
+                },
+                MemoryWorkspaceChange {
+                    status: MemoryWorkspaceChangeStatus::Added,
+                    path: "rollout_summaries/2026-07-02T12-00-00-abcd.md".to_string(),
+                },
+                MemoryWorkspaceChange {
+                    status: MemoryWorkspaceChangeStatus::Added,
+                    path: "extensions/ad_hoc/notes/remember-style.md".to_string(),
+                },
+            ],
+            unified_diff: "\
+diff --git a/MEMORY.md b/MEMORY.md
+index 1111111..2222222 100644
+--- a/MEMORY.md
++++ b/MEMORY.md
+@@ -1 +1 @@
+-old index
++new index
+diff --git a/raw_memories.md b/raw_memories.md
+new file mode 100644
+--- /dev/null
++++ b/raw_memories.md
+@@ -0,0 +1,2 @@
++# Raw Memories
++## Session `session-a`
+diff --git a/rollout_summaries/2026-07-02T12-00-00-abcd.md b/rollout_summaries/2026-07-02T12-00-00-abcd.md
+new file mode 100644
+--- /dev/null
++++ b/rollout_summaries/2026-07-02T12-00-00-abcd.md
+@@ -0,0 +1 @@
++summary for session-a
+diff --git a/extensions/ad_hoc/notes/remember-style.md b/extensions/ad_hoc/notes/remember-style.md
+new file mode 100644
+--- /dev/null
++++ b/extensions/ad_hoc/notes/remember-style.md
+@@ -0,0 +1,2 @@
++Remember to keep memory review notes concise.
++ diff --git a/raw_memories.md b/raw_memories.md
+"
+                .to_string(),
+        };
+
+        let filtered = filter_memory_workspace_diff(&full);
+
+        assert_eq!(
+            filtered
+                .changes
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![MEMORY_FILE_NAME, "extensions/ad_hoc/notes/remember-style.md"],
+            "only the model output and the hand-written note remain"
+        );
+        assert!(filtered.unified_diff.contains("diff --git a/MEMORY.md"));
+        assert!(filtered
+            .unified_diff
+            .contains("diff --git a/extensions/ad_hoc/notes/remember-style.md"));
+        let header_names = |needle: &str| {
+            filtered
+                .unified_diff
+                .lines()
+                .filter(|line| line.starts_with("diff --git ") && line.contains(needle))
+                .count()
+        };
+        assert_eq!(
+            header_names("raw_memories.md"),
+            0,
+            "the raw memories section is dropped: {}",
+            filtered.unified_diff
+        );
+        assert_eq!(
+            header_names("rollout_summaries/"),
+            0,
+            "the rollout summary section is dropped: {}",
+            filtered.unified_diff
+        );
+        assert!(
+            !filtered.unified_diff.contains("+summary for session-a"),
+            "no derived row text survives the filter"
+        );
+        assert!(
+            filtered
+                .unified_diff
+                .contains("+ diff --git a/raw_memories.md b/raw_memories.md"),
+            "a content line that merely spells a header stays inside its own section"
+        );
+    }
+
+    /// The filter keeps a diff with no derived input byte-identical and always renders empty
+    /// input as empty output.
+    #[test]
+    fn filter_memory_workspace_diff_is_a_no_op_without_derived_inputs() {
+        let note_only = MemoryWorkspaceDiff {
+            changes: vec![MemoryWorkspaceChange {
+                status: MemoryWorkspaceChangeStatus::Added,
+                path: "extensions/ad_hoc/notes/only.md".to_string(),
+            }],
+            unified_diff: "diff --git a/extensions/ad_hoc/notes/only.md b/extensions/ad_hoc/notes/only.md\nnew file mode 100644\n--- /dev/null\n+++ b/extensions/ad_hoc/notes/only.md\n@@ -0,0 +1 @@\n+note\n".to_string(),
+        };
+
+        assert_eq!(filter_memory_workspace_diff(&note_only), note_only);
+
+        let empty = MemoryWorkspaceDiff {
+            changes: Vec::new(),
+            unified_diff: String::new(),
+        };
+        assert_eq!(filter_memory_workspace_diff(&empty), empty);
+    }
+
+    /// A quoted header is unquoted before the derived test, so an escaped spelling cannot
+    /// smuggle a rollout summary into the model-facing diff.
+    #[test]
+    fn filter_memory_workspace_diff_drops_a_quoted_derived_section() {
+        let quoted = MemoryWorkspaceDiff {
+            changes: Vec::new(),
+            unified_diff: "diff --git \"a/rollout_summaries/a b.md\" \"b/rollout_summaries/a b.md\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/rollout_summaries/a b.md\"\n@@ -0,0 +1 @@\n+summary\n".to_string(),
+        };
+
+        assert_eq!(
+            filter_memory_workspace_diff(&quoted).unified_diff,
+            String::new(),
+            "a quoted derived section is dropped as well"
+        );
     }
 
     #[tokio::test]

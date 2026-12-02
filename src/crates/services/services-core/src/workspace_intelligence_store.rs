@@ -383,10 +383,25 @@ impl WorkspaceIntelligenceStore {
         &self.root
     }
 
-    /// Hands one writer guard and its fresh observation to the governed owner commit.
-    /// This adds no second write path into the control record.
+    /// Hands one writer guard and its fresh observation to an already-authorized
+    /// host.
+    ///
+    /// This is the owner serialization primitive of one scope's control record: the
+    /// returned guard is the same per-record cross-process OS lock
+    /// [`Self::update`] takes for its compare-and-swap, so every writer of this
+    /// record — a control change or the host's own governed commit — is serialized
+    /// against every other one. It adds no second write path into the control
+    /// record: it reads one document, creates no record, repairs nothing and
+    /// rewrites nothing.
+    ///
+    /// The caller must re-validate under the returned guard. The guard alone
+    /// authorizes nothing, and the record returned beside it is only the
+    /// observation taken at acquisition time; a caller that decided something
+    /// before this call has to decide it again from it. Acquiring the guard
+    /// creates the record root and the lock file, exactly like a write
+    /// transaction, because that is where the lock lives.
     #[cfg(feature = "workspace-intelligence-commit")]
-    pub(crate) async fn lock_and_read_authority(
+    pub async fn lock_and_read_authority(
         &self,
         scope: &str,
     ) -> Result<

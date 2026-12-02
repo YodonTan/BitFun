@@ -94,6 +94,7 @@ use openbitfun_core_types::{ModelRequestContext, SessionModelBindingPolicy};
 use openbitfun_runtime_ports::{resolve_permission_mode, PermissionMode, PermissionModeLayers};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -311,6 +312,47 @@ fn manual_compaction_terminal_error(error: OpenBitFunError) -> OpenBitFunError {
         error @ OpenBitFunError::Cancelled(_) => error,
         error => OpenBitFunError::Session(error.to_string()),
     }
+}
+
+/// The private stage root a `MemoryPhase2` turn must render as `{MEMORY_ROOT}`.
+///
+/// A phase2 turn must never render the official memory root, so a missing, blank,
+/// or non-absolute stage fails the prompt build with a validation error instead of
+/// silently falling back to the global root. The coordinator rejects the same
+/// shapes before a turn starts; this guard keeps that failure closed for every
+/// caller and makes the failure mode explicit rather than a silent fallback.
+/// Agents other than `MemoryPhase2` never receive an override, so their
+/// `{MEMORY_ROOT}` keeps the global root.
+fn memory_phase2_stage_root_override(
+    context: &ExecutionContext,
+) -> OpenBitFunResult<Option<PathBuf>> {
+    if !crate::agentic::coordination::coordinator::is_memory_phase2_agent_type(&context.agent_type)
+    {
+        return Ok(None);
+    }
+    let stage_key =
+        crate::agentic::coordination::coordinator::INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY;
+    let Some(raw_root) = context.context.get(stage_key) else {
+        return Err(OpenBitFunError::Validation(format!(
+            "MemoryPhase2 prompt build requires the runtime-only `{stage_key}` stage root; the official memory root is never a rendered target: session_id={}",
+            context.session_id
+        )));
+    };
+    let trimmed_root = raw_root.trim();
+    if trimmed_root.is_empty() {
+        return Err(OpenBitFunError::Validation(format!(
+            "MemoryPhase2 prompt build received a blank stage root: session_id={}, value={raw_root:?}",
+            context.session_id
+        )));
+    }
+    let stage_root = PathBuf::from(trimmed_root);
+    if !stage_root.is_absolute() {
+        return Err(OpenBitFunError::Validation(format!(
+            "MemoryPhase2 prompt build requires an absolute stage root: session_id={}, value={raw_root:?}",
+            context.session_id
+        )));
+    }
+    Ok(Some(stage_root))
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -1624,14 +1666,19 @@ impl ExecutionEngine {
         tool_listing_sections: ToolListingSections,
         runtime_context_needs: RuntimeContextNeeds,
         user_context_policy: &UserContextPolicy,
-    ) -> Option<PromptBuilderContext> {
-        let workspace = context.workspace.as_ref()?;
+    ) -> OpenBitFunResult<Option<PromptBuilderContext>> {
+        // An invalid private stage must fail the prompt build instead of rendering
+        // the official memory root, so it is resolved before anything else.
+        let memory_root_override = memory_phase2_stage_root_override(context)?;
+        let Some(workspace) = context.workspace.as_ref() else {
+            return Ok(None);
+        };
         let remote_file_delivery_channel = context
             .context
             .get(TOOL_CONTEXT_REMOTE_FILE_DELIVERY_KEY)
             .and_then(|value| value.parse::<bool>().ok())
             .unwrap_or(false);
-        build_prompt_context_for_workspace(
+        let prompt_context = build_prompt_context_for_workspace(
             workspace,
             workspace.workspace_id.as_deref(),
             &context.session_id,
@@ -1641,10 +1688,15 @@ impl ExecutionEngine {
             runtime_context_needs,
             user_context_policy,
         )
-        .await
-        .map(|prompt_context| {
-            prompt_context.with_remote_file_delivery_channel(remote_file_delivery_channel)
-        })
+        .await;
+        Ok(prompt_context.map(|prompt_context| {
+            let prompt_context =
+                prompt_context.with_remote_file_delivery_channel(remote_file_delivery_channel);
+            match memory_root_override {
+                Some(memory_root) => prompt_context.with_memory_root_override(memory_root),
+                None => prompt_context,
+            }
+        }))
     }
 
     async fn build_user_context_for_cache_miss(
@@ -1898,7 +1950,7 @@ impl ExecutionEngine {
             input.runtime_context_needs,
             &input.current_agent.user_context_policy(),
         )
-        .await;
+        .await?;
         let prepended_prompt_reminders = self
             .build_cached_prepended_prompt_reminders(
                 input.context,
@@ -6178,11 +6230,11 @@ mod tests {
     use super::{
         activate_conditional_instructions_after_round,
         build_skill_agent_tool_listing_sections_from_snapshot, deferred_tool_listing_reminder,
-        manual_compaction_terminal_error, reached_fixed_model_round_limit,
-        resolve_round_permission_mode, runtime_context_needs_for_manifest,
-        skill_agent_listing_reminders, user_context_identity_for_prompt, CompressionTriggerBudget,
-        ContextHealthSnapshot, ExecutionEngine, ExecutionEngineConfig, RoundResult,
-        TurnPromptScaffold,
+        manual_compaction_terminal_error, memory_phase2_stage_root_override,
+        reached_fixed_model_round_limit, resolve_round_permission_mode,
+        runtime_context_needs_for_manifest, skill_agent_listing_reminders,
+        user_context_identity_for_prompt, CompressionTriggerBudget, ContextHealthSnapshot,
+        ExecutionEngine, ExecutionEngineConfig, RoundResult, TurnPromptScaffold,
     };
     use crate::agentic::agents::{
         PrependedPromptReminders, PromptBuilderContext, ToolListingSections, UserContextPolicy,
@@ -8901,6 +8953,146 @@ mod tests {
             user_context_identity_for_prompt(base.clone(), None, &routed_1, None),
             base
         );
+    }
+
+    /// Execution context shaped like the one the coordinator hands a hidden
+    /// memory turn, so the prompt-build guard can be tested without a coordinator.
+    fn memory_prompt_build_context(
+        agent_type: &str,
+        context_vars: HashMap<String, String>,
+    ) -> crate::agentic::execution::types::ExecutionContext {
+        crate::agentic::execution::types::ExecutionContext {
+            session_id: "memory-prompt-session".to_string(),
+            dialog_turn_id: "memory-prompt-turn".to_string(),
+            turn_index: 0,
+            agent_type: agent_type.to_string(),
+            workspace: Some(WorkspaceBinding::new(
+                None,
+                std::env::temp_dir().join("openbitfun-memory-prompt-workspace"),
+            )),
+            context: context_vars,
+            subagent_parent_info: None,
+            permission_delegation: None,
+            permission_runtime_ceiling: None,
+            delegation_policy: openbitfun_runtime_ports::DelegationPolicy::top_level(),
+            runtime_tool_restrictions: ToolRuntimeRestrictions::default(),
+            workspace_services: None,
+            terminal_port: None,
+            remote_exec_port: None,
+            round_injection: None,
+            emit_lifecycle_events: false,
+            recover_partial_on_cancel: false,
+        }
+    }
+
+    /// A phase2 turn without a usable stage must fail the prompt build. A silent
+    /// fallback would render the official memory root into `{MEMORY_ROOT}`.
+    #[tokio::test]
+    async fn memory_phase2_prompt_build_fails_closed_without_a_valid_stage() {
+        let stage_key =
+            crate::agentic::coordination::coordinator::INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY;
+        let cases = [
+            ("missing", HashMap::new()),
+            (
+                "blank",
+                HashMap::from([(stage_key.to_string(), "   ".to_string())]),
+            ),
+            (
+                "relative",
+                HashMap::from([(stage_key.to_string(), "relative/stage".to_string())]),
+            ),
+        ];
+        for (shape, context_vars) in cases {
+            let context = memory_prompt_build_context("MemoryPhase2", context_vars);
+
+            let helper_error = memory_phase2_stage_root_override(&context).expect_err(&format!(
+                "a {shape} stage must never become a silent `None` fallback to the global root"
+            ));
+            assert!(
+                matches!(helper_error, crate::OpenBitFunError::Validation(_)),
+                "a {shape} stage must be a validation error: {helper_error}"
+            );
+            assert!(
+                !helper_error.to_string().is_empty(),
+                "a {shape} stage rejection must explain itself"
+            );
+
+            let build_error = ExecutionEngine::build_prompt_context(
+                &context,
+                "primary",
+                true,
+                ToolListingSections::default(),
+                crate::agentic::agents::RuntimeContextNeeds::default(),
+                &UserContextPolicy::empty(),
+            )
+            .await
+            .expect_err(&format!(
+                "the prompt build must fail for a {shape} stage instead of rendering the official memory root"
+            ));
+            assert!(
+                matches!(build_error, crate::OpenBitFunError::Validation(_)),
+                "the prompt build must propagate the {shape} stage rejection: {build_error}"
+            );
+        }
+    }
+
+    /// Every non-memory agent keeps the unchanged prompt path: no stage is required
+    /// and no memory-root override is applied.
+    #[tokio::test]
+    async fn other_agents_keep_the_global_memory_root_without_a_stage() {
+        let context = memory_prompt_build_context("Standard", HashMap::new());
+
+        assert_eq!(
+            memory_phase2_stage_root_override(&context)
+                .expect("a non-memory agent never needs a stage")
+                .map(|stage| stage.to_string_lossy().into_owned()),
+            None,
+            "a non-memory agent must not receive a memory-root override"
+        );
+
+        let prompt_context = ExecutionEngine::build_prompt_context(
+            &context,
+            "primary",
+            true,
+            ToolListingSections::default(),
+            crate::agentic::agents::RuntimeContextNeeds::default(),
+            &UserContextPolicy::empty(),
+        )
+        .await
+        .expect("a non-memory agent keeps the unchanged prompt path")
+        .expect("a workspace-bound turn still builds a prompt context");
+
+        assert!(
+            prompt_context.memory_root_override.is_none(),
+            "a non-memory agent keeps the global memory root"
+        );
+    }
+
+    /// A validated stage reaches the prompt context, which is what makes
+    /// `{MEMORY_ROOT}` render the stage instead of the official memory root.
+    #[tokio::test]
+    async fn memory_phase2_prompt_build_uses_the_validated_stage() {
+        let stage_key =
+            crate::agentic::coordination::coordinator::INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY;
+        let stage = std::env::temp_dir().join("openbitfun-memory-prompt-stage");
+        let context = memory_prompt_build_context(
+            "MemoryPhase2",
+            HashMap::from([(stage_key.to_string(), stage.to_string_lossy().into_owned())]),
+        );
+
+        let prompt_context = ExecutionEngine::build_prompt_context(
+            &context,
+            "primary",
+            true,
+            ToolListingSections::default(),
+            crate::agentic::agents::RuntimeContextNeeds::default(),
+            &UserContextPolicy::empty(),
+        )
+        .await
+        .expect("a validated stage must build the prompt")
+        .expect("a workspace-bound turn still builds a prompt context");
+
+        assert_eq!(prompt_context.memory_root_override, Some(stage));
     }
 
     fn command_result(tool_name: &str, success: bool, exit_code: Option<i32>) -> Message {

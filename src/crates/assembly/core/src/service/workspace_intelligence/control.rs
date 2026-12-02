@@ -29,10 +29,13 @@
 
 use std::path::PathBuf;
 
+#[cfg(feature = "workspace-intelligence-commit")]
+use openbitfun_services_core::json_store::JsonFileCrossProcessLock;
 use openbitfun_services_core::workspace_intelligence_store::{
     ControlFieldUpdate, ControlGenerationExpectation, ControlRecordFault,
-    WorkspaceIntelligenceControlPatch, WorkspaceIntelligenceControlWrite,
-    WorkspaceIntelligenceStore, WorkspaceIntelligenceStoreError,
+    WorkspaceIntelligenceControlPatch, WorkspaceIntelligenceControlRecord,
+    WorkspaceIntelligenceControlWrite, WorkspaceIntelligenceStore,
+    WorkspaceIntelligenceStoreError,
 };
 use serde_json::Value;
 
@@ -121,48 +124,58 @@ impl WorkspaceIntelligenceControl {
 
         let observed = self.store.read(&scope.as_str()).await;
 
-        match observed {
-            Ok(None) => {
-                let read = unobserved_read();
-                let policy = ControlPolicyView::read(None);
-                let mode = derive_from_read(&read, delivery, resolve);
-                Ok(ControlObservation {
-                    authority: ControlAuthority::NotObserved,
-                    read,
-                    mode,
-                    policy,
-                })
-            }
-            // A read failure is an unreadable record, not an absent one, and it is
-            // never answered with a default or a write.
-            Err(error) => {
-                let read = unobserved_read();
-                let policy = ControlPolicyView::read(None);
-                let mode = derive_from_read(&read, delivery, resolve);
-                Ok(ControlObservation {
-                    authority: ControlAuthority::Unavailable {
-                        fault: ControlUnavailableFault::from_store_error(&error),
-                    },
-                    read,
-                    mode,
-                    policy,
-                })
-            }
-            Ok(Some(record)) => {
-                let read = read_control_record(&record.raw, &[CONTROL_SCHEMA_VERSION]);
-                let policy = ControlPolicyView::read(record.policy.as_ref());
-                let mode = derive_from_read(&read, delivery, resolve);
-                Ok(ControlObservation {
-                    authority: ControlAuthority::Observed {
-                        generation: record.control_generation,
-                        schema_version: record.schema_version,
-                    },
-                    read,
-                    mode,
-                    policy,
-                })
-            }
+        Ok(project_store_read(observed, delivery, resolve))
+    }
+
+    /// Observes the authoritative control record of `scope` while holding that
+    /// scope's own control lock.
+    ///
+    /// This is [`Self::observe`] with the owner's serialization primitive around it
+    /// and nothing else: the returned observation is projected from the one read
+    /// taken under the guard, so it is exactly the record a concurrent writer of
+    /// this scope could not replace while the guard is alive. A caller that owns an
+    /// already-authorized decision about this scope — the legacy memory commit fence
+    /// is the only one — re-validates that decision against this observation instead
+    /// of a lock-free read, so its check and its own write are one linearized step
+    /// against every other writer of the same record.
+    ///
+    /// The guard is runtime-only and never persisted; it is released when the
+    /// returned value is dropped, so a caller must drop it as soon as its own write
+    /// is done and must never hold it across model, turn or session work.
+    ///
+    /// A scope owned by another host is rejected with
+    /// [`ControlError::HostScopeMismatch`] and no store call. A lock or read failure
+    /// is reported as [`ControlAuthority::Unavailable`] with the store's own fault
+    /// and hands back no guard: an unreadable scope is not an absent one, and a
+    /// caller must fail closed instead of writing under a lock it does not hold.
+    #[cfg(feature = "workspace-intelligence-commit")]
+    pub(crate) async fn lock_and_observe<F>(
+        &self,
+        scope: &WorkspaceControlScope,
+        delivery: CapabilityDelivery,
+        resolve: F,
+    ) -> Result<LockedControlObservation, ControlError>
+    where
+        F: FnOnce(&WorkspaceModelRef) -> WorkspaceModelResolution,
+    {
+        if !scope.host_matches(&self.host) {
+            return Err(ControlError::HostScopeMismatch);
         }
+
+        let locked = self.store.lock_and_read_authority(&scope.as_str()).await;
+
+        Ok(match locked {
+            Ok((guard, record)) => LockedControlObservation {
+                observation: project_store_read(Ok(record), delivery, resolve),
+                guard: Some(guard),
+            },
+            // No guard is handed back for a failed lock or read: the caller must not
+            // treat a scope it could not serialize as one it may write.
+            Err(error) => LockedControlObservation {
+                observation: project_store_read(Err(error), delivery, resolve),
+                guard: None,
+            },
+        })
     }
 
     /// Reads the stored payload without validating it.
@@ -442,6 +455,65 @@ fn unobserved_read() -> ControlRecordRead {
     }
 }
 
+/// Projects one store read into a control observation.
+///
+/// One read is one snapshot: the authority and the `read`/`policy` views come from
+/// the same document, and the tier is derived from that same projection. A read
+/// failure is an unreadable record, not an absent one, and it is never answered
+/// with a default or a write. Both observation entry points project through this
+/// one function, so a lock-free [`WorkspaceIntelligenceControl::observe`] and a
+/// locked [`WorkspaceIntelligenceControl::lock_and_observe`] can never disagree
+/// about what the same read means.
+fn project_store_read<F>(
+    observed: Result<Option<WorkspaceIntelligenceControlRecord>, WorkspaceIntelligenceStoreError>,
+    delivery: CapabilityDelivery,
+    resolve: F,
+) -> ControlObservation
+where
+    F: FnOnce(&WorkspaceModelRef) -> WorkspaceModelResolution,
+{
+    match observed {
+        Ok(None) => {
+            let read = unobserved_read();
+            let policy = ControlPolicyView::read(None);
+            let mode = derive_from_read(&read, delivery, resolve);
+            ControlObservation {
+                authority: ControlAuthority::NotObserved,
+                read,
+                mode,
+                policy,
+            }
+        }
+        Err(error) => {
+            let read = unobserved_read();
+            let policy = ControlPolicyView::read(None);
+            let mode = derive_from_read(&read, delivery, resolve);
+            ControlObservation {
+                authority: ControlAuthority::Unavailable {
+                    fault: ControlUnavailableFault::from_store_error(&error),
+                },
+                read,
+                mode,
+                policy,
+            }
+        }
+        Ok(Some(record)) => {
+            let read = read_control_record(&record.raw, &[CONTROL_SCHEMA_VERSION]);
+            let policy = ControlPolicyView::read(record.policy.as_ref());
+            let mode = derive_from_read(&read, delivery, resolve);
+            ControlObservation {
+                authority: ControlAuthority::Observed {
+                    generation: record.control_generation,
+                    schema_version: record.schema_version,
+                },
+                read,
+                mode,
+                policy,
+            }
+        }
+    }
+}
+
 /// Snapshot of one store read.
 ///
 /// The generation and the raw payload always come from the same store read; the
@@ -586,6 +658,38 @@ impl ControlObservation {
     /// [`super::migration`]'s contract, not this module's.
     pub(crate) fn migration_payload(&self) -> Option<&Value> {
         self.read.preserved.get("migration")
+    }
+}
+
+/// One control observation taken while the scope's own control lock is held.
+///
+/// The observation and the guard describe the same scope and come from one locked
+/// read, so a caller's own check against [`Self::observation`] and the write it
+/// then performs are one linearized step against every other writer of that
+/// record. The guard is a runtime-only OS lock handle: it is never persisted, it
+/// carries no payload, and releasing it is dropping it.
+#[cfg(feature = "workspace-intelligence-commit")]
+pub(crate) struct LockedControlObservation {
+    /// The observation, projected from the read taken under the guard.
+    pub(crate) observation: ControlObservation,
+    /// The scope's own cross-process writer guard.
+    ///
+    /// `None` means the lock or the read failed; [`Self::observation`] then reports
+    /// [`ControlAuthority::Unavailable`] with the store's own fault, and the caller
+    /// must not write.
+    pub(crate) guard: Option<JsonFileCrossProcessLock>,
+}
+
+#[cfg(feature = "workspace-intelligence-commit")]
+impl std::fmt::Debug for LockedControlObservation {
+    /// Renders the observation and whether a guard is held, never the guard itself:
+    /// an OS lock handle has no diagnostic value and its address is not a fact.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LockedControlObservation")
+            .field("observation", &self.observation)
+            .field("holds_guard", &self.guard.is_some())
+            .finish()
     }
 }
 

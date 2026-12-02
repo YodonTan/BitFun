@@ -1,13 +1,18 @@
 use crate::agentic::coordination::{get_global_coordinator, InternalAgentExecutionRequest};
 use crate::agentic::memories::db::{
-    MemoryDatabase, MemoryPhase2CandidateRow, MemoryPhase2ClaimOutcome,
+    MemoryDatabase, MemoryPhase2CandidateRow, MemoryPhase2ClaimOutcome, MemoryPhase2SelectionRow,
     MEMORY_PHASE2_GLOBAL_JOB_KEY,
+};
+use crate::agentic::memories::phase2_publish::{
+    is_phase2_derived_input, Phase2PublishOutcome, Phase2ScopeWitness,
+};
+use crate::agentic::memories::phase2_stage::{
+    Phase2Stage, Phase2StagePublishKind, Phase2StageScope,
 };
 use crate::agentic::memories::transcript::redact_memory_secrets;
 use crate::agentic::memories::workspace::{
-    memory_workspace_diff, prepare_memory_workspace, reset_memory_workspace_baseline,
-    sync_phase2_workspace_inputs, write_workspace_diff, MemoryWorkspaceDiff, AD_HOC_EXTENSION_NAME,
-    AD_HOC_INSTRUCTIONS_FILE_NAME, MEMORY_EXTENSIONS_DIR_NAME,
+    remove_phase2_prompt_artifacts, reset_memory_workspace_baseline, MemoryWorkspaceDiff,
+    AD_HOC_EXTENSION_NAME, AD_HOC_INSTRUCTIONS_FILE_NAME, MEMORY_EXTENSIONS_DIR_NAME,
 };
 use crate::agentic::persistence::PersistenceManager;
 use crate::agentic::tools::{ToolPathPolicy, ToolRuntimeRestrictions};
@@ -23,6 +28,7 @@ use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use async_trait::async_trait;
 use log::{debug, info, warn};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::task::JoinHandle;
@@ -44,11 +50,18 @@ pub struct Phase2RunReport {
     pub consolidation_output: String,
 }
 
+/// The one consolidation step a phase 2 pass runs.
+///
+/// The implementation receives the official memory root (the tree that owns the job, the
+/// session and the published result) and the private stage root (the only tree the model may
+/// read and write). Production always passes both; a test may pass a consolidator that
+/// asserts on either.
 #[async_trait]
-trait MemoryPhase2Consolidator: Send + Sync {
+pub(crate) trait MemoryPhase2Consolidator: Send + Sync {
     async fn consolidate(
         &self,
-        memory_root: &std::path::Path,
+        official_root: &Path,
+        stage_root: &Path,
         model_id: Option<String>,
     ) -> OpenBitFunResult<String>;
 }
@@ -59,7 +72,8 @@ struct InternalAgentMemoryPhase2Consolidator;
 impl MemoryPhase2Consolidator for InternalAgentMemoryPhase2Consolidator {
     async fn consolidate(
         &self,
-        memory_root: &std::path::Path,
+        official_root: &Path,
+        stage_root: &Path,
         model_id: Option<String>,
     ) -> OpenBitFunResult<String> {
         let coordinator = get_global_coordinator().ok_or_else(|| {
@@ -67,20 +81,26 @@ impl MemoryPhase2Consolidator for InternalAgentMemoryPhase2Consolidator {
                 "Memory phase2 consolidation requires an initialized agent coordinator".to_string(),
             )
         })?;
-        let task_description = build_phase2_user_prompt(memory_root);
+        let task_description = build_phase2_user_prompt(stage_root);
+        // The stage root travels as a typed context value, so it must be a UTF-8 path: a
+        // lossy rendering would point the coordinator at a different directory. This is
+        // validated before anything is registered, so a refused pass touches no catalog.
+        stage_root_context_text(stage_root)?;
         info!(
-            "Memory phase2 internal agent request prepared: workspace_root={}, model_id={:?}, task_description=\n{}",
-            memory_root.display(),
+            "Memory phase2 internal agent request prepared: official_root={}, stage_root={}, model_id={:?}, task_description=\n{}",
+            official_root.display(),
+            stage_root.display(),
             model_id,
             task_description
         );
         let workspace_service = crate::service::workspace::get_global_workspace_service()
             .ok_or_else(|| OpenBitFunError::service("Workspace service is unavailable"))?;
-        // Explicitly register the internal execution folder. Once registered,
-        // internal Agent requests carry its ID and never infer SSH from a path.
+        // Only the OFFICIAL memory workspace is registered. The stage is a runtime-only
+        // directory: it never enters the workspace catalog, its recents or its events, and
+        // the turn's session storage stays on the official workspace.
         let workspace = workspace_service
             .track_workspace_activity(
-                memory_root.to_path_buf(),
+                official_root.to_path_buf(),
                 crate::service::workspace::WorkspaceCreateOptions {
                     add_to_recent: false,
                     auto_set_current: false,
@@ -89,27 +109,19 @@ impl MemoryPhase2Consolidator for InternalAgentMemoryPhase2Consolidator {
                 crate::service::workspace::WorkspaceActivityMode::TouchOnly,
             )
             .await?;
-        let request = InternalAgentExecutionRequest {
+        let request = build_phase2_internal_request(
+            workspace.id,
+            stage_root,
+            model_id.clone(),
             task_description,
-            agent_type: "MemoryPhase2".to_string(),
-            session_name: "Memory Phase 2 Consolidation".to_string(),
-            workspace_id: workspace.id,
-            model_id: model_id.clone(),
-            created_by: Some("memory-phase2".to_string()),
-            context: HashMap::new(),
-            delegation_policy: openbitfun_runtime_ports::DelegationPolicy::top_level()
-                .spawn_child(),
-            runtime_tool_restrictions: memory_phase2_tool_restrictions(memory_root),
-            session_kind: SessionKind::EphemeralChild,
-            emit_lifecycle_events: false,
-        };
+        )?;
         let started_at = std::time::Instant::now();
         let result = coordinator
             .execute_internal_agent(request, None, Some(20 * 60))
             .await?;
         info!(
-            "Memory phase2 internal agent raw response: workspace_root={}, model_id={:?}, output_bytes={}, duration_ms={}, raw_response=\n{}",
-            memory_root.display(),
+            "Memory phase2 internal agent raw response: stage_root={}, model_id={:?}, output_bytes={}, duration_ms={}, raw_response=\n{}",
+            stage_root.display(),
             model_id,
             result.text.len(),
             started_at.elapsed().as_millis(),
@@ -165,50 +177,65 @@ pub struct MemoryPhase2Runner {
     persistence: Arc<PersistenceManager>,
     memory_root: std::path::PathBuf,
     consolidator: Arc<dyn MemoryPhase2Consolidator>,
+    /// Path manager every phase 2 owner lock, scope observation and stage root resolves
+    /// from. It is carried explicitly so a test never reaches the developer's real root.
+    paths: Arc<PathManager>,
 }
 
 impl MemoryPhase2Runner {
     pub async fn new() -> OpenBitFunResult<Self> {
-        let path_manager = get_path_manager_arc();
-        let db = Arc::new(MemoryDatabase::new(path_manager.clone()));
+        let paths = get_path_manager_arc();
+        let db = Arc::new(MemoryDatabase::new(paths.clone()));
         db.initialize().await?;
-        let persistence = Arc::new(PersistenceManager::new(path_manager)?);
+        let persistence = Arc::new(PersistenceManager::new(paths.clone())?);
         Ok(Self {
-            memory_root: get_path_manager_arc().memories_root_dir(),
+            memory_root: paths.memories_root_dir(),
             db,
             persistence,
             consolidator: Arc::new(InternalAgentMemoryPhase2Consolidator),
+            paths,
         })
     }
 
-    pub fn with_memory_root_for_tests(
-        db: Arc<MemoryDatabase>,
-        memory_root: std::path::PathBuf,
-    ) -> Self {
-        let persistence = Arc::new(
-            PersistenceManager::new(get_path_manager_arc()).expect("test persistence manager"),
-        );
-        Self {
-            db,
-            persistence,
-            memory_root,
-            consolidator: Arc::new(InternalAgentMemoryPhase2Consolidator),
-        }
-    }
-
+    /// Test constructor with an explicit consolidator.
+    ///
+    /// The database is initialized here so another test module can build a runner in one
+    /// call: `paths` decides every stage root, lock and database file, and `memory_root` is
+    /// the official memory tree of the fixture.
     #[cfg(test)]
-    fn with_memory_root_and_consolidator_for_tests(
-        db: Arc<MemoryDatabase>,
-        persistence: Arc<PersistenceManager>,
+    pub(crate) async fn for_tests(
+        paths: Arc<PathManager>,
         memory_root: std::path::PathBuf,
         consolidator: Arc<dyn MemoryPhase2Consolidator>,
-    ) -> Self {
-        Self {
+    ) -> OpenBitFunResult<Self> {
+        let db = Arc::new(MemoryDatabase::new(paths.clone()));
+        db.initialize().await?;
+        let persistence = Arc::new(PersistenceManager::new(paths.clone())?);
+        Ok(Self {
             db,
             persistence,
             memory_root,
             consolidator,
-        }
+            paths,
+        })
+    }
+
+    /// The official memory root this runner settles.
+    #[cfg(test)]
+    pub(crate) fn memory_root(&self) -> &Path {
+        &self.memory_root
+    }
+
+    /// The phase 2 job store, for a test that seeds or reads job state.
+    #[cfg(test)]
+    pub(crate) fn database(&self) -> &Arc<MemoryDatabase> {
+        &self.db
+    }
+
+    /// The path manager the pass resolves locks, scopes and stage roots from.
+    #[cfg(test)]
+    pub(crate) fn paths(&self) -> &Arc<PathManager> {
+        &self.paths
     }
 
     pub async fn run_once(&self) -> OpenBitFunResult<Option<Phase2RunReport>> {
@@ -276,21 +303,9 @@ impl MemoryPhase2Runner {
         }
         let _heartbeat = Phase2HeartbeatTask::start(self.db.clone(), ownership_token.clone());
 
-        if let Err(error) = prepare_memory_workspace(&self.memory_root).await {
-            let _ = self
-                .complete_phase2_job_failure(&ownership_token, error.to_string())
-                .await;
-            warn!(
-                "Memory phase2 workspace preparation failed: memory_root={}, error={}",
-                self.memory_root.display(),
-                error
-            );
-            return Err(error);
-        }
-        info!(
-            "Memory phase2 workspace prepared: memory_root={}",
-            self.memory_root.display()
-        );
+        // No official workspace preparation happens here. The official memory root receives
+        // no sync, no diff write, no model turn and no baseline reset before the owner
+        // publish; everything below works in a private stage.
 
         let limit = config
             .memories
@@ -327,7 +342,7 @@ impl MemoryPhase2Runner {
         // handed to the consolidation agent. A catalog this build cannot enumerate
         // is a refused pass, not an empty observation: assuming nothing is blocked
         // would consolidate a routed scope's rows into the legacy memory workspace.
-        let path_manager = get_path_manager_arc();
+        let path_manager = Arc::clone(&self.paths);
         let scope_roots = match observe_phase2_scope_roots(path_manager.as_ref()).await {
             Ok(roots) => roots,
             Err(reason) => {
@@ -399,25 +414,17 @@ impl MemoryPhase2Runner {
             .map(|row| row.session_id.clone())
             .collect::<Vec<_>>();
 
-        let Some(selection) = self
-            .db
-            .upsert_phase2_selection(PHASE2_JOB_KEY, &selected)
-            .await?
-        else {
-            info!("Memory phase2 run stopped because selection was empty");
-            return Ok(None);
-        };
-        info!(
-            "Memory phase2 selection persisted: input_watermark={}",
-            selection.input_watermark
-        );
-
+        // The selection row is written only when this pass actually completes: a refusal or a
+        // failure must leave `input_watermark`, `last_success_watermark` and the stored
+        // selection untouched, so the next pass retries the same cohort instead of inheriting
+        // a watermark for work that was never published.
+        //
         // D26 dispatch fence. The selection above was decided from scope observations
         // earlier in this pass; re-observing their witnesses refuses a pass whose selected
         // workspace left the legacy chain in between (a route change or a generation
-        // change). The refusal happens before any workspace-diff write and before the
-        // consolidation agent runs, and it leaves bounded retry evidence in the job
-        // instead of a partial write.
+        // change). The refusal happens before any stage is created, before any workspace-diff
+        // write and before the consolidation agent runs, and it leaves bounded retry evidence
+        // in the job instead of a partial write.
         if let Some(stale) =
             find_stale_selected_scope(path_manager.as_ref(), &selected, &scope_roots).await
         {
@@ -447,51 +454,127 @@ impl MemoryPhase2Runner {
             return Ok(None);
         }
 
-        if has_candidate_rows {
-            if let Err(error) =
-                sync_phase2_workspace_inputs(&self.memory_root, &selected_memory_rows).await
-            {
-                let _ = self
-                    .complete_phase2_job_failure(&ownership_token, error.to_string())
-                    .await;
-                warn!(
-                    "Memory phase2 input sync failed: memory_root={}, selected_count={}, error={}",
-                    self.memory_root.display(),
-                    selected_memory_rows.len(),
-                    error
-                );
-                return Err(OpenBitFunError::io(format!(
-                    "Failed to sync phase2 workspace inputs: {}",
-                    error
-                )));
-            }
-            info!(
-                "Memory phase2 inputs synced: memory_root={}, selected_count={}, input_bytes={}",
-                self.memory_root.display(),
-                selected_memory_rows.len(),
-                input_bytes
+        // The stage witnesses are the runtime-only control observations of the scopes this
+        // cohort maps to. A row that maps to no observed scope keeps the partition's answer
+        // and stays on the legacy chain, so it contributes no witness and no mapping is
+        // invented for it.
+        let (scope_witnesses, mapped_selected_count, unmapped_selected_count) =
+            phase2_stage_scope_witnesses(&selected, &scope_roots);
+        // The no-cohort exemption is decided here, from the cohort, and never inferred from an
+        // empty witness list. True means "this pass has no selected legacy cohort that maps to
+        // a known scope, so there is no witness to check"; a pass whose selected row maps to a
+        // scope but cannot present its witness keeps the exemption off and the publish refuses.
+        let allow_empty_scope_witness = phase2_stage_allows_empty_scope_witness(
+            selected.len(),
+            mapped_selected_count,
+            scope_witnesses.len(),
+        );
+        // A pass that observed no scope at all keeps its historical log output: without a
+        // catalog this build can attribute no row to a scope, so the diagnostic would only
+        // describe its own absence.
+        if unmapped_selected_count > 0 && !scope_roots.is_empty() {
+            debug!(
+                "Memory phase2 stage created without a scope witness for unmapped selected rows: unmapped_selected_count={}, reason=workspace_path_unmapped (II-1 attribution pending; kept on the legacy chain)",
+                unmapped_selected_count
             );
         }
+        info!(
+            "Memory phase2 stage requested: official_root={}, selected_count={}, mapped_selected_count={}, unmapped_selected_count={}, scope_witness_count={}, allow_empty_scope_witness={}",
+            self.memory_root.display(),
+            selected.len(),
+            mapped_selected_count,
+            unmapped_selected_count,
+            scope_witnesses.len(),
+            allow_empty_scope_witness
+        );
+        let stage_scope = Phase2StageScope::new(scope_witnesses, allow_empty_scope_witness);
+        let mut stage =
+            match Phase2Stage::create(self.paths.as_ref(), &self.memory_root, stage_scope).await {
+                Ok(stage) => stage,
+                Err(error) => {
+                    let _ = self
+                        .complete_phase2_job_failure(&ownership_token, error.to_string())
+                        .await;
+                    warn!(
+                        "Memory phase2 stage creation failed: official_root={}, selected_count={}, error={}",
+                        self.memory_root.display(),
+                        selected.len(),
+                        error
+                    );
+                    return Err(error);
+                }
+            };
+        info!(
+            "Memory phase2 stage created: official_root={}, stage_root={}, official_file_count={}",
+            self.memory_root.display(),
+            stage.root().display(),
+            stage.official_snapshot().file_count()
+        );
 
-        let workspace_diff = match memory_workspace_diff(&self.memory_root).await {
+        // What the stage starts from is what this pass maintains: the official model outputs
+        // (`MEMORY.md`, `memory_summary.md`, `skills/**`) and every immutable input are copied
+        // byte for byte, so an incremental consolidation turn edits the memory that already
+        // exists instead of rebuilding it.
+        //
+        // Every owner-derived cohort input is different. `raw_memories.md` and
+        // `rollout_summaries/**` are rewritten and pruned here on EVERY pass, including a pass
+        // that selected nothing, so the stage always carries the owner's answer for the
+        // CURRENT cohort and never the previous cohort's files. An empty cohort is
+        // authoritative empty: the stage holds the owner's empty `raw_memories.md` marker and
+        // no out-of-cohort `rollout_summaries/**`, which is exactly what the publish then
+        // records as the derived snapshot. It is never "keep the previous cohort". Leaving the
+        // old derived inputs in the stage would hand the model the previous cohort's rows
+        // (which R29 forbids) and would make the publish of an empty cohort refuse with
+        // `derived_input_changed`.
+        //
+        // This is the existing owner sync (`sync_phase2_workspace_inputs`) the legacy pass ran
+        // on its own tree, now applied to the stage. It adds no retention rule, no TTL, no
+        // migration and no re-injection path.
+        if let Err(error) = stage.sync_inputs(&selected_memory_rows).await {
+            stage.cleanup().await;
+            let _ = self
+                .complete_phase2_job_failure(&ownership_token, error.to_string())
+                .await;
+            warn!(
+                "Memory phase2 input sync failed: stage_root={}, selected_count={}, error={}",
+                stage.root().display(),
+                selected_memory_rows.len(),
+                error
+            );
+            return Err(OpenBitFunError::io(format!(
+                "Failed to sync phase2 stage inputs: {}",
+                error
+            )));
+        }
+        info!(
+            "Memory phase2 inputs synced: stage_root={}, selected_count={}, input_bytes={}, derived_input_count={}",
+            stage.root().display(),
+            selected_memory_rows.len(),
+            input_bytes,
+            stage.derived_snapshot().len()
+        );
+
+        let (workspace_diff, model_facing_diff) = match stage.diff().await {
             Ok(diff) => diff,
             Err(error) => {
+                stage.cleanup().await;
                 let _ = self
                     .complete_phase2_job_failure(&ownership_token, error.to_string())
                     .await;
                 warn!(
-                    "Memory phase2 workspace diff failed: memory_root={}, error={}",
-                    self.memory_root.display(),
+                    "Memory phase2 stage diff failed: stage_root={}, error={}",
+                    stage.root().display(),
                     error
                 );
                 return Err(error);
             }
         };
         info!(
-            "Memory phase2 workspace diff computed: memory_root={}, has_changes={}, change_count={}",
-            self.memory_root.display(),
+            "Memory phase2 stage diff computed: stage_root={}, has_changes={}, change_count={}, model_facing_change_count={}",
+            stage.root().display(),
             workspace_diff.has_changes(),
-            workspace_diff.changes.len()
+            workspace_diff.changes.len(),
+            model_facing_diff.changes.len()
         );
         for change in &workspace_diff.changes {
             debug!(
@@ -500,7 +583,28 @@ impl MemoryPhase2Runner {
             );
         }
 
-        if !workspace_diff.has_changes() {
+        // A pass with nothing for a model settles here, without a publish and without writing
+        // the official tree:
+        //
+        // - the stage diff has no change at all, or
+        // - no stage-1 cohort was selected and every change of the stage diff is an
+        //   owner-derived input, i.e. nothing but the sync's own rewrite and prune above. The
+        //   model never reads those paths (the model-facing diff drops them), so it has no
+        //   work, and publishing them would rewrite or delete official derived inputs on a
+        //   pass that writes no memory — the legacy idle pass wrote nothing there either.
+        let owner_derived_only_diff = !has_candidate_rows
+            && workspace_diff_only_carries_owner_derived_inputs(&workspace_diff);
+        if !workspace_diff.has_changes() || owner_derived_only_diff {
+            stage.cleanup().await;
+            let selection = match self.persist_phase2_selection(&selected).await {
+                Ok(selection) => selection,
+                Err(error) => {
+                    let _ = self
+                        .complete_phase2_job_failure(&ownership_token, error.to_string())
+                        .await;
+                    return Err(error);
+                }
+            };
             if has_candidate_rows {
                 self.confirm_phase2_job_completion(
                     self.complete_phase2_job_success(&ownership_token, &selection)
@@ -517,11 +621,12 @@ impl MemoryPhase2Runner {
             }
             let duration_ms = started_at.elapsed().as_millis();
             info!(
-                "Memory phase2 run completed without workspace changes: candidate_count={}, selected_count={}, input_bytes={}, watermark={}, duration_ms={}",
+                "Memory phase2 run completed without consolidatable workspace changes: candidate_count={}, selected_count={}, input_bytes={}, watermark={}, owner_derived_only={}, duration_ms={}",
                 candidate_rows.len(),
                 selected.len(),
                 input_bytes,
                 selection.input_watermark,
+                owner_derived_only_diff,
                 duration_ms
             );
             if !has_candidate_rows {
@@ -537,80 +642,177 @@ impl MemoryPhase2Runner {
             }));
         }
 
+        // Seed-only pass: once the owner-derived inputs of the sync above are ignored, the only
+        // change this pass carries is the owner's own ad hoc instructions seed, so there is no
+        // work for a model. The stage is still published, because the official tree must own the
+        // seed and the baseline must move with it; the owner-derived inputs recorded for the
+        // current cohort travel through that same publish as owner bytes. A refusal or a failure
+        // here is a bounded job failure and never a baseline reset or a success.
         if !has_candidate_rows && workspace_diff_only_seeds_ad_hoc_instructions(&workspace_diff) {
-            self.confirm_phase2_job_ownership(&ownership_token).await?;
-            if let Err(error) = reset_memory_workspace_baseline(&self.memory_root).await {
+            if let Err(error) = self
+                .confirm_phase2_job_ownership(&ownership_token)
+                .await
+            {
+                stage.cleanup().await;
+                return Err(error);
+            }
+            let outcome = stage
+                .publish(self.paths.as_ref(), Phase2StagePublishKind::OwnerSeedOnly)
+                .await;
+            let published = match self.settle_publish_outcome(&ownership_token, &outcome).await {
+                Ok(published) => published,
+                Err(error) => {
+                    stage.cleanup().await;
+                    return Err(error);
+                }
+            };
+            if !published {
+                stage.cleanup().await;
+                return Ok(None);
+            }
+            if let Err(error) = self.settle_published_phase2_workspace().await {
+                stage.cleanup().await;
                 let _ = self
                     .complete_phase2_job_failure(&ownership_token, error.to_string())
                     .await;
+                warn!(
+                    "Memory phase2 official workspace settlement failed after a seed-only publish: official_root={}, error={}",
+                    self.memory_root.display(),
+                    error
+                );
                 return Err(error);
             }
-            self.prune_prompt_artifacts().await?;
+            stage.cleanup().await;
+            let selection = match self.persist_phase2_selection(&selected).await {
+                Ok(selection) => selection,
+                Err(error) => {
+                    let _ = self
+                        .complete_phase2_job_failure(&ownership_token, error.to_string())
+                        .await;
+                    return Err(error);
+                }
+            };
             self.confirm_phase2_job_completion(
                 self.complete_phase2_job_idle(&ownership_token, &selection)
                     .await?,
             )?;
             info!(
-                "Memory phase2 baseline updated for seeded ad-hoc extension instructions without consolidation: duration_ms={}",
+                "Memory phase2 baseline updated for seeded ad-hoc extension instructions without consolidation: official_root={}, duration_ms={}",
+                self.memory_root.display(),
                 started_at.elapsed().as_millis()
             );
             return Ok(None);
         }
 
-        if let Err(error) = write_workspace_diff(&self.memory_root, &workspace_diff).await {
+        if let Err(error) = stage.write_model_diff(&model_facing_diff).await {
+            stage.cleanup().await;
             let _ = self
                 .complete_phase2_job_failure(&ownership_token, error.to_string())
                 .await;
             warn!(
-                "Memory phase2 workspace diff write failed: memory_root={}, error={}",
-                self.memory_root.display(),
+                "Memory phase2 stage diff write failed: stage_root={}, error={}",
+                stage.root().display(),
                 error
             );
             return Err(error);
         }
         info!(
-            "Memory phase2 workspace diff written: memory_root={}, change_count={}",
-            self.memory_root.display(),
-            workspace_diff.changes.len()
+            "Memory phase2 stage diff written: stage_root={}, model_facing_change_count={}",
+            stage.root().display(),
+            model_facing_diff.changes.len()
         );
 
-        let consolidation_output = match self.run_consolidation_agent().await {
+        // The copied baseline still holds the previous cohort's bytes, so it is removed
+        // before the model is pointed at the stage. A stage whose baseline cannot be removed
+        // never reaches the model.
+        if let Err(error) = stage.remove_stage_git_metadata().await {
+            stage.cleanup().await;
+            let _ = self
+                .complete_phase2_job_failure(&ownership_token, error.to_string())
+                .await;
+            warn!(
+                "Memory phase2 stage git metadata removal failed: stage_root={}, error={}",
+                stage.root().display(),
+                error
+            );
+            return Err(error);
+        }
+
+        let consolidation_output = match self.run_consolidation_agent(stage.root()).await {
             Ok(output) => output,
             Err(error) => {
+                stage.cleanup().await;
                 let _ = self
                     .complete_phase2_job_failure(&ownership_token, error.to_string())
                     .await;
                 warn!(
-                    "Memory phase2 consolidation agent failed: memory_root={}, error={}",
-                    self.memory_root.display(),
+                    "Memory phase2 consolidation agent failed: stage_root={}, error={}",
+                    stage.root().display(),
                     error
                 );
                 return Err(error);
             }
         };
         info!(
-            "Memory phase2 consolidation agent completed: output_bytes={}",
+            "Memory phase2 consolidation agent completed: stage_root={}, output_bytes={}",
+            stage.root().display(),
             consolidation_output.len()
         );
 
-        self.confirm_phase2_job_ownership(&ownership_token).await?;
-        if let Err(error) = reset_memory_workspace_baseline(&self.memory_root).await {
+        if let Err(error) = self
+            .confirm_phase2_job_ownership(&ownership_token)
+            .await
+        {
+            stage.cleanup().await;
+            return Err(error);
+        }
+        let outcome = stage
+            .publish(self.paths.as_ref(), Phase2StagePublishKind::ModelRun)
+            .await;
+        let published = match self.settle_publish_outcome(&ownership_token, &outcome).await {
+            Ok(published) => published,
+            Err(error) => {
+                stage.cleanup().await;
+                return Err(error);
+            }
+        };
+        if !published {
+            // A refused publish wrote nothing: the stage is dropped and the official tree
+            // keeps its bytes, its baseline and its selection row.
+            stage.cleanup().await;
+            return Ok(None);
+        }
+        stage.cleanup().await;
+
+        // The files are published. The baseline moves now, and only now: it is the commit
+        // that makes the published tree the next pass's starting point. This is a per-file
+        // publish followed by an owner baseline reset, not one transaction, so a failure here
+        // records the failure and returns without rolling anything back.
+        if let Err(error) = self.settle_published_phase2_workspace().await {
             let _ = self
                 .complete_phase2_job_failure(&ownership_token, error.to_string())
                 .await;
             warn!(
-                "Memory phase2 workspace baseline reset failed: memory_root={}, error={}",
+                "Memory phase2 official workspace settlement failed after publish: official_root={}, error={}",
                 self.memory_root.display(),
                 error
             );
             return Err(error);
         }
         info!(
-            "Memory phase2 workspace baseline reset: memory_root={}",
+            "Memory phase2 official workspace baseline reset: official_root={}",
             self.memory_root.display()
         );
-        self.prune_prompt_artifacts().await?;
 
+        let selection = match self.persist_phase2_selection(&selected).await {
+            Ok(selection) => selection,
+            Err(error) => {
+                let _ = self
+                    .complete_phase2_job_failure(&ownership_token, error.to_string())
+                    .await;
+                return Err(error);
+            }
+        };
         self.confirm_phase2_job_completion(
             self.complete_phase2_job_success(&ownership_token, &selection)
                 .await?,
@@ -639,8 +841,108 @@ impl MemoryPhase2Runner {
         }))
     }
 
+    /// Records the selection row for a pass that is about to complete.
+    async fn persist_phase2_selection(
+        &self,
+        selected: &[MemoryPhase2CandidateRow],
+    ) -> OpenBitFunResult<MemoryPhase2SelectionRow> {
+        let selection = self
+            .db
+            .upsert_phase2_selection(PHASE2_JOB_KEY, selected)
+            .await?
+            .ok_or_else(|| {
+                OpenBitFunError::service(
+                    "Memory phase2 selection was not persisted for a completing run".to_string(),
+                )
+            })?;
+        info!(
+            "Memory phase2 selection persisted: input_watermark={}",
+            selection.input_watermark
+        );
+        Ok(selection)
+    }
+
+    /// Settles one publish outcome as `Ok(true)` published, `Ok(false)` refused and `Err`
+    /// failed.
+    ///
+    /// A refusal wrote nothing and is a bounded job failure; a failure may already have
+    /// published some files, so it is also a job failure but is reported to the caller as an
+    /// error. Neither can ever be read as success.
+    async fn settle_publish_outcome(
+        &self,
+        ownership_token: &str,
+        outcome: &Phase2PublishOutcome,
+    ) -> OpenBitFunResult<bool> {
+        match outcome {
+            Phase2PublishOutcome::Published {
+                written,
+                deleted,
+                skipped,
+            } => {
+                info!(
+                    "Memory phase2 stage published: written={}, deleted={}, skipped={}",
+                    written.len(),
+                    deleted.len(),
+                    skipped.len()
+                );
+                Ok(true)
+            }
+            Phase2PublishOutcome::Refused { code, detail } => {
+                let _ = self
+                    .complete_phase2_job_failure(
+                        ownership_token,
+                        format!("phase2_publish_refused: {code}: {detail}"),
+                    )
+                    .await;
+                warn!(
+                    "Memory phase2 stage publish refused: code={}, detail={}, official_root={}",
+                    code,
+                    detail,
+                    self.memory_root.display()
+                );
+                Ok(false)
+            }
+            Phase2PublishOutcome::Failed {
+                code,
+                detail,
+                written,
+                deleted,
+            } => {
+                let _ = self
+                    .complete_phase2_job_failure(
+                        ownership_token,
+                        format!("phase2_publish_failed: {code}: {detail}"),
+                    )
+                    .await;
+                warn!(
+                    "Memory phase2 stage publish failed: code={}, detail={}, written={}, deleted={}, official_root={}",
+                    code,
+                    detail,
+                    written,
+                    deleted,
+                    self.memory_root.display()
+                );
+                Err(OpenBitFunError::service(format!(
+                    "Memory phase2 stage publish failed: code={code}, detail={detail}"
+                )))
+            }
+        }
+    }
+
+    /// Removes the phase 2 artifacts of an older install and moves the official baseline onto
+    /// the published tree.
+    ///
+    /// This is the one step that writes the official memory workspace outside the publish
+    /// itself, and it runs only after a `Published` outcome. It never rolls a published file
+    /// back: a failure here is reported so the next pass retries against the tree that is
+    /// actually on disk.
+    async fn settle_published_phase2_workspace(&self) -> OpenBitFunResult<()> {
+        self.prune_prompt_artifacts().await?;
+        reset_memory_workspace_baseline(&self.memory_root).await
+    }
+
     #[cfg(test)]
-    async fn run_once_with_config_for_tests(
+    pub(crate) async fn run_once_with_config_for_tests(
         &self,
         config: crate::service::config::types::GlobalConfig,
     ) -> OpenBitFunResult<Option<Phase2RunReport>> {
@@ -753,9 +1055,17 @@ impl MemoryPhase2Runner {
             .await
     }
 
-    async fn run_consolidation_agent(&self) -> OpenBitFunResult<String> {
+    /// Runs the consolidation model against one private stage.
+    ///
+    /// The official root is passed too, but only so the consolidator can register the
+    /// official memory workspace: the model's workspace, its tool roots and `{MEMORY_ROOT}`
+    /// are the stage.
+    async fn run_consolidation_agent(&self, stage_root: &Path) -> OpenBitFunResult<String> {
         let Ok(config_service) = get_global_config_service().await else {
-            return self.consolidator.consolidate(&self.memory_root, None).await;
+            return self
+                .consolidator
+                .consolidate(&self.memory_root, stage_root, None)
+                .await;
         };
         let config: crate::service::config::types::GlobalConfig =
             config_service.get_config(None).await.map_err(|error| {
@@ -763,13 +1073,14 @@ impl MemoryPhase2Runner {
             })?;
         let model_id = Some(select_phase2_model_id(&config)?);
         info!(
-            "Memory phase2 internal agent starting: model_id={:?}, workspace_root={}",
+            "Memory phase2 internal agent starting: model_id={:?}, official_root={}, stage_root={}",
             model_id,
-            self.memory_root.display()
+            self.memory_root.display(),
+            stage_root.display()
         );
         let output = self
             .consolidator
-            .consolidate(&self.memory_root, model_id.clone())
+            .consolidate(&self.memory_root, stage_root, model_id.clone())
             .await?;
         info!(
             "Memory phase2 internal agent completed: model_id={:?}, output_bytes={}",
@@ -779,23 +1090,9 @@ impl MemoryPhase2Runner {
         Ok(output)
     }
 
+    /// Removes the phase 2 prompt artifacts an older install left in the official root.
     async fn prune_prompt_artifacts(&self) -> OpenBitFunResult<()> {
-        let root = self.memory_root.clone();
-        for name in ["phase2_prompt.md", "phase2_user_prompt.md"] {
-            let path = root.join(name);
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(OpenBitFunError::io(format!(
-                        "Failed to prune memory prompt artifact {}: {}",
-                        path.display(),
-                        error
-                    )))
-                }
-            }
-        }
-        Ok(())
+        remove_phase2_prompt_artifacts(&self.memory_root).await
     }
 
     async fn confirm_phase2_job_ownership(&self, ownership_token: &str) -> OpenBitFunResult<()> {
@@ -870,16 +1167,108 @@ fn memory_phase2_tool_restrictions(memory_root: &std::path::Path) -> ToolRuntime
     }
 }
 
-fn workspace_diff_only_seeds_ad_hoc_instructions(diff: &MemoryWorkspaceDiff) -> bool {
-    let instructions_path = format!(
+/// The relative path of the ad hoc instructions file the memory owner seeds.
+fn ad_hoc_instructions_change_path() -> String {
+    format!(
         "{}/{}/{}",
         MEMORY_EXTENSIONS_DIR_NAME, AD_HOC_EXTENSION_NAME, AD_HOC_INSTRUCTIONS_FILE_NAME
-    );
+    )
+}
+
+/// True when every change of `diff` is an owner-derived input.
+///
+/// `raw_memories.md` and `rollout_summaries/**` are rewritten and pruned by the pass itself on
+/// every pass, so they appear in the stage diff even when the tree changed in no other way. A
+/// diff made of nothing else has no work for a model: the model-facing diff drops these paths
+/// from both halves, so the turn would read an empty change set.
+fn workspace_diff_only_carries_owner_derived_inputs(diff: &MemoryWorkspaceDiff) -> bool {
     diff.has_changes()
         && diff
             .changes
             .iter()
-            .all(|change| change.path == instructions_path)
+            .all(|change| is_phase2_derived_input(&change.path))
+}
+
+/// True when the only non-derived change of `diff` is the owner's own ad hoc instructions seed.
+///
+/// Only the owner-derived inputs are ignored by this decision, because the pass writes them
+/// itself on every pass. Every other change — a hand-written note, an unknown file, a model
+/// output — keeps the pass on the model path, since that is the work a phase 2 turn exists to
+/// consolidate. At least one non-derived change must be present, so a diff made of owner-derived
+/// inputs only is not a seed-only pass (see [`workspace_diff_only_carries_owner_derived_inputs`]).
+fn workspace_diff_only_seeds_ad_hoc_instructions(diff: &MemoryWorkspaceDiff) -> bool {
+    let instructions_path = ad_hoc_instructions_change_path();
+    let mut seeds_instructions = false;
+    for change in diff
+        .changes
+        .iter()
+        .filter(|change| !is_phase2_derived_input(&change.path))
+    {
+        if change.path != instructions_path {
+            return false;
+        }
+        seeds_instructions = true;
+    }
+    seeds_instructions
+}
+
+/// The runtime-only scope fence one phase 2 stage publishes under, plus how the selected
+/// cohort mapped onto the observed scopes.
+///
+/// A selected row maps to a scope through [`observed_root_for`], the one comparison rule the
+/// candidate partition and the dispatch fence already share. A mapped row contributes one
+/// witness per workspace, in ascending workspace id order, which is also the order the
+/// publish primitive takes the owner locks in.
+///
+/// A row that maps to no observed scope contributes no witness. That is not a gap: the
+/// partition kept it on the legacy chain on purpose (II-1 attribution is pending), so the
+/// pass publishes with no witness for it and the count is reported as the existing
+/// `workspace_path_unmapped` diagnostic. No mapping is invented here.
+fn phase2_stage_scope_witnesses(
+    selected: &[MemoryPhase2CandidateRow],
+    observed_roots: &[ObservedScopeRoot],
+) -> (Vec<Phase2ScopeWitness>, usize, usize) {
+    let mut unmapped = 0usize;
+    let mut mapped = 0usize;
+    let mut witnesses: BTreeMap<String, Phase2ScopeWitness> = BTreeMap::new();
+    for row in selected {
+        match observed_root_for(&row.workspace_path, observed_roots) {
+            Some(observed) => {
+                mapped += 1;
+                witnesses
+                    .entry(observed.workspace_id.clone())
+                    .or_insert_with(|| {
+                        Phase2ScopeWitness::new(
+                            observed.workspace_id.clone(),
+                            observed.observation.clone(),
+                        )
+                    });
+            }
+            None => unmapped += 1,
+        }
+    }
+    (witnesses.into_values().collect(), mapped, unmapped)
+}
+
+/// Whether a pass may publish without a scope witness.
+///
+/// The publish request's `allow_empty_scope_witness` is true only for a pass that has no
+/// selected legacy input cohort that maps to a known scope:
+///
+/// - no selected rows at all, or
+/// - every selected row unmapped under the approved A mapping, which keeps those rows on the
+///   legacy chain and gives the publish nothing to fence.
+///
+/// It is never derived from "the witness list happens to be empty". A pass with a mapped
+/// selected row must present that scope's witness; if it cannot, the exemption stays `false`
+/// and the publish refuses, instead of writing a scope the pass cannot fence.
+fn phase2_stage_allows_empty_scope_witness(
+    selected_count: usize,
+    mapped_selected_count: usize,
+    witness_count: usize,
+) -> bool {
+    let no_mapped_cohort = selected_count == 0 || mapped_selected_count == 0;
+    no_mapped_cohort && witness_count == 0
 }
 
 pub fn current_unix_secs() -> i64 {
@@ -920,11 +1309,60 @@ fn select_phase2_model_id(
         })
 }
 
-fn build_phase2_user_prompt(memory_root: &std::path::Path) -> String {
+fn build_phase2_user_prompt(stage_root: &std::path::Path) -> String {
     format!(
         "Consolidate the workspace at:\n{}\n\nFocus on the selected stage-1 memories in raw_memories.md and the rollout_summaries directory. Return a concise markdown result.",
-        memory_root.display()
+        stage_root.display()
     )
+}
+
+/// Renders the stage root as the typed context value the coordinator requires.
+///
+/// A lossy rendering would point the coordinator at a different directory than the stage this
+/// pass created, so a stage root that is not a UTF-8 path is a validation error instead.
+fn stage_root_context_text(stage_root: &std::path::Path) -> OpenBitFunResult<&str> {
+    stage_root.to_str().ok_or_else(|| {
+        OpenBitFunError::Validation(format!(
+            "The memory phase2 stage root is not a UTF-8 path: {}",
+            stage_root.display()
+        ))
+    })
+}
+
+/// Builds the internal agent request one phase 2 consolidation turn runs under.
+///
+/// Pure: the caller resolves the official workspace id and the task description, and everything
+/// else is derived here, so the request a consolidation turn runs under can be asserted without
+/// starting a coordinator or reading global configuration.
+///
+/// The coordinator requires `INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY` for a `MemoryPhase2` turn and
+/// rebinds the execution root, the tool path policy and `{MEMORY_ROOT}` to the stage, so the
+/// model can neither read nor write the official memory root. The session, its storage and its
+/// events stay on the official workspace through `workspace_id`.
+fn build_phase2_internal_request(
+    workspace_id: String,
+    stage_root: &std::path::Path,
+    model_id: Option<String>,
+    task_description: String,
+) -> OpenBitFunResult<InternalAgentExecutionRequest> {
+    let stage_root_text = stage_root_context_text(stage_root)?;
+    Ok(InternalAgentExecutionRequest {
+        task_description,
+        agent_type: "MemoryPhase2".to_string(),
+        session_name: "Memory Phase 2 Consolidation".to_string(),
+        workspace_id,
+        model_id,
+        created_by: Some("memory-phase2".to_string()),
+        context: HashMap::from([(
+            crate::agentic::coordination::coordinator::INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY
+                .to_string(),
+            stage_root_text.to_string(),
+        )]),
+        delegation_policy: openbitfun_runtime_ports::DelegationPolicy::top_level().spawn_child(),
+        runtime_tool_restrictions: memory_phase2_tool_restrictions(stage_root),
+        session_kind: SessionKind::EphemeralChild,
+        emit_lifecycle_events: false,
+    })
 }
 
 async fn get_phase2_runtime_config() -> crate::service::config::types::GlobalConfig {
@@ -1201,60 +1639,16 @@ async fn find_stale_selected_scope(
 mod tests {
     use super::*;
     use crate::agentic::memories::db::{MemoryDatabase, MemoryRow};
+    use crate::agentic::memories::workspace::{
+        MemoryWorkspaceChange, MemoryWorkspaceChangeStatus, MEMORY_FILE_NAME,
+        RAW_MEMORIES_FILENAME,
+    };
     use crate::agentic::persistence::PersistenceManager;
     use crate::infrastructure::app_paths::PathManager;
     use crate::service::config::types::GlobalConfig;
     use crate::service::session::{SessionMemoryMode, SessionMetadata};
     use std::sync::Arc;
     use tempfile::tempdir;
-
-    struct FakeConsolidator;
-
-    #[async_trait]
-    impl MemoryPhase2Consolidator for FakeConsolidator {
-        async fn consolidate(
-            &self,
-            memory_root: &std::path::Path,
-            _model_id: Option<String>,
-        ) -> OpenBitFunResult<String> {
-            let diff = tokio::fs::read_to_string(
-                crate::agentic::memories::workspace::phase2_workspace_diff_file(memory_root),
-            )
-            .await
-            .map_err(|error| {
-                OpenBitFunError::io(format!(
-                    "Expected phase2 workspace diff before consolidation: {}",
-                    error
-                ))
-            })?;
-            tokio::fs::write(
-                crate::agentic::memories::workspace::memory_index_file(memory_root),
-                "# MEMORY.md\n\n# Task Group: fake consolidation\nscope: test\napplies_to: cwd=test; reuse_rule=test\n",
-            )
-            .await
-            .unwrap();
-            tokio::fs::write(
-                crate::agentic::memories::workspace::memory_summary_file(memory_root),
-                "v1\n\n## User Profile\n\n- fake\n",
-            )
-            .await
-            .unwrap();
-            Ok(format!("consolidated with diff bytes={}", diff.len()))
-        }
-    }
-
-    fn runner_with_fake_consolidator(
-        db: Arc<MemoryDatabase>,
-        persistence: Arc<PersistenceManager>,
-        memory_root: std::path::PathBuf,
-    ) -> MemoryPhase2Runner {
-        MemoryPhase2Runner::with_memory_root_and_consolidator_for_tests(
-            db,
-            persistence,
-            memory_root,
-            Arc::new(FakeConsolidator),
-        )
-    }
 
     fn phase2_enabled_test_config() -> GlobalConfig {
         let mut config = GlobalConfig::default();
@@ -1334,21 +1728,146 @@ mod tests {
         );
     }
 
+    /// R29 LP8: the internal request one consolidation turn runs under is confined to the stage
+    /// while the session stays on the official workspace.
+    ///
+    /// This asserts the request the coordinator receives, without starting a coordinator or
+    /// reading global configuration: the official workspace only ever appears as
+    /// `workspace_id`, and every path root the turn may touch is the stage.
+    #[test]
+    fn phase2_internal_request_confines_the_turn_to_the_stage() {
+        let official_workspace_id = "workspace-official";
+        let stage_root = std::path::PathBuf::from("E:/openbitfun/temp/memory-phase2/mp2-test");
+        let task_description = "consolidate the stage".to_string();
+
+        let request = build_phase2_internal_request(
+            official_workspace_id.to_string(),
+            &stage_root,
+            Some("model-for-test".to_string()),
+            task_description.clone(),
+        )
+        .expect("the internal request is built");
+
+        assert_eq!(request.agent_type, "MemoryPhase2");
+        assert_eq!(request.workspace_id, official_workspace_id);
+        assert_eq!(request.session_kind, SessionKind::EphemeralChild);
+        assert_eq!(request.task_description, task_description);
+        assert_eq!(
+            request.context.get(
+                crate::agentic::coordination::coordinator::INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY
+            ),
+            Some(&stage_root.to_string_lossy().to_string()),
+            "the coordinator is pointed at the stage, never at the official root"
+        );
+
+        let stage_text = stage_root.to_string_lossy().to_string();
+        let path_policy = &request.runtime_tool_restrictions.path_policy;
+        assert_eq!(path_policy.read_roots, vec![stage_text.clone()]);
+        assert_eq!(path_policy.write_roots, vec![stage_text.clone()]);
+        assert_eq!(path_policy.edit_roots, vec![stage_text.clone()]);
+        assert_eq!(path_policy.delete_roots, vec![stage_text]);
+        assert_eq!(
+            request.runtime_tool_restrictions,
+            memory_phase2_tool_restrictions(&stage_root),
+            "the request carries the unchanged memory phase2 restrictions"
+        );
+    }
+
+    /// R29 LP8: the no-cohort exemption of a stage publish is decided from the selected
+    /// cohort, never from an empty witness list.
+    #[test]
+    fn phase2_stage_empty_scope_witness_exemption_needs_an_unmapped_cohort() {
+        // No selected rows at all: nothing to fence.
+        assert!(phase2_stage_allows_empty_scope_witness(0, 0, 0));
+        // Every selected row unmapped under the approved A mapping: still nothing to fence.
+        assert!(phase2_stage_allows_empty_scope_witness(2, 0, 0));
+        // A mapped selected row must present its scope's witness.
+        assert!(!phase2_stage_allows_empty_scope_witness(1, 1, 1));
+        // A mapped selected row with no witness is a missing fence, not an exemption.
+        assert!(!phase2_stage_allows_empty_scope_witness(1, 1, 0));
+        // Two rows of one workspace contribute one witness; neither row is exempt.
+        assert!(!phase2_stage_allows_empty_scope_witness(2, 2, 1));
+    }
+
+    /// R29: the no-cohort decision ignores the owner-derived inputs and nothing else.
+    ///
+    /// The pass writes `raw_memories.md` and prunes `rollout_summaries/**` itself on every pass,
+    /// so those paths are present in the stage diff even when the tree changed in no other way.
+    /// They are the only paths the seed-only decision may ignore: a hand-written note, an
+    /// unknown file or a model output always keeps the pass on the model path.
+    #[test]
+    fn phase2_no_cohort_decision_ignores_only_owner_derived_inputs() {
+        fn changed(paths: &[&str]) -> MemoryWorkspaceDiff {
+            MemoryWorkspaceDiff {
+                changes: paths
+                    .iter()
+                    .map(|path| MemoryWorkspaceChange {
+                        status: MemoryWorkspaceChangeStatus::Modified,
+                        path: (*path).to_string(),
+                    })
+                    .collect(),
+                unified_diff: String::new(),
+            }
+        }
+
+        let old_summary = "rollout_summaries/old-cohort.md";
+        let note = "extensions/ad_hoc/notes/2026-07-02T12-00-00-note.md";
+        let instructions = ad_hoc_instructions_change_path();
+
+        // Nothing changed: neither branch applies.
+        assert!(!workspace_diff_only_carries_owner_derived_inputs(&changed(&[])));
+        assert!(!workspace_diff_only_seeds_ad_hoc_instructions(&changed(&[])));
+
+        // The owner's own rewrite and prune: owner-derived only, and not a seed pass.
+        assert!(workspace_diff_only_carries_owner_derived_inputs(&changed(&[
+            RAW_MEMORIES_FILENAME,
+            old_summary
+        ])));
+        assert!(!workspace_diff_only_seeds_ad_hoc_instructions(&changed(&[
+            RAW_MEMORIES_FILENAME,
+            old_summary
+        ])));
+
+        // The owner's seed, with and without the derived cleanup of the same pass.
+        assert!(workspace_diff_only_seeds_ad_hoc_instructions(&changed(&[
+            instructions.as_str()
+        ])));
+        assert!(workspace_diff_only_seeds_ad_hoc_instructions(&changed(&[
+            RAW_MEMORIES_FILENAME,
+            old_summary,
+            instructions.as_str()
+        ])));
+        assert!(!workspace_diff_only_carries_owner_derived_inputs(&changed(&[
+            RAW_MEMORIES_FILENAME,
+            instructions.as_str()
+        ])));
+
+        // A hand-written note or a model output is never ignored.
+        assert!(!workspace_diff_only_carries_owner_derived_inputs(&changed(&[
+            RAW_MEMORIES_FILENAME,
+            note
+        ])));
+        assert!(!workspace_diff_only_seeds_ad_hoc_instructions(&changed(&[
+            RAW_MEMORIES_FILENAME,
+            note
+        ])));
+        assert!(!workspace_diff_only_seeds_ad_hoc_instructions(&changed(&[
+            instructions.as_str(),
+            note
+        ])));
+        assert!(!workspace_diff_only_carries_owner_derived_inputs(&changed(&[
+            MEMORY_FILE_NAME
+        ])));
+        assert!(!workspace_diff_only_seeds_ad_hoc_instructions(&changed(&[
+            MEMORY_FILE_NAME
+        ])));
+    }
+
     #[tokio::test]
     async fn phase2_runner_syncs_workspace_and_updates_job_state() {
         let temp = tempdir().unwrap();
-        let path_manager = Arc::new(PathManager::with_user_root_for_tests(
-            temp.path().to_path_buf(),
-        ));
-        let persistence =
-            Arc::new(PersistenceManager::new(path_manager.clone()).expect("persistence manager"));
-        let db = MemoryDatabase::new(path_manager);
-        db.initialize().await.unwrap();
-        let runner = runner_with_fake_consolidator(
-            Arc::new(db),
-            persistence.clone(),
-            temp.path().join("memories"),
-        );
+        let (_, persistence, _, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::Clean).await;
         let workspace_a = temp
             .path()
             .join("workspace-a")
@@ -1425,15 +1944,8 @@ mod tests {
     #[tokio::test]
     async fn phase2_runner_respects_cooldown_before_running() {
         let temp = tempdir().unwrap();
-        let path_manager = Arc::new(PathManager::with_user_root_for_tests(
-            temp.path().to_path_buf(),
-        ));
-        let persistence =
-            Arc::new(PersistenceManager::new(path_manager.clone()).expect("persistence manager"));
-        let db = MemoryDatabase::new(path_manager);
-        db.initialize().await.unwrap();
-        let runner =
-            runner_with_fake_consolidator(Arc::new(db), persistence, temp.path().join("memories"));
+        let (_, _persistence, _, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::Clean).await;
         assert_eq!(
             runner
                 .db
@@ -1458,15 +1970,8 @@ mod tests {
     #[tokio::test]
     async fn phase2_runner_idle_noop_does_not_set_success_cooldown() {
         let temp = tempdir().unwrap();
-        let path_manager = Arc::new(PathManager::with_user_root_for_tests(
-            temp.path().to_path_buf(),
-        ));
-        let persistence =
-            Arc::new(PersistenceManager::new(path_manager.clone()).expect("persistence manager"));
-        let db = MemoryDatabase::new(path_manager);
-        db.initialize().await.unwrap();
-        let runner =
-            runner_with_fake_consolidator(Arc::new(db), persistence, temp.path().join("memories"));
+        let (_, _persistence, _, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::Clean).await;
 
         assert!(runner
             .run_once_with_config_for_tests(phase2_enabled_test_config())
@@ -1503,15 +2008,9 @@ mod tests {
     #[tokio::test]
     async fn phase2_runner_consolidates_ad_hoc_note_without_stage1_candidates() {
         let temp = tempdir().unwrap();
-        let path_manager = Arc::new(PathManager::with_user_root_for_tests(
-            temp.path().to_path_buf(),
-        ));
-        let persistence =
-            Arc::new(PersistenceManager::new(path_manager.clone()).expect("persistence manager"));
-        let db = MemoryDatabase::new(path_manager);
-        db.initialize().await.unwrap();
         let memory_root = temp.path().join("memories");
-        let runner = runner_with_fake_consolidator(Arc::new(db), persistence, memory_root.clone());
+        let (_, _persistence, _, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::Clean).await;
 
         crate::agentic::memories::workspace::prepare_memory_workspace(&memory_root)
             .await
@@ -1541,18 +2040,8 @@ mod tests {
     #[tokio::test]
     async fn phase2_runner_forgets_polluted_previous_selection() {
         let temp = tempdir().unwrap();
-        let path_manager = Arc::new(PathManager::with_user_root_for_tests(
-            temp.path().to_path_buf(),
-        ));
-        let persistence =
-            Arc::new(PersistenceManager::new(path_manager.clone()).expect("persistence manager"));
-        let db = MemoryDatabase::new(path_manager);
-        db.initialize().await.unwrap();
-        let runner = runner_with_fake_consolidator(
-            Arc::new(db),
-            persistence.clone(),
-            temp.path().join("memories"),
-        );
+        let (_, persistence, _, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::Clean).await;
         let workspace_path = temp
             .path()
             .join("workspace-forget")
@@ -1592,15 +2081,46 @@ mod tests {
             )
             .await
             .expect("polluted selected session should enqueue phase2");
+        let first_success_watermark = runner
+            .db
+            .get_phase2_job(PHASE2_JOB_KEY)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_success_watermark;
         let second_report = runner
             .run_once_with_config_for_tests(phase2_enabled_test_config())
             .await
             .unwrap()
             .expect("pollution should enqueue phase2");
+
+        // A polluted row is not re-selected, so the pass syncs an empty cohort into the stage,
+        // which empties `raw_memories.md` and prunes the previous cohort's rollout summary.
+        // The pruned summary travels through the owner's own pre-model removal channel
+        // (`Phase2PublishRequest::owner_removed_derived_inputs`), so the shrink publishes
+        // instead of deadlocking the job on an owner-derived deletion.
         assert_eq!(second_report.candidate_count, 1);
         assert_eq!(second_report.selected_count, 0);
+        let job = runner
+            .db
+            .get_phase2_job(PHASE2_JOB_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            job.last_error, None,
+            "the cohort shrink publishes: {:?}",
+            job.last_error
+        );
+        assert!(
+            job.last_success_watermark > first_success_watermark,
+            "the published pass advances the watermark"
+        );
         let second_raw = tokio::fs::read_to_string(&raw_path).await.unwrap();
-        assert!(!second_raw.contains("memory forget"));
+        assert!(
+            !second_raw.contains("memory forget"),
+            "the forgotten row leaves the official raw memories: {second_raw}"
+        );
         assert!(!runner
             .db
             .phase2_selected_for_session(&row.session_id)
@@ -1614,7 +2134,7 @@ mod tests {
         let path_manager = Arc::new(PathManager::with_user_root_for_tests(
             temp.path().to_path_buf(),
         ));
-        let db = MemoryDatabase::new(path_manager);
+        let db = MemoryDatabase::new(path_manager.clone());
         db.initialize().await.unwrap();
         assert_eq!(
             db.claim_phase2_job(PHASE2_JOB_KEY, "ownership-token-a", 10, 3600)
@@ -1633,18 +2153,8 @@ mod tests {
     #[tokio::test]
     async fn phase2_runner_returns_consolidation_output() {
         let temp = tempdir().unwrap();
-        let path_manager = Arc::new(PathManager::with_user_root_for_tests(
-            temp.path().to_path_buf(),
-        ));
-        let persistence =
-            Arc::new(PersistenceManager::new(path_manager.clone()).expect("persistence manager"));
-        let db = MemoryDatabase::new(path_manager);
-        db.initialize().await.unwrap();
-        let runner = runner_with_fake_consolidator(
-            Arc::new(db),
-            persistence.clone(),
-            temp.path().join("memories"),
-        );
+        let (_, persistence, _, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::Clean).await;
         let row = test_memory_row(
             "session-c",
             temp.path()
@@ -1671,6 +2181,956 @@ mod tests {
         .await
         .unwrap();
         assert!(summary.starts_with("v1\n"));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // R29 LP8 P-C1: the stage runner
+    // ---------------------------------------------------------------------------------
+
+    /// What one scripted consolidation turn does after it has recorded what it saw.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ModelBehavior {
+        /// Writes both required outputs, like a well-behaved turn.
+        Clean,
+        /// Records the stage, then fails like a turn whose provider errored.
+        ObserveThenFail,
+        /// Writes both required outputs and invents one more rollout summary.
+        InventsRolloutSummary,
+        /// Writes both required outputs after rewriting a hand-written note.
+        RewritesAdHocNote,
+        /// Writes both required outputs after a concurrent editor changed the official tree.
+        ConcurrentOfficialEdit,
+    }
+
+    /// Everything one scripted turn observed about official and stage.
+    #[derive(Debug, Clone)]
+    struct Phase2ConsolidatorTrace {
+        official_root: std::path::PathBuf,
+        stage_root: std::path::PathBuf,
+        official_fingerprint: BTreeMap<String, String>,
+        model_facing_diff: String,
+        stage_git_present: bool,
+        /// The whole stage tree the turn can reach, as `relative path -> hex`.
+        stage_fingerprint: BTreeMap<String, String>,
+        stage_raw_memories: Option<String>,
+        stage_rollout_summaries: Vec<String>,
+    }
+
+    /// One consolidator that records the trees it received and then behaves as scripted.
+    struct ScriptedConsolidator {
+        behavior: ModelBehavior,
+        seen: std::sync::Mutex<Option<Phase2ConsolidatorTrace>>,
+    }
+
+    impl ScriptedConsolidator {
+        fn new(behavior: ModelBehavior) -> Self {
+            Self {
+                behavior,
+                seen: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn trace(&self) -> Phase2ConsolidatorTrace {
+            self.seen
+                .lock()
+                .expect("the scripted consolidator trace lock")
+                .clone()
+                .expect("the scripted consolidator ran")
+        }
+    }
+
+    #[async_trait]
+    impl MemoryPhase2Consolidator for ScriptedConsolidator {
+        async fn consolidate(
+            &self,
+            official_root: &Path,
+            stage_root: &Path,
+            _model_id: Option<String>,
+        ) -> OpenBitFunResult<String> {
+            use crate::agentic::memories::phase2_publish::{
+                fingerprint_stage_tree, snapshot_official_memory_root,
+            };
+
+            assert_ne!(
+                official_root, stage_root,
+                "the model workspace is never the official memory root"
+            );
+            let diff = tokio::fs::read_to_string(
+                crate::agentic::memories::workspace::phase2_workspace_diff_file(stage_root),
+            )
+            .await
+            .map_err(|error| {
+                OpenBitFunError::io(format!(
+                    "Expected phase2 workspace diff before consolidation: {}",
+                    error
+                ))
+            })?;
+            // The whole stage tree and the whole official tree are recorded, so a test can
+            // assert what the pass changed against the official tree and what the turn could
+            // reach, next to the filtered model-facing half the turn actually reads.
+            let official_fingerprint = snapshot_official_memory_root(official_root)?.fingerprints_hex();
+            let stage_fingerprint = fingerprint_stage_tree(stage_root)?;
+            let stage_raw_memories =
+                tokio::fs::read_to_string(crate::agentic::memories::workspace::raw_memories_file(
+                    stage_root,
+                ))
+                .await
+                .ok();
+            let stage_rollout_summaries = stage_fingerprint
+                .keys()
+                .filter(|relative| {
+                    relative.starts_with(&format!(
+                        "{}/",
+                        crate::agentic::memories::workspace::ROLLOUT_SUMMARIES_DIR_NAME
+                    ))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            *self.seen.lock().expect("the scripted consolidator trace lock") =
+                Some(Phase2ConsolidatorTrace {
+                    official_root: official_root.to_path_buf(),
+                    stage_root: stage_root.to_path_buf(),
+                    official_fingerprint,
+                    model_facing_diff: diff.clone(),
+                    stage_git_present: stage_root.join(".git").exists(),
+                    stage_fingerprint,
+                    stage_raw_memories,
+                    stage_rollout_summaries,
+                });
+
+            if self.behavior == ModelBehavior::ObserveThenFail {
+                return Err(OpenBitFunError::service(
+                    "scripted consolidation failure".to_string(),
+                ));
+            }
+
+            if self.behavior == ModelBehavior::ConcurrentOfficialEdit {
+                // A concurrent editor touches the official tree while the model runs.
+                tokio::fs::write(
+                    crate::agentic::memories::workspace::memory_index_file(official_root),
+                    "# MEMORY.md\n\nconcurrent hand edit\n",
+                )
+                .await
+                .unwrap();
+            }
+
+            tokio::fs::write(
+                crate::agentic::memories::workspace::memory_index_file(stage_root),
+                "# MEMORY.md\n\n# Task Group: scripted consolidation\n",
+            )
+            .await
+            .unwrap();
+            tokio::fs::write(
+                crate::agentic::memories::workspace::memory_summary_file(stage_root),
+                "v1\n\n## User Profile\n\n- scripted\n",
+            )
+            .await
+            .unwrap();
+
+            match self.behavior {
+                ModelBehavior::InventsRolloutSummary => {
+                    let path = crate::agentic::memories::workspace::rollout_summaries_dir(stage_root)
+                        .join("invented-by-the-model.md");
+                    tokio::fs::write(&path, "invented summary\n").await.unwrap();
+                }
+                ModelBehavior::RewritesAdHocNote => {
+                    let path = crate::agentic::memories::workspace::ad_hoc_notes_dir(stage_root)
+                        .join("durable.md");
+                    tokio::fs::write(&path, "the model rewrote the note\n")
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+
+            Ok(format!("consolidated with diff bytes={}", diff.len()))
+        }
+    }
+
+    /// One isolated phase 2 runner whose every path comes from the fixture.
+    async fn runner_with_scripted_consolidator(
+        temp: &tempfile::TempDir,
+        behavior: ModelBehavior,
+    ) -> (
+        Arc<PathManager>,
+        Arc<PersistenceManager>,
+        Arc<ScriptedConsolidator>,
+        MemoryPhase2Runner,
+    ) {
+        let paths = Arc::new(PathManager::with_user_root_for_tests(
+            temp.path().join("user"),
+        ));
+        let persistence =
+            Arc::new(PersistenceManager::new(paths.clone()).expect("persistence manager"));
+        let consolidator = Arc::new(ScriptedConsolidator::new(behavior));
+        let runner = MemoryPhase2Runner::for_tests(
+            paths.clone(),
+            temp.path().join("memories"),
+            Arc::clone(&consolidator) as Arc<dyn MemoryPhase2Consolidator>,
+        )
+        .await
+        .expect("test runner");
+        (paths, persistence, consolidator, runner)
+    }
+
+    /// Seeds one enabled stage-1 row for `session_id` and returns it.
+    async fn seed_enabled_memory_row(
+        runner: &MemoryPhase2Runner,
+        persistence: &PersistenceManager,
+        session_id: &str,
+        workspace_path: &std::path::Path,
+    ) -> MemoryRow {
+        let row = test_memory_row(
+            session_id,
+            workspace_path.to_string_lossy().to_string(),
+            &format!("memory {session_id}"),
+            5,
+            Some(current_unix_secs() - 10),
+            current_unix_secs() - 90,
+        );
+        save_memory_row_metadata(persistence, &row, SessionMemoryMode::Enabled).await;
+        runner
+            .database()
+            .upsert_memory(&row)
+            .await
+            .expect("the seeded memory row");
+        row
+    }
+
+    fn official_fingerprints(root: &std::path::Path) -> BTreeMap<String, String> {
+        crate::agentic::memories::phase2_publish::snapshot_official_memory_root(root)
+            .expect("the official tree is readable")
+            .fingerprints_hex()
+    }
+
+    /// The sorted relative paths whose bytes differ between two `relative path -> hex` trees.
+    fn tree_delta(
+        before: &BTreeMap<String, String>,
+        after: &BTreeMap<String, String>,
+    ) -> Vec<String> {
+        before
+            .keys()
+            .chain(after.keys())
+            .filter(|relative| before.get(*relative) != after.get(*relative))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// R29 LP8: a phase 2 pass runs the model in a private stage and publishes the finished
+    /// stage into the official root.
+    ///
+    /// While the model runs, the official tree still equals the pre-run snapshot and the stage
+    /// already differs from it (the owner-derived inputs exist only in the stage). After the
+    /// run, the official tree holds exactly the stage outputs and its baseline was moved onto
+    /// them.
+    #[tokio::test]
+    async fn phase2_runner_runs_the_model_in_a_stage_and_publishes_the_result() {
+        let temp = tempdir().unwrap();
+        let (paths, persistence, consolidator, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::Clean).await;
+        let memory_root = runner.memory_root().to_path_buf();
+        std::fs::create_dir_all(&memory_root).unwrap();
+        let workspace = temp.path().join("workspace-stage");
+        std::fs::create_dir_all(&workspace).unwrap();
+        seed_enabled_memory_row(&runner, &persistence, "session-stage", &workspace).await;
+        let official_before = official_fingerprints(&memory_root);
+
+        let report = runner
+            .run_once_with_config_for_tests(phase2_enabled_test_config())
+            .await
+            .unwrap()
+            .expect("the pass published");
+        assert_eq!(report.selected_count, 1);
+
+        let trace = consolidator.trace();
+        assert!(
+            std::ptr::eq(runner.paths().as_ref(), paths.as_ref()),
+            "the pass resolves every lock, scope and stage root from the injected paths"
+        );
+        assert_eq!(
+            trace.official_root, memory_root,
+            "the consolidator receives the official root and the stage separately"
+        );
+        assert_ne!(trace.stage_root, memory_root);
+        assert_eq!(
+            trace.official_fingerprint, official_before,
+            "the official tree is byte-unchanged while the model runs"
+        );
+        assert!(
+            trace
+                .stage_raw_memories
+                .as_deref()
+                .is_some_and(|raw| raw.contains("session-stage")),
+            "the stage carries the cohort the model must consolidate"
+        );
+        assert_eq!(
+            trace.stage_rollout_summaries.len(),
+            1,
+            "the stage carries the cohort's rollout summary"
+        );
+        assert!(
+            !trace.stage_git_present,
+            "the copied baseline is removed before the model runs"
+        );
+
+        let job = runner
+            .database()
+            .get_phase2_job(PHASE2_JOB_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.last_success_watermark, job.input_watermark);
+        assert!(job.last_error.is_none());
+
+        // The official tree now holds the owner-derived inputs and both model outputs.
+        let official = official_fingerprints(&memory_root);
+        assert!(official.contains_key("MEMORY.md"));
+        assert!(official.contains_key("memory_summary.md"));
+        assert!(official.contains_key("raw_memories.md"));
+        assert!(
+            official
+                .keys()
+                .any(|relative| relative.starts_with("rollout_summaries/")),
+            "the current cohort's rollout summary is published: {:?}",
+            official.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !official.contains_key("phase2_workspace_diff.md"),
+            "the model-facing diff is never published"
+        );
+        assert!(
+            official.contains_key("extensions/ad_hoc/instructions.md"),
+            "the owner-seeded instructions are published as the owner's own bytes"
+        );
+        let published_index = tokio::fs::read_to_string(
+            crate::agentic::memories::workspace::memory_index_file(&memory_root),
+        )
+        .await
+        .unwrap();
+        assert!(published_index.contains("scripted consolidation"));
+
+        // The published tree is the new baseline: a fresh diff of the official root is empty.
+        let residual = crate::agentic::memories::workspace::memory_workspace_diff(&memory_root)
+            .await
+            .expect("the official workspace diff");
+        assert!(
+            !residual.has_changes(),
+            "the baseline moved onto the published tree: {:?}",
+            residual.changes
+        );
+
+        // No stage root survives the run.
+        let stage_parent = paths.temp_dir().join("memory-phase2");
+        let remaining = std::fs::read_dir(&stage_parent)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(remaining, 0, "every stage root is removed");
+        assert!(!trace.stage_root.exists(), "the observed stage is gone");
+    }
+
+    /// R29 LP8: the stage carries only the current cohort and the diff the model reads never
+    /// contains an owner-derived input.
+    ///
+    /// The official tree of the fixture still holds a previous cohort's `raw_memories.md` row
+    /// and rollout summary. A pass that selected a different row must not re-feed either of
+    /// them: the stage's derived files are rewritten for the current cohort, and
+    /// `phase2_workspace_diff.md` keeps no derived section. The scripted turn fails on purpose
+    /// after recording what it saw, so this expectation is about the stage alone and not about
+    /// the publish policy for a shrinking cohort.
+    #[tokio::test]
+    async fn phase2_runner_stage_carries_only_the_current_cohort_and_hides_derived_inputs() {
+        let temp = tempdir().unwrap();
+        let (_, persistence, consolidator, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::ObserveThenFail).await;
+        let memory_root = runner.memory_root().to_path_buf();
+        crate::agentic::memories::workspace::ensure_memory_workspace(&memory_root)
+            .await
+            .unwrap();
+        tokio::fs::write(
+            crate::agentic::memories::workspace::raw_memories_file(&memory_root),
+            "# Raw Memories\n\n## Session `session-old`\n\nold row that must not come back\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            crate::agentic::memories::workspace::rollout_summaries_dir(&memory_root).join("old.md"),
+            "old summary that must not come back\n",
+        )
+        .await
+        .unwrap();
+        crate::agentic::memories::workspace::prepare_memory_workspace(&memory_root)
+            .await
+            .unwrap();
+        let workspace = temp.path().join("workspace-cohort");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let row = seed_enabled_memory_row(&runner, &persistence, "session-current", &workspace).await;
+
+        let error = runner
+            .run_once_with_config_for_tests(phase2_enabled_test_config())
+            .await
+            .expect_err("the scripted model turn failed");
+        assert!(error.to_string().contains("scripted consolidation failure"));
+
+        let trace = consolidator.trace();
+        let stage_raw = trace.stage_raw_memories.expect("the stage raw memories");
+        assert!(stage_raw.contains("## Session `session-current`"));
+        assert!(
+            !stage_raw.contains("session-old"),
+            "the previous cohort's raw row is not re-fed: {stage_raw}"
+        );
+        assert_eq!(
+            trace.stage_rollout_summaries,
+            vec![format!(
+                "rollout_summaries/{}",
+                crate::agentic::memories::workspace::rollout_summary_file_name(&row)
+            )],
+            "only the current cohort's rollout summary is in the stage"
+        );
+        assert!(
+            !trace.model_facing_diff.contains("raw_memories.md"),
+            "the model-facing diff carries no raw memories section: {}",
+            trace.model_facing_diff
+        );
+        assert!(
+            !trace.model_facing_diff.contains("rollout_summaries/"),
+            "the model-facing diff carries no rollout summary section: {}",
+            trace.model_facing_diff
+        );
+        assert!(!trace.model_facing_diff.contains("session-old"));
+        assert!(!trace.model_facing_diff.contains("session-current"));
+        // A failed model turn leaves the official tree exactly as it was.
+        assert_eq!(
+            trace.official_fingerprint,
+            official_fingerprints(&memory_root)
+        );
+    }
+
+    /// R29 LP8: a model that adds an owner-derived input is refused, and nothing is published.
+    #[tokio::test]
+    async fn phase2_runner_refuses_a_model_that_adds_a_rollout_summary() {
+        let temp = tempdir().unwrap();
+        let (_, persistence, _, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::InventsRolloutSummary).await;
+        let memory_root = runner.memory_root().to_path_buf();
+        std::fs::create_dir_all(&memory_root).unwrap();
+        let workspace = temp.path().join("workspace-invent");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let row = seed_enabled_memory_row(&runner, &persistence, "session-invent", &workspace).await;
+        let official_before = official_fingerprints(&memory_root);
+
+        let report = runner
+            .run_once_with_config_for_tests(phase2_enabled_test_config())
+            .await
+            .unwrap();
+
+        assert!(report.is_none(), "a refused publish is never a success");
+        assert_eq!(
+            official_fingerprints(&memory_root),
+            official_before,
+            "a refused publish writes nothing"
+        );
+        assert!(!memory_root.join("rollout_summaries/invented-by-the-model.md").exists());
+        let job = runner
+            .database()
+            .get_phase2_job(PHASE2_JOB_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let last_error = job.last_error.clone().unwrap_or_default();
+        assert!(
+            last_error.contains("derived_input_changed"),
+            "the job records the refusal code: {last_error}"
+        );
+        assert_eq!(job.last_success_watermark, None);
+        assert!(!runner
+            .database()
+            .phase2_selected_for_session(&row.session_id)
+            .await
+            .unwrap());
+    }
+
+    /// R29 LP8: a model that edits a hand-written note is refused and the note survives.
+    #[tokio::test]
+    async fn phase2_runner_refuses_a_model_that_rewrites_a_hand_written_note() {
+        let temp = tempdir().unwrap();
+        let (_, persistence, _, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::RewritesAdHocNote).await;
+        let memory_root = runner.memory_root().to_path_buf();
+        crate::agentic::memories::workspace::ensure_memory_workspace(&memory_root)
+            .await
+            .unwrap();
+        let note = crate::agentic::memories::workspace::ad_hoc_notes_dir(&memory_root)
+            .join("durable.md");
+        tokio::fs::create_dir_all(note.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&note, "the user's durable note\n")
+            .await
+            .unwrap();
+        crate::agentic::memories::workspace::prepare_memory_workspace(&memory_root)
+            .await
+            .unwrap();
+        let workspace = temp.path().join("workspace-note");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let row = seed_enabled_memory_row(&runner, &persistence, "session-note", &workspace).await;
+
+        let report = runner
+            .run_once_with_config_for_tests(phase2_enabled_test_config())
+            .await
+            .unwrap();
+
+        assert!(report.is_none(), "a refused publish is never a success");
+        assert_eq!(
+            tokio::fs::read_to_string(&note).await.unwrap(),
+            "the user's durable note\n",
+            "the hand-written note keeps its bytes"
+        );
+        let job = runner
+            .database()
+            .get_phase2_job(PHASE2_JOB_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let last_error = job.last_error.clone().unwrap_or_default();
+        assert!(
+            last_error.contains("immutable_input_changed"),
+            "the job records the refusal code: {last_error}"
+        );
+        assert_eq!(job.last_success_watermark, None);
+        assert!(!runner
+            .database()
+            .phase2_selected_for_session(&row.session_id)
+            .await
+            .unwrap());
+        assert!(!crate::agentic::memories::workspace::memory_index_file(&memory_root).exists());
+    }
+
+    /// R29 LP8: a concurrent official edit during the model turn refuses the publish and keeps
+    /// the concurrent bytes.
+    #[tokio::test]
+    async fn phase2_runner_refuses_a_publish_when_the_official_tree_changed_during_the_model() {
+        let temp = tempdir().unwrap();
+        let (_, persistence, consolidator, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::ConcurrentOfficialEdit).await;
+        let memory_root = runner.memory_root().to_path_buf();
+        std::fs::create_dir_all(&memory_root).unwrap();
+        let workspace = temp.path().join("workspace-race");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let row = seed_enabled_memory_row(&runner, &persistence, "session-race", &workspace).await;
+
+        let report = runner
+            .run_once_with_config_for_tests(phase2_enabled_test_config())
+            .await
+            .unwrap();
+
+        assert!(report.is_none(), "a refused publish is never a success");
+        let trace = consolidator.trace();
+        assert_eq!(trace.official_root, memory_root);
+        assert_eq!(
+            tokio::fs::read_to_string(
+                crate::agentic::memories::workspace::memory_index_file(&memory_root)
+            )
+            .await
+            .unwrap(),
+            "# MEMORY.md\n\nconcurrent hand edit\n",
+            "the concurrent edit is preserved"
+        );
+        assert!(
+            !crate::agentic::memories::workspace::memory_summary_file(&memory_root).exists(),
+            "no staged file was published"
+        );
+        let job = runner
+            .database()
+            .get_phase2_job(PHASE2_JOB_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let last_error = job.last_error.clone().unwrap_or_default();
+        assert!(
+            last_error.contains("official_changed"),
+            "the job records the refusal code: {last_error}"
+        );
+        assert_eq!(job.last_success_watermark, None);
+        assert!(!runner
+            .database()
+            .phase2_selected_for_session(&row.session_id)
+            .await
+            .unwrap());
+    }
+
+    /// R29 LP8: a seed-only pass publishes the owner's ad hoc seed and moves the official
+    /// baseline without running a model.
+    #[tokio::test]
+    async fn phase2_runner_settles_a_seed_only_pass_without_a_model() {
+        let temp = tempdir().unwrap();
+        let (_, _, consolidator, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::Clean).await;
+        let memory_root = runner.memory_root().to_path_buf();
+        crate::agentic::memories::workspace::ensure_memory_workspace(&memory_root)
+            .await
+            .unwrap();
+        // No model output at all: a seed-only pass never ran a model, so the publish must not
+        // require `MEMORY.md` or `memory_summary.md`, and nothing may create them either.
+        crate::agentic::memories::workspace::prepare_memory_workspace(&memory_root)
+            .await
+            .unwrap();
+        // A tree whose baseline predates the ad hoc seed: the next pass sees exactly one
+        // change, the owner's own instructions seed.
+        tokio::fs::remove_file(crate::agentic::memories::workspace::ad_hoc_instructions_file(
+            &memory_root,
+        ))
+        .await
+        .unwrap();
+        crate::agentic::memories::workspace::reset_memory_workspace_baseline(&memory_root)
+            .await
+            .unwrap();
+
+        let report = runner
+            .run_once_with_config_for_tests(phase2_enabled_test_config())
+            .await
+            .unwrap();
+
+        assert!(report.is_none(), "a seed-only pass reports no consolidation");
+        assert!(
+            consolidator
+                .seen
+                .lock()
+                .expect("the scripted consolidator trace lock")
+                .is_none(),
+            "a seed-only pass never runs the model"
+        );
+        let instructions = tokio::fs::read_to_string(
+            crate::agentic::memories::workspace::ad_hoc_instructions_file(&memory_root),
+        )
+        .await
+        .unwrap();
+        assert!(
+            instructions.contains("# Ad-hoc notes"),
+            "the owner seed is published: {instructions}"
+        );
+        assert!(
+            !crate::agentic::memories::workspace::phase2_workspace_diff_file(&memory_root).exists(),
+            "no model-facing diff artifact is left on the official root"
+        );
+        assert!(
+            !crate::agentic::memories::workspace::memory_index_file(&memory_root).exists(),
+            "a seed-only publish creates no `MEMORY.md`"
+        );
+        assert!(
+            !crate::agentic::memories::workspace::memory_summary_file(&memory_root).exists(),
+            "a seed-only publish creates no `memory_summary.md`"
+        );
+        let residual = crate::agentic::memories::workspace::memory_workspace_diff(&memory_root)
+            .await
+            .expect("the official workspace diff");
+        assert!(
+            !residual.has_changes(),
+            "the baseline moved onto the seeded tree: {:?}",
+            residual.changes
+        );
+        let job = runner
+            .database()
+            .get_phase2_job(PHASE2_JOB_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.ownership_token, None);
+        assert!(job.finished_at_unix_secs.is_some());
+        assert_eq!(job.last_success_watermark, None);
+        assert!(job.last_error.is_none());
+    }
+
+    /// R29: a no-candidate pass whose only real change is a hand-written note never hands the
+    /// previous cohort's derived inputs to the model, and its empty cohort publishes.
+    ///
+    /// The official tree still holds a previous cohort's `raw_memories.md` row and rollout
+    /// summary. The stage rewrites and prunes both on every pass, so the turn reads the owner's
+    /// empty cohort (the empty raw marker and no out-of-cohort summary), the full stage diff
+    /// carries that cleanup next to the note, and the model-facing diff carries only the note.
+    /// The publish then records the empty-cohort derived snapshot and succeeds instead of
+    /// refusing the stage with `derived_input_changed`.
+    #[tokio::test]
+    async fn phase2_runner_no_candidate_note_pass_never_feeds_the_previous_cohort() {
+        const OLD_RAW: &str = "previous-cohort-raw-r29-gap";
+        const OLD_SUMMARY: &str = "previous-cohort-summary-r29-gap";
+        const NOTE_RELATIVE: &str =
+            "extensions/ad_hoc/notes/2026-07-02T12-00-00-remember-review-style.md";
+        const NOTE_TEXT: &str = "Remember to keep memory review notes concise.\n";
+
+        let temp = tempdir().unwrap();
+        let (_, _, consolidator, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::Clean).await;
+        let memory_root = runner.memory_root().to_path_buf();
+        crate::agentic::memories::workspace::ensure_memory_workspace(&memory_root)
+            .await
+            .unwrap();
+        tokio::fs::write(
+            crate::agentic::memories::workspace::raw_memories_file(&memory_root),
+            format!("# Raw Memories\n\n## Session `session-old`\n\n{OLD_RAW}\n"),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            crate::agentic::memories::workspace::rollout_summaries_dir(&memory_root)
+                .join("old-cohort.md"),
+            format!("session_id: session-old\n\n{OLD_SUMMARY}\n"),
+        )
+        .await
+        .unwrap();
+        crate::agentic::memories::workspace::prepare_memory_workspace(&memory_root)
+            .await
+            .unwrap();
+        // The one non-derived change of this pass: a note written after the owner's baseline.
+        tokio::fs::write(memory_root.join(NOTE_RELATIVE), NOTE_TEXT)
+            .await
+            .unwrap();
+        let official_before = official_fingerprints(&memory_root);
+        assert!(official_before.contains_key("raw_memories.md"));
+        assert!(official_before.contains_key("rollout_summaries/old-cohort.md"));
+
+        let report = runner
+            .run_once_with_config_for_tests(phase2_enabled_test_config())
+            .await
+            .unwrap()
+            .expect("a no-candidate pass with a real change publishes");
+
+        let trace = consolidator.trace();
+        assert_eq!(
+            trace.official_fingerprint, official_before,
+            "the cohort rewrite happens in the stage, never in the official tree"
+        );
+        let stage_raw = trace.stage_raw_memories.expect("the stage raw memories");
+        assert!(
+            stage_raw.contains("No raw memories yet."),
+            "an empty cohort is authoritative empty: {stage_raw}"
+        );
+        assert!(
+            !stage_raw.contains("session-old") && !stage_raw.contains(OLD_RAW),
+            "the previous cohort's raw row is not re-fed: {stage_raw}"
+        );
+        assert!(
+            trace.stage_rollout_summaries.is_empty(),
+            "no out-of-cohort summary reaches the model: {:?}",
+            trace.stage_rollout_summaries
+        );
+        assert_eq!(
+            tree_delta(&trace.official_fingerprint, &trace.stage_fingerprint),
+            vec![
+                "raw_memories.md".to_string(),
+                "rollout_summaries/old-cohort.md".to_string(),
+            ],
+            "the pass carries the owner's derived cleanup as a real change against the official tree"
+        );
+        assert!(
+            !trace.model_facing_diff.contains("raw_memories.md")
+                && !trace.model_facing_diff.contains("rollout_summaries/"),
+            "the model-facing diff carries no derived path: {}",
+            trace.model_facing_diff
+        );
+        assert!(
+            !trace.model_facing_diff.contains(OLD_RAW)
+                && !trace.model_facing_diff.contains(OLD_SUMMARY),
+            "no previous-cohort byte survives the filter: {}",
+            trace.model_facing_diff
+        );
+        assert!(
+            trace.model_facing_diff.contains(NOTE_RELATIVE),
+            "the note is the one change the model reads: {}",
+            trace.model_facing_diff
+        );
+
+        assert_eq!(report.candidate_count, 0);
+        assert_eq!(report.selected_count, 0);
+        let job = runner
+            .database()
+            .get_phase2_job(PHASE2_JOB_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            job.last_error, None,
+            "an empty cohort publishes instead of refusing with derived_input_changed"
+        );
+        assert!(
+            job.last_success_watermark.is_some(),
+            "the empty-cohort publish is a success"
+        );
+
+        let published = official_fingerprints(&memory_root);
+        assert!(
+            !published.contains_key("rollout_summaries/old-cohort.md"),
+            "the owner's own prune is published: {:?}",
+            published.keys().collect::<Vec<_>>()
+        );
+        let published_raw = tokio::fs::read_to_string(
+            crate::agentic::memories::workspace::raw_memories_file(&memory_root),
+        )
+        .await
+        .unwrap();
+        assert!(published_raw.contains("No raw memories yet."), "{published_raw}");
+        assert!(!published_raw.contains(OLD_RAW), "{published_raw}");
+        assert_eq!(
+            tokio::fs::read_to_string(memory_root.join(NOTE_RELATIVE))
+                .await
+                .unwrap(),
+            NOTE_TEXT,
+            "the hand-written note keeps its bytes"
+        );
+    }
+
+    /// R29: a seed-only pass stays seed-only when the same diff carries the owner's derived
+    /// cleanup, and it still never runs a model.
+    ///
+    /// The fixture official tree holds a previous cohort's `raw_memories.md` row and rollout
+    /// summary, and its baseline predates the owner's ad hoc instructions seed. The next pass
+    /// therefore has two kinds of owner-computed change in its stage diff: the seed addition and
+    /// the sync's derived cleanup. Only the derived paths are ignored when deciding the pass, so
+    /// it stays seed-only: no model runs, the job settles idle, no success watermark advances,
+    /// and the owner's own bytes — the seed and the empty-cohort derived inputs — travel through
+    /// the same owner publish.
+    #[tokio::test]
+    async fn phase2_runner_seed_only_pass_ignores_the_derived_cleanup_in_its_diff() {
+        const OLD_RAW: &str = "previous-cohort-raw-seed-only-r29";
+        const OLD_SUMMARY: &str = "previous-cohort-summary-seed-only-r29";
+
+        let temp = tempdir().unwrap();
+        let (_, _, consolidator, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::Clean).await;
+        let memory_root = runner.memory_root().to_path_buf();
+        crate::agentic::memories::workspace::ensure_memory_workspace(&memory_root)
+            .await
+            .unwrap();
+        tokio::fs::write(
+            crate::agentic::memories::workspace::raw_memories_file(&memory_root),
+            format!("# Raw Memories\n\n## Session `session-old`\n\n{OLD_RAW}\n"),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            crate::agentic::memories::workspace::rollout_summaries_dir(&memory_root)
+                .join("old-cohort.md"),
+            format!("session_id: session-old\n\n{OLD_SUMMARY}\n"),
+        )
+        .await
+        .unwrap();
+        crate::agentic::memories::workspace::prepare_memory_workspace(&memory_root)
+            .await
+            .unwrap();
+        // A tree whose baseline predates the ad hoc seed: the next pass sees exactly the owner's
+        // own instructions seed as its one non-derived change.
+        tokio::fs::remove_file(crate::agentic::memories::workspace::ad_hoc_instructions_file(
+            &memory_root,
+        ))
+        .await
+        .unwrap();
+        crate::agentic::memories::workspace::reset_memory_workspace_baseline(&memory_root)
+            .await
+            .unwrap();
+
+        let report = runner
+            .run_once_with_config_for_tests(phase2_enabled_test_config())
+            .await
+            .unwrap();
+
+        assert!(report.is_none(), "a seed-only pass reports no consolidation");
+        assert!(
+            consolidator
+                .seen
+                .lock()
+                .expect("the scripted consolidator trace lock")
+                .is_none(),
+            "a seed-only pass never runs the model, even when its diff carries the owner's derived cleanup"
+        );
+        assert!(
+            tokio::fs::read_to_string(
+                crate::agentic::memories::workspace::ad_hoc_instructions_file(&memory_root)
+            )
+            .await
+            .unwrap()
+            .contains("# Ad-hoc notes"),
+            "the owner seed is published"
+        );
+        let published_raw = tokio::fs::read_to_string(
+            crate::agentic::memories::workspace::raw_memories_file(&memory_root),
+        )
+        .await
+        .unwrap();
+        assert!(published_raw.contains("No raw memories yet."), "{published_raw}");
+        assert!(!published_raw.contains(OLD_RAW), "{published_raw}");
+        assert!(
+            !crate::agentic::memories::workspace::rollout_summaries_dir(&memory_root)
+                .join("old-cohort.md")
+                .exists(),
+            "the owner's own prune travels through the same owner publish"
+        );
+        assert!(
+            !crate::agentic::memories::workspace::memory_index_file(&memory_root).exists(),
+            "a seed-only publish creates no `MEMORY.md`"
+        );
+        assert!(
+            !crate::agentic::memories::workspace::memory_summary_file(&memory_root).exists(),
+            "a seed-only publish creates no `memory_summary.md`"
+        );
+        let job = runner
+            .database()
+            .get_phase2_job(PHASE2_JOB_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.ownership_token, None);
+        assert!(job.finished_at_unix_secs.is_some());
+        assert_eq!(
+            job.last_success_watermark, None,
+            "a seed-only pass is idle, not a success"
+        );
+        assert!(job.last_error.is_none(), "{:?}", job.last_error);
+        let residual = crate::agentic::memories::workspace::memory_workspace_diff(&memory_root)
+            .await
+            .expect("the official workspace diff");
+        assert!(
+            !residual.has_changes(),
+            "the baseline moved onto the published tree: {:?}",
+            residual.changes
+        );
+    }
+
+    /// R29 LP8: a failed stage cannot reach the model, and a failed pass leaves the official
+    /// tree, the baseline and the selection row untouched.
+    #[tokio::test]
+    async fn phase2_runner_leaves_the_official_root_untouched_when_the_model_fails() {
+        let temp = tempdir().unwrap();
+        let (_, persistence, _, runner) =
+            runner_with_scripted_consolidator(&temp, ModelBehavior::ObserveThenFail).await;
+        let memory_root = runner.memory_root().to_path_buf();
+        std::fs::create_dir_all(&memory_root).unwrap();
+        let workspace = temp.path().join("workspace-fail");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let row = seed_enabled_memory_row(&runner, &persistence, "session-fail", &workspace).await;
+        let official_before = official_fingerprints(&memory_root);
+
+        runner
+            .run_once_with_config_for_tests(phase2_enabled_test_config())
+            .await
+            .expect_err("the scripted model turn failed");
+
+        assert_eq!(
+            official_fingerprints(&memory_root),
+            official_before,
+            "a failed pass writes nothing into the official root"
+        );
+        let job = runner
+            .database()
+            .get_phase2_job(PHASE2_JOB_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(job.last_error.is_some());
+        assert_eq!(job.last_success_watermark, None);
+        assert!(!runner
+            .database()
+            .phase2_selected_for_session(&row.session_id)
+            .await
+            .unwrap());
     }
 
     /// One synthetic phase2 candidate row for the scope-partition tests.

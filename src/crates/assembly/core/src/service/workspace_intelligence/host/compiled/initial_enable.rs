@@ -41,6 +41,8 @@ use crate::service::workspace_intelligence::legacy_preview;
 use crate::service::workspace_intelligence::migration::{
     decode_migration, encode_migration, is_stale, validate_migration, MigrationDecision,
 };
+#[cfg(feature = "agent-runtime")]
+use crate::service::workspace_intelligence::scoped_read_io::acquire_legacy_anchor_bootstrap;
 use crate::service::workspace_intelligence::scope::{
     HostExecutionDomainKey, WorkspaceControlScope,
 };
@@ -1139,14 +1141,20 @@ impl WorkspaceIntelligenceHost {
     ///    preparation refuses as [`ConfirmRefusal::ControlChanged`] instead of
     ///    enabling the scope from stale facts;
     /// 5. the decision itself ([`validate_migration`]);
-    /// 6. the legacy source, twice: the fingerprint the decision recorded must
+    /// 6. the owner anchor bootstrap fence, which is taken before the enable reads
+    ///    the legacy source and held through the promotion, so the recorded source
+    ///    fingerprint, the record re-read and the write are one linearized step
+    ///    against a legacy memory job's own check and write — including for a scope
+    ///    that has no record lock to take (D26/R29);
+    /// 7. the legacy source, twice: the fingerprint the decision recorded must
     ///    still be current, and the preview must not report a source this build
     ///    cannot read;
-    /// 7. the control record, so a stored decision with the same idempotency key
+    /// 8. the control record, so a stored decision with the same idempotency key
     ///    but a different payload refuses, while an identical decision replays;
-    /// 8. the promotion, which is the only write. It stores the switch, the
+    /// 9. the promotion, which is the only write. It stores the switch, the
     ///    decision and the policy of this transition, which is the stored policy
-    ///    with this host's observed execution binding merged over it.
+    ///    with this host's observed execution binding merged over it. The fence is
+    ///    dropped as soon as its outcome is known.
     ///
     /// The tenure is deliberately not kept: a successful promotion drops the
     /// claim it returns, so the next evaluation pass claims the scope through the
@@ -1246,6 +1254,41 @@ impl WorkspaceIntelligenceHost {
         validate_migration(&decision)
             .map_err(|error| ConfirmRefusal::InvalidDecision(error.as_str()))?;
 
+        // Step 4b: the owner anchor bootstrap fence (D26/R29). The next three steps
+        // decide the enable from the legacy source and the stored record, and then
+        // write it, so they must not be overtaken by a legacy memory job that is
+        // committing output for the very scope this enable is about to route away. A
+        // scope without an anchor has no control record and therefore no record lock,
+        // which is exactly why the fence is the anchor's own cross-process lock entry:
+        // the legacy commit fence takes the same one before it checks and writes, so
+        // the source fingerprint this enable records, the record it re-reads and the
+        // promotion it performs are one linearized step against that job. Either the
+        // job finished its check and write before this fence was taken — and this
+        // preview then sees its output — or it runs entirely after the promotion and
+        // refuses a scope that is no longer off.
+        //
+        // The fence mints nothing and re-validates nothing: it creates the inert anchor
+        // lock entry only. The anchor document is the one this confirmation's
+        // preparation minted or adopted when it was admitted; this step neither mints
+        // the document nor re-reads it. A document deleted between that admission and
+        // here is therefore not detected, repaired or re-minted here — the scope it
+        // named simply stays unattributable, so the existing control and anchor
+        // evidence path keeps every reader fail-closed with
+        // `anchor_missing_with_records` instead of letting a scope that lost its anchor
+        // look usable. A fence that cannot be taken refuses the enable instead of
+        // fingerprinting and promoting unfenced.
+        let bootstrap_fence = acquire_legacy_anchor_bootstrap(&self.core.paths)
+            .await
+            .map_err(|refusal| ConfirmRefusal::Control(refusal.as_str()))?;
+
+        #[cfg(test)]
+        if let Some(pause) = super::super::pauses::for_user_root_of(
+            &self.core.paths,
+            super::super::pauses::PausePoint::AfterConfirmFence,
+        ) {
+            pause.wait().await;
+        }
+
         // Step 5: the legacy source. The preview is blocking IO over SQLite and
         // two file trees, so it runs off the async worker.
         let preview = {
@@ -1340,6 +1383,12 @@ impl WorkspaceIntelligenceHost {
                 patch,
             )
             .await;
+        // The fence's one job was to make the recorded source fingerprint, the record
+        // read and this promotion one linearized step against a legacy job's check and
+        // write. It is released here, before any answer is built, before the evaluation
+        // pass below and before any log line, so it never covers model, turn, session or
+        // database work of its own.
+        drop(bootstrap_fence);
         match outcome {
             Ok(PromotionOutcome::Promoted(claim)) => {
                 // The confirmed enable does not keep the tenure: the next pass

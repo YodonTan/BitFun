@@ -674,6 +674,252 @@ fn runtime_tool_restrictions_for_session_lifetime(
     restrictions
 }
 
+/// Runtime-only context key carrying the private memory stage root a
+/// `MemoryPhase2` consolidation turn must run against.
+///
+/// The value is a single local filesystem path used to rebind the execution root
+/// of one internal turn. It is never persisted: it does not enter `SessionConfig`,
+/// session metadata, lifecycle events, or the workspace catalog. Only
+/// [`ConversationCoordinator::execute_hidden_subagent_internal`] validates it and
+/// only the prompt builder reads it.
+pub(crate) const INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY: &str = "openbitfun.internal.workspace.root";
+
+/// The only internal agent allowed to pin its execution root to a private stage.
+const MEMORY_PHASE2_AGENT_TYPE: &str = "MemoryPhase2";
+
+/// Whether `agent_type` names the phase-2 memory consolidator.
+pub(crate) fn is_memory_phase2_agent_type(agent_type: &str) -> bool {
+    openbitfun_core_types::agent_identity::canonical_agent_id(agent_type.trim())
+        .eq_ignore_ascii_case(MEMORY_PHASE2_AGENT_TYPE)
+}
+
+/// Resolves `.` and `..` components without touching the filesystem.
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if path_is_filesystem_root(&normalized) {
+                    continue;
+                }
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn path_is_filesystem_root(path: &Path) -> bool {
+    let mut components = path.components();
+    match components.next() {
+        Some(std::path::Component::RootDir) => components.next().is_none(),
+        Some(std::path::Component::Prefix(_)) => {
+            matches!(components.next(), Some(std::path::Component::RootDir))
+                && components.next().is_none()
+        }
+        _ => false,
+    }
+}
+
+fn path_component_eq(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+/// Whether `candidate` is `root` itself or lives below it.
+///
+/// Both sides are lexically normalized first, so a `..` segment cannot escape the
+/// check, and components are compared case-insensitively on case-insensitive
+/// filesystems.
+fn path_is_within_root(candidate: &Path, root: &Path) -> bool {
+    let root = lexical_normalize_path(root);
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    let candidate = lexical_normalize_path(candidate);
+    let mut candidate_components = candidate.components();
+    for root_component in root.components() {
+        let Some(candidate_component) = candidate_components.next() else {
+            return false;
+        };
+        if !path_component_eq(candidate_component.as_os_str(), root_component.as_os_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn paths_are_equivalent(left: &Path, right: &Path) -> bool {
+    path_is_within_root(left, right) && path_is_within_root(right, left)
+}
+
+/// Canonicalizes the deepest existing ancestor and reattaches the missing tail, so
+/// a stage directory that does not exist yet still compares against a real root.
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = dunce::canonicalize(&current) {
+            let mut resolved = canonical;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match (current.file_name(), current.parent()) {
+            (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+                missing.push(name.to_os_string());
+                current = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Why two roots may not be used together, or `None` when they are disjoint.
+fn memory_root_overlap_reason(stage: &Path, official: &Path) -> Option<&'static str> {
+    if paths_are_equivalent(stage, official) {
+        return Some("it equals the official memory root");
+    }
+    if path_is_within_root(stage, official) {
+        return Some("it is nested under the official memory root");
+    }
+    if path_is_within_root(official, stage) {
+        return Some("it contains the official memory root");
+    }
+    None
+}
+
+/// Every tool path operation must be rooted exactly at the stage, otherwise the
+/// workspace binding and the tool restrictions would disagree about `{MEMORY_ROOT}`
+/// and one of them would still reach the official memory root.
+fn validate_internal_workspace_path_policy(
+    runtime_tool_restrictions: &ToolRuntimeRestrictions,
+    stage_root: &Path,
+) -> OpenBitFunResult<()> {
+    let policy = &runtime_tool_restrictions.path_policy;
+    for (operation, roots) in [
+        ("read", &policy.read_roots),
+        ("write", &policy.write_roots),
+        ("edit", &policy.edit_roots),
+        ("delete", &policy.delete_roots),
+    ] {
+        let roots_are_the_stage = matches!(
+            roots.as_slice(),
+            [only] if paths_are_equivalent(Path::new(only), stage_root)
+        );
+        if !roots_are_the_stage {
+            return Err(OpenBitFunError::Validation(format!(
+                "MemoryPhase2 {operation} path policy must list exactly the private stage root {}: roots={roots:?}",
+                stage_root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the private stage root an internal turn must run against.
+///
+/// Returns `Ok(None)` when the turn carries no stage, which is only legal for
+/// internal agents other than `MemoryPhase2`. Every rejection is fail-closed: an
+/// unvalidated stage, a stage that overlaps the official memory root, or a stage
+/// that the tool path policy does not match would let model writes reach the
+/// official memory root.
+fn resolve_internal_workspace_root(
+    agent_type: &str,
+    context: &HashMap<String, String>,
+    official_workspace_root: Option<&Path>,
+    runtime_tool_restrictions: &ToolRuntimeRestrictions,
+) -> OpenBitFunResult<Option<PathBuf>> {
+    let Some(raw_stage_root) = context.get(INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY) else {
+        // The production consolidator always pins a stage; a MemoryPhase2 turn
+        // without one would write into the official memory root.
+        if is_memory_phase2_agent_type(agent_type) {
+            return Err(OpenBitFunError::Validation(format!(
+                "MemoryPhase2 execution requires the runtime-only `{INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY}` stage root; the official memory root is never a model write target"
+            )));
+        }
+        return Ok(None);
+    };
+
+    if !is_memory_phase2_agent_type(agent_type) {
+        return Err(OpenBitFunError::Validation(format!(
+            "The internal workspace root context is only valid for the MemoryPhase2 agent: agent_type={agent_type}"
+        )));
+    }
+
+    // A context value is a `String`, so it is already UTF-8 and `PathBuf::from`
+    // keeps it byte-identical; only blank and relative shapes remain to reject.
+    let raw_stage_root = raw_stage_root.trim();
+    if raw_stage_root.is_empty() {
+        return Err(OpenBitFunError::Validation(
+            "The internal workspace root is blank".to_string(),
+        ));
+    }
+    let stage_root = PathBuf::from(raw_stage_root);
+    if !stage_root.is_absolute() {
+        return Err(OpenBitFunError::Validation(format!(
+            "The internal workspace root must be an absolute local path: {raw_stage_root}"
+        )));
+    }
+
+    let Some(official_workspace_root) =
+        official_workspace_root.filter(|root| !root.as_os_str().is_empty())
+    else {
+        return Err(OpenBitFunError::Validation(format!(
+            "The internal workspace root {} cannot be verified because the session has no official workspace root",
+            stage_root.display()
+        )));
+    };
+    if let Some(reason) = memory_root_overlap_reason(&stage_root, official_workspace_root) {
+        return Err(OpenBitFunError::Validation(format!(
+            "The internal workspace root {} is not a private stage: {reason} ({})",
+            stage_root.display(),
+            official_workspace_root.display()
+        )));
+    }
+    let canonical_stage_root = canonicalize_with_existing_ancestor(&stage_root);
+    let canonical_official_root = canonicalize_with_existing_ancestor(official_workspace_root);
+    if let Some(reason) =
+        memory_root_overlap_reason(&canonical_stage_root, &canonical_official_root)
+    {
+        return Err(OpenBitFunError::Validation(format!(
+            "The internal workspace root {} resolves onto the official workspace root {}: {reason}",
+            canonical_stage_root.display(),
+            canonical_official_root.display()
+        )));
+    }
+
+    validate_internal_workspace_path_policy(runtime_tool_restrictions, &stage_root)?;
+    Ok(Some(stage_root))
+}
+
+/// Rebinds an official workspace binding to the private stage for tool and prompt
+/// IO only.
+///
+/// `project_root_path`, `workspace_id`, `project_workspace_id`, `session_identity`,
+/// and the execution target stay official so session storage, persistence, and
+/// turn finalization keep using the official workspace, and the stage is never
+/// registered in the workspace catalog.
+fn bind_execution_workspace_to_stage(
+    official: &WorkspaceBinding,
+    stage_root: PathBuf,
+) -> WorkspaceBinding {
+    let mut execution = official.clone();
+    execution.root_path = stage_root;
+    // The stage is a local directory on the host that runs the consolidation, so
+    // the turn's tool and prompt IO must use local workspace services.
+    execution.backend = crate::agentic::workspace::WorkspaceBackend::Local;
+    execution
+}
+
 /// Subagent execution result
 ///
 /// Contains the text response after subagent execution
@@ -10893,6 +11139,41 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
         Ok((vec![(global_permit, global_limiter)], wait_ms))
     }
 
+    /// Resolves the official session workspace and the execution workspace an
+    /// internal subagent turn must run against.
+    ///
+    /// The official binding always comes from the persisted session config and is
+    /// the only workspace used for session storage, lifecycle events, hook facts,
+    /// and turn finalization. An execution workspace differs only when the turn
+    /// carries a validated private stage root, which never enters the catalog.
+    async fn resolve_hidden_subagent_workspaces(
+        agent_type: &str,
+        context: &HashMap<String, String>,
+        session_config: &SessionConfig,
+        runtime_tool_restrictions: &ToolRuntimeRestrictions,
+    ) -> OpenBitFunResult<(Option<WorkspaceBinding>, Option<WorkspaceBinding>)> {
+        let session_workspace = Self::build_workspace_binding(session_config).await;
+        let stage_root = match resolve_internal_workspace_root(
+            agent_type,
+            context,
+            session_workspace
+                .as_ref()
+                .map(|workspace| workspace.root_path()),
+            runtime_tool_restrictions,
+        )? {
+            Some(stage_root) => stage_root,
+            None => return Ok((session_workspace.clone(), session_workspace)),
+        };
+        let official = session_workspace.as_ref().ok_or_else(|| {
+            OpenBitFunError::Validation(format!(
+                "A private execution stage requires a resolved official workspace binding: workspace_path={:?}",
+                session_config.workspace_path
+            ))
+        })?;
+        let execution_workspace = bind_execution_workspace_to_stage(official, stage_root);
+        Ok((session_workspace, Some(execution_workspace)))
+    }
+
     async fn execute_hidden_subagent_internal(
         &self,
         request: HiddenSubagentExecutionRequest,
@@ -11224,6 +11505,38 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             return Err(OpenBitFunError::Timeout(timeout_error_message.clone()));
         }
 
+        // R29/LP8: the phase2 memory consolidator runs entirely against a private
+        // stage. The official session binding keeps session storage, lifecycle
+        // events, hook facts, and turn finalization; only the execution binding that
+        // tool and prompt IO see is rebound to the stage, and the stage is never
+        // persisted or registered in the workspace catalog.
+        let (session_workspace, execution_workspace) =
+            match Self::resolve_hidden_subagent_workspaces(
+                &agent_type,
+                &context,
+                &session.config,
+                &runtime_tool_restrictions,
+            )
+            .await
+            {
+                Ok(workspaces) => workspaces,
+                Err(error) => {
+                    warn!(
+                        "Subagent execution rejected its private workspace root: agent_type={}, session_id={}, error={}",
+                        agent_type, session_id, error
+                    );
+                    let _ = self.cleanup_subagent_resources(&session_id).await;
+                    self.cleanup_prepared_hidden_subagent_session_id_if_unsubmitted(
+                        Some(session_id.clone()),
+                        prepared_session_created,
+                    )
+                    .await;
+                    let mut registry = self.subagent_timeout_registry.write().await;
+                    registry.remove(&session_id);
+                    return Err(error);
+                }
+            };
+
         let turn_index = self.session_manager.get_turn_count(&session_id);
         let requested_dialog_turn_id =
             dialog_turn_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -11312,13 +11625,18 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             .await;
         }
 
-        let subagent_workspace = Self::build_workspace_binding(&session.config).await;
-        let subagent_services = Self::build_workspace_services(&subagent_workspace).await?;
-        let subagent_hook_services = subagent_services.clone();
-        let subagent_workspace_path = subagent_workspace
+        // Session-facing facts stay on the official workspace binding; only tool and
+        // prompt IO use the execution binding, which is the stage for a phase2 run.
+        let subagent_hook_services = Self::build_workspace_services(&session_workspace).await?;
+        let subagent_services = if execution_workspace == session_workspace {
+            subagent_hook_services.clone()
+        } else {
+            Self::build_workspace_services(&execution_workspace).await?
+        };
+        let subagent_workspace_path = session_workspace
             .as_ref()
             .map(|workspace| workspace.root_path_string());
-        let subagent_session_storage_path = subagent_workspace
+        let subagent_session_storage_path = session_workspace
             .as_ref()
             .map(|workspace| workspace.session_storage_dir().to_path_buf());
         if subagent_cancel_token.is_cancelled() {
@@ -11344,16 +11662,17 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
         }
         // SubagentStart hooks observe the subagent before its first round;
         // plain stdout becomes model-visible context for the subagent.
-        // Owned copies survive `subagent_workspace` moving into the context.
+        // Owned copies keep the official workspace facts usable after the
+        // execution binding moves into the context.
         let mut initial_messages = initial_messages;
-        let subagent_hook_workspace_root = subagent_workspace
+        let subagent_hook_workspace_root = session_workspace
             .as_ref()
             .map(|workspace| workspace.root_path().to_path_buf());
-        let subagent_hook_is_remote = subagent_workspace
+        let subagent_hook_is_remote = session_workspace
             .as_ref()
             .is_some_and(|workspace| workspace.is_remote());
         let subagent_hook_model = session.config.model_id.clone().unwrap_or_default();
-        let subagent_hook_workspace_id = subagent_workspace
+        let subagent_hook_workspace_id = session_workspace
             .as_ref()
             .and_then(|workspace| workspace.workspace_id.clone());
         let subagent_hook_facts = NativeHookSessionFacts {
@@ -11393,7 +11712,7 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             dialog_turn_id: dialog_turn_id.clone(),
             turn_index,
             agent_type: agent_type.clone(),
-            workspace: subagent_workspace,
+            workspace: execution_workspace,
             context,
             subagent_parent_info: subagent_parent_info.clone(),
             permission_delegation: subagent_parent_info
@@ -16893,6 +17212,321 @@ fn merge_prepended_messages_for_turn(
     prepended_messages.extend(remote_file_delivery_messages);
     prepended_messages.extend(scheduled_job_messages);
     prepended_messages
+}
+
+/// R29/LP8: the runtime seam that keeps a `MemoryPhase2` consolidation turn on a
+/// private stage. These tests exercise the pure validation and binding helpers
+/// without a coordinator.
+#[cfg(test)]
+mod internal_workspace_root_tests {
+    use super::{
+        bind_execution_workspace_to_stage, resolve_internal_workspace_root,
+        INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY,
+    };
+    use crate::agentic::tools::{ToolPathPolicy, ToolRuntimeRestrictions};
+    use crate::agentic::WorkspaceBinding;
+    use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
+    use openbitfun_core_types::{
+        SessionExecutionTarget, SessionExecutionTargetKind, WorktreeLifecycle,
+    };
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    fn stage_context(stage: &str) -> HashMap<String, String> {
+        HashMap::from([(
+            INTERNAL_WORKSPACE_ROOT_CONTEXT_KEY.to_string(),
+            stage.to_string(),
+        )])
+    }
+
+    fn restrictions_rooted_at(root: &Path) -> ToolRuntimeRestrictions {
+        let root = root.to_string_lossy().to_string();
+        ToolRuntimeRestrictions {
+            path_policy: ToolPathPolicy {
+                read_roots: vec![root.clone()],
+                write_roots: vec![root.clone()],
+                edit_roots: vec![root.clone()],
+                delete_roots: vec![root],
+            },
+            ..ToolRuntimeRestrictions::default()
+        }
+    }
+
+    fn path_text(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn expect_validation_error(result: OpenBitFunResult<Option<PathBuf>>) -> String {
+        match result {
+            Err(OpenBitFunError::Validation(message)) => message,
+            Err(other) => panic!("expected a Validation error, got: {other}"),
+            Ok(value) => panic!("expected a Validation error, got: {value:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stage_outside_the_official_memory_root_is_accepted() {
+        let root = tempfile::tempdir().expect("temp root");
+        let official = root.path().join("memories");
+        let stage = root.path().join("memories-stage");
+        std::fs::create_dir_all(&official).expect("official root should exist");
+        std::fs::create_dir_all(&stage).expect("stage root should exist");
+
+        let resolved = resolve_internal_workspace_root(
+            "MemoryPhase2",
+            &stage_context(&path_text(&stage)),
+            Some(&official),
+            &restrictions_rooted_at(&stage),
+        )
+        .expect("a disjoint stage must be accepted")
+        .expect("the stage must be returned");
+
+        assert_eq!(resolved, stage);
+    }
+
+    #[test]
+    fn a_stage_nested_under_the_official_memory_root_is_rejected() {
+        let root = tempfile::tempdir().expect("temp root");
+        let official = root.path().join("memories");
+        let stage = official.join("stage");
+        std::fs::create_dir_all(&stage).expect("stage root should exist");
+
+        let message = expect_validation_error(resolve_internal_workspace_root(
+            "MemoryPhase2",
+            &stage_context(&path_text(&stage)),
+            Some(&official),
+            &restrictions_rooted_at(&stage),
+        ));
+
+        assert!(
+            message.contains("nested under the official memory root"),
+            "unexpected rejection: {message}"
+        );
+    }
+
+    #[test]
+    fn a_stage_that_contains_the_official_memory_root_is_rejected() {
+        let root = tempfile::tempdir().expect("temp root");
+        let stage = root.path().join("stage");
+        let official = stage.join("memories");
+        std::fs::create_dir_all(&official).expect("official root should exist");
+
+        let message = expect_validation_error(resolve_internal_workspace_root(
+            "MemoryPhase2",
+            &stage_context(&path_text(&stage)),
+            Some(&official),
+            &restrictions_rooted_at(&stage),
+        ));
+
+        assert!(
+            message.contains("contains the official memory root"),
+            "unexpected rejection: {message}"
+        );
+    }
+
+    #[test]
+    fn a_stage_equal_to_the_official_memory_root_is_rejected() {
+        let root = tempfile::tempdir().expect("temp root");
+        let official = root.path().join("memories");
+        std::fs::create_dir_all(&official).expect("official root should exist");
+
+        let message = expect_validation_error(resolve_internal_workspace_root(
+            "MemoryPhase2",
+            &stage_context(&path_text(&official)),
+            Some(&official),
+            &restrictions_rooted_at(&official),
+        ));
+
+        assert!(
+            message.contains("equals the official memory root"),
+            "unexpected rejection: {message}"
+        );
+    }
+
+    #[test]
+    fn a_relative_stage_root_is_rejected() {
+        let root = tempfile::tempdir().expect("temp root");
+        let official = root.path().join("memories");
+        std::fs::create_dir_all(&official).expect("official root should exist");
+
+        let message = expect_validation_error(resolve_internal_workspace_root(
+            "MemoryPhase2",
+            &stage_context("memories-stage"),
+            Some(&official),
+            &restrictions_rooted_at(&root.path().join("memories-stage")),
+        ));
+
+        assert!(
+            message.contains("absolute local path"),
+            "unexpected rejection: {message}"
+        );
+    }
+
+    #[test]
+    fn a_blank_stage_root_is_rejected() {
+        let root = tempfile::tempdir().expect("temp root");
+        let official = root.path().join("memories");
+        std::fs::create_dir_all(&official).expect("official root should exist");
+
+        let message = expect_validation_error(resolve_internal_workspace_root(
+            "MemoryPhase2",
+            &stage_context("   "),
+            Some(&official),
+            &restrictions_rooted_at(&root.path().join("memories-stage")),
+        ));
+
+        assert!(message.contains("blank"), "unexpected rejection: {message}");
+    }
+
+    #[test]
+    fn a_path_policy_that_disagrees_with_the_stage_is_rejected() {
+        let root = tempfile::tempdir().expect("temp root");
+        let official = root.path().join("memories");
+        let stage = root.path().join("memories-stage");
+        std::fs::create_dir_all(&official).expect("official root should exist");
+        std::fs::create_dir_all(&stage).expect("stage root should exist");
+        let mut restrictions = restrictions_rooted_at(&stage);
+        restrictions.path_policy.write_roots = vec![path_text(&official)];
+
+        let message = expect_validation_error(resolve_internal_workspace_root(
+            "MemoryPhase2",
+            &stage_context(&path_text(&stage)),
+            Some(&official),
+            &restrictions,
+        ));
+
+        assert!(
+            message.contains("write path policy"),
+            "unexpected rejection: {message}"
+        );
+    }
+
+    #[test]
+    fn another_internal_agent_cannot_pin_a_private_stage() {
+        let root = tempfile::tempdir().expect("temp root");
+        let official = root.path().join("memories");
+        let stage = root.path().join("memories-stage");
+        std::fs::create_dir_all(&official).expect("official root should exist");
+        std::fs::create_dir_all(&stage).expect("stage root should exist");
+
+        let message = expect_validation_error(resolve_internal_workspace_root(
+            "Explore",
+            &stage_context(&path_text(&stage)),
+            Some(&official),
+            &restrictions_rooted_at(&stage),
+        ));
+
+        assert!(
+            message.contains("only valid for the MemoryPhase2 agent"),
+            "unexpected rejection: {message}"
+        );
+    }
+
+    #[test]
+    fn memory_phase2_without_a_stage_is_rejected() {
+        let root = tempfile::tempdir().expect("temp root");
+        let official = root.path().join("memories");
+        std::fs::create_dir_all(&official).expect("official root should exist");
+
+        let message = expect_validation_error(resolve_internal_workspace_root(
+            "MemoryPhase2",
+            &HashMap::new(),
+            Some(&official),
+            &restrictions_rooted_at(&official),
+        ));
+
+        assert!(
+            message.contains("requires the runtime-only"),
+            "unexpected rejection: {message}"
+        );
+    }
+
+    #[test]
+    fn other_internal_agents_without_a_stage_are_unchanged() {
+        let root = tempfile::tempdir().expect("temp root");
+        let official = root.path().join("memories");
+        std::fs::create_dir_all(&official).expect("official root should exist");
+
+        let resolved = resolve_internal_workspace_root(
+            "Explore",
+            &HashMap::new(),
+            Some(&official),
+            &restrictions_rooted_at(&official),
+        )
+        .expect("a turn without a stage must stay valid");
+
+        assert!(resolved.is_none());
+    }
+
+    #[test]
+    fn a_stage_without_an_official_root_is_rejected() {
+        let root = tempfile::tempdir().expect("temp root");
+        let stage = root.path().join("memories-stage");
+        std::fs::create_dir_all(&stage).expect("stage root should exist");
+
+        let message = expect_validation_error(resolve_internal_workspace_root(
+            "MemoryPhase2",
+            &stage_context(&path_text(&stage)),
+            None,
+            &restrictions_rooted_at(&stage),
+        ));
+
+        assert!(
+            message.contains("cannot be verified"),
+            "unexpected rejection: {message}"
+        );
+    }
+
+    #[test]
+    fn the_stage_binding_keeps_official_project_and_session_identity() {
+        let root = tempfile::tempdir().expect("temp root");
+        let official_root = root.path().join("memories");
+        let project_root = root.path().join("project");
+        let stage = root.path().join("memories-stage");
+        std::fs::create_dir_all(&official_root).expect("official root should exist");
+        std::fs::create_dir_all(&project_root).expect("project root should exist");
+        std::fs::create_dir_all(&stage).expect("stage root should exist");
+
+        let execution_target = SessionExecutionTarget {
+            kind: SessionExecutionTargetKind::ManagedWorktree,
+            worktree_id: Some("wt-memory".to_string()),
+            root_path: path_text(&official_root),
+            base_ref: Some("HEAD".to_string()),
+            base_commit: Some("0123456789abcdef".to_string()),
+            branch: None,
+            lifecycle: Some(WorktreeLifecycle::Managed),
+        };
+        let official = WorkspaceBinding {
+            project_workspace_id: Some("project-memory".to_string()),
+            ..WorkspaceBinding::new(Some("workspace-memory".to_string()), official_root.clone())
+                .with_project_root_path(project_root.clone())
+                .with_execution_target(Some(execution_target.clone()))
+        };
+
+        let execution = bind_execution_workspace_to_stage(&official, stage.clone());
+
+        assert_eq!(execution.root_path(), stage.as_path());
+        assert_eq!(execution.root_path_string(), path_text(&stage));
+        assert_eq!(execution.project_root_path(), official.project_root_path());
+        assert_eq!(execution.project_workspace_id, official.project_workspace_id);
+        assert_eq!(execution.workspace_id, official.workspace_id);
+        assert_eq!(execution.session_identity, official.session_identity);
+        assert_eq!(execution.execution_target, Some(execution_target));
+        assert!(
+            !execution.is_remote(),
+            "a stage runs with local workspace services"
+        );
+        assert_eq!(
+            execution.session_storage_dir(),
+            official.session_storage_dir(),
+            "session storage must stay on the official workspace"
+        );
+        assert_eq!(
+            official.root_path(),
+            official_root.as_path(),
+            "the official binding must not be rebound"
+        );
+    }
 }
 
 #[cfg(test)]

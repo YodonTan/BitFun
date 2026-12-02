@@ -17,7 +17,7 @@ use crate::service::config::get_global_config_service;
 use crate::service::config::types::{GlobalConfig, MemoryExternalContextPolicy};
 use crate::service::session::{SessionMemoryMode, SessionMetadata, SessionStatus};
 use crate::service::workspace_intelligence::scoped_read::{
-    legacy_observation_is_stale, LegacyScopeObservation, ScopeRoute,
+    legacy_observation_is_stale, LegacyScopeObservation, LockedLegacyScope, ScopeRoute,
 };
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use chrono::{SecondsFormat, Utc};
@@ -574,7 +574,6 @@ async fn process_single_session(
         ownership_token,
         observed_scope,
     } = claimed;
-    let workspace_id = observed_scope.workspace_id();
     let session_storage_path_string = session_storage_path;
     let session_storage_path = Path::new(&session_storage_path_string);
     let session_started_at = Instant::now();
@@ -733,21 +732,102 @@ async fn process_single_session(
         selected_for_phase2: 0,
         selected_for_phase2_source_updated_at: None,
     };
-    // D26 commit fence. The witness was captured when this session was claimed; a
-    // scope that switched while the extraction ran must not receive the output, so
-    // the scope is observed once more immediately before the legacy write and the
-    // job is left as retryable evidence instead of being written. The witness keeps
-    // the control generation, so an OFF -> ON -> OFF sequence that ends on the same
-    // route is still stale. A record that cannot be read at this point is
-    // `Unavailable`, which is stale as well: a damaged control record never becomes a
-    // silent permission to write legacy output (AC-18, AC-20).
-    let current_scope = observe_legacy_commit_scope(Some(workspace_id)).await;
-    if legacy_observation_is_stale(Some(&observed_scope), current_scope.as_ref()) {
+    // D26/LP8 commit fence. The witness was captured when this session was claimed; a
+    // scope that switched while the extraction ran must not receive the output, so the
+    // scope is observed once more and the legacy row is written only while that
+    // observation is still the claim's and the scope's own control lock is held. The
+    // check and the write are one linearized step against an enable, a disable or any
+    // other control mutation, not two reads with a window between them.
+    let path_manager = get_path_manager_arc();
+    match commit_legacy_phase1_output(
+        &db,
+        &source,
+        &row,
+        &ownership_token,
+        &observed_scope,
+        config.retry_backoff_seconds,
+        path_manager.as_ref(),
+    )
+    .await?
+    {
+        LegacyPhase1Commit::Refused => Ok(false),
+        LegacyPhase1Commit::Written { persisted } => {
+            info!(
+                "Memory phase1 session extraction completed: session_id={}, workspace_path={}, persisted={}, duration_ms={}",
+                row.session_id,
+                row.workspace_path,
+                persisted,
+                session_started_at.elapsed().as_millis()
+            );
+            Ok(true)
+        }
+    }
+}
+
+/// Outcome of the locked phase 1 legacy commit (D26/LP8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyPhase1Commit {
+    /// The re-observed scope still matched the claim witness, so the output was stored
+    /// and the job settled while the scope's control lock was still held.
+    Written { persisted: bool },
+    /// The scope no longer matched the witness: nothing was written and the job was
+    /// left as bounded retry evidence.
+    Refused,
+}
+
+/// Writes one phase 1 legacy result and settles its job under the scope's own control
+/// lock and the owner anchor bootstrap fence (D26/LP8/R29).
+///
+/// The witness was captured when the session was claimed. Under the lock the scope is
+/// observed once more: only an unchanged observation that still leaves the legacy chain
+/// authoritative admits the write, and
+/// [`MemoryDatabase::mark_phase1_job_succeeded`] runs before the guard is released. That
+/// makes the staleness check and the legacy row one linearized step against every other
+/// writer of the same control record — a concurrent enable or disable either ran
+/// entirely before this observation or waits until after the row is stored — so no
+/// switch can slip into the window between them.
+///
+/// A scope this host never minted an anchor for has no control record and no record
+/// lock at all, which is the one case a per-scope lock cannot cover. The bootstrap fence
+/// [`scoped_read_io::lock_legacy_scope`] always takes first covers it instead: the
+/// confirmed first enable of that same fresh scope takes the same fence before it
+/// records the legacy source fingerprint and promotes the switch, so either this commit
+/// finishes its check and write before the enable's fence, or it runs afterwards and
+/// observes the stored ON record, which the fence treats as stale.
+///
+/// The witness keeps the control generation and the proved-absence fact, so an OFF ->
+/// ON -> OFF sequence is stale even though both ends resolve to the same route. A
+/// record that cannot be read, locks that cannot be taken and a host whose records
+/// cannot be attributed are `Unavailable`, which is stale as well (AC-18, AC-20). A
+/// stale commit stores no legacy row and records the same bounded retry failure as
+/// before, so the job stays retryable evidence instead of being silently dropped.
+///
+/// Both guards are dropped before the failure record and before the caller logs: they
+/// serialize one control record plus the anchor namespace, not the workspace, and
+/// nothing model-facing, DB-wide or user-facing runs under them.
+async fn commit_legacy_phase1_output(
+    db: &Arc<MemoryDatabase>,
+    source: &MemorySourceSession,
+    row: &MemoryRow,
+    ownership_token: &str,
+    observed_scope: &LegacyScopeObservation,
+    retry_backoff_seconds: i64,
+    paths: &PathManager,
+) -> OpenBitFunResult<LegacyPhase1Commit> {
+    let LockedLegacyScope {
+        observation,
+        guard,
+    } = lock_legacy_commit_scope(paths, observed_scope.workspace_id()).await;
+    if legacy_observation_is_stale(Some(observed_scope), Some(&observation)) {
+        // The refusal is already decided, so the control lock is released before the
+        // job database write and the log line.
+        drop(guard);
+        let workspace_id = observed_scope.workspace_id();
         record_failure(
-            &db,
-            &source,
-            &ownership_token,
-            config.retry_backoff_seconds,
+            db,
+            source,
+            ownership_token,
+            retry_backoff_seconds,
             LEGACY_CIRCUIT_BREAK_STALE.to_string(),
         )
         .await?;
@@ -757,25 +837,45 @@ async fn process_single_session(
             workspace_id,
             observed_scope.diagnostic_code(),
             observed_scope.generation(),
-            current_scope
-                .as_ref()
-                .map(LegacyScopeObservation::diagnostic_code)
-                .unwrap_or("missing"),
-            current_scope
-                .as_ref()
-                .and_then(LegacyScopeObservation::generation)
+            observation.diagnostic_code(),
+            observation.generation()
         );
-        return Ok(false);
+        return Ok(LegacyPhase1Commit::Refused);
     }
-    let persisted = db.mark_phase1_job_succeeded(&row, &ownership_token).await?;
-    info!(
-        "Memory phase1 session extraction completed: session_id={}, workspace_path={}, persisted={}, duration_ms={}",
-        row.session_id,
-        row.workspace_path,
-        persisted,
-        session_started_at.elapsed().as_millis()
-    );
-    Ok(true)
+    // The guard is still held here: this write and the check above are one step.
+    let persisted = db.mark_phase1_job_succeeded(row, ownership_token).await?;
+    drop(guard);
+    Ok(LegacyPhase1Commit::Written { persisted })
+}
+
+/// Observes the scope a claimed legacy job would commit under, while holding that
+/// scope's own control lock and the owner anchor bootstrap fence (D26/LP8/R29).
+///
+/// Fail-closed by construction: the returned observation is what the commit fence
+/// compares against the claim witness, and a scope that cannot be serialized is
+/// `Unavailable`, which the fence treats as stale.
+///
+/// The bootstrap fence is taken first and is held even when this host has no anchor to
+/// name a scope from: that is exactly the fresh-install case, where no control record
+/// exists to lock, and the fence is what keeps a first enable of the same scope from
+/// promoting a switch between this commit's check and its write.
+///
+/// A build without the workspace-intelligence host cannot inspect control evidence, so
+/// it answers the proved absence for every workspace and takes no lock. That is the same
+/// witness its claim captured, so such a build keeps the legacy path unchanged and never
+/// acquires a control lock for a record it cannot have.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+async fn lock_legacy_commit_scope(paths: &PathManager, workspace_id: &str) -> LockedLegacyScope {
+    crate::service::workspace_intelligence::scoped_read_io::lock_legacy_scope(paths, workspace_id)
+        .await
+}
+
+#[cfg(not(all(feature = "workspace-intelligence-host", feature = "agent-runtime")))]
+async fn lock_legacy_commit_scope(_paths: &PathManager, workspace_id: &str) -> LockedLegacyScope {
+    LockedLegacyScope {
+        observation: LegacyScopeObservation::no_record(workspace_id),
+        guard: None,
+    }
 }
 
 async fn load_global_config() -> GlobalConfig {
@@ -783,22 +883,6 @@ async fn load_global_config() -> GlobalConfig {
         Ok(service) => service.get_config(None).await.unwrap_or_default(),
         Err(_) => GlobalConfig::default(),
     }
-}
-
-/// Re-observes the scope a claimed legacy job would commit under (D26).
-///
-/// Fail-closed: a job that cannot name its workspace answers `None`, which the commit
-/// fence treats as stale, because a job without a scope is not evidence that the scope
-/// is still off. The collection pass always names the workspace, so that arm is
-/// defensive rather than reachable. A build without the workspace-intelligence host
-/// observes the proved absence for every workspace and therefore never contradicts the
-/// witness the pass captured.
-async fn observe_legacy_commit_scope(
-    workspace_id: Option<&str>,
-) -> Option<LegacyScopeObservation> {
-    let workspace_id = workspace_id?;
-    let path_manager = get_path_manager_arc();
-    Some(observe_workspace_scope(path_manager.as_ref(), workspace_id).await)
 }
 
 fn current_unix_ms() -> u64 {
@@ -1735,5 +1819,374 @@ mod tests {
             legacy_observation_is_stale(Some(&fresh), Some(&off_after_switching)),
             "a fresh no-record scope that switched on and back off is stale for a legacy job"
         );
+    }
+
+    /// The locked phase 1 legacy commit, driven through the real owner wiring (LP8).
+    ///
+    /// Every case here claims a real phase 1 job in a real Memory database over a real
+    /// temporary host root, captures the witness the claim path captures, and then calls
+    /// the commit helper itself. Asserting the pure predicate would not cover the fact
+    /// this package is about: that the staleness check and the legacy write are one step
+    /// under the scope's own control lock.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    mod locked_legacy_commit {
+        use super::*;
+        use crate::service::workspace_intelligence::host_fixture;
+        use std::time::Duration;
+
+        const WORKSPACE_ID: &str = "workspace-locked-legacy-commit";
+        const SESSION_ID: &str = "session-locked-legacy-commit";
+        const FINISHED_AT_UNIX_SECS: i64 = 1_775_204_205;
+        const RETRY_BACKOFF_SECONDS: i64 = 3_600;
+
+        struct LockedCommitFixture {
+            _root: tempfile::TempDir,
+            paths: Arc<PathManager>,
+            db: Arc<MemoryDatabase>,
+            source: MemorySourceSession,
+            row: MemoryRow,
+            ownership_token: String,
+            observed: LegacyScopeObservation,
+        }
+
+        impl LockedCommitFixture {
+            /// Commits the claimed phase 1 job through the helper the process uses.
+            async fn commit(&self) -> LegacyPhase1Commit {
+                commit_legacy_phase1_output(
+                    &self.db,
+                    &self.source,
+                    &self.row,
+                    &self.ownership_token,
+                    &self.observed,
+                    RETRY_BACKOFF_SECONDS,
+                    self.paths.as_ref(),
+                )
+                .await
+                .expect("the locked legacy commit does not fail for a live database")
+            }
+
+            async fn staged_outputs(&self) -> usize {
+                self.db
+                    .list_recent(10)
+                    .await
+                    .expect("the stage1 table is readable")
+                    .len()
+            }
+        }
+
+        fn phase1_job_state(db: &MemoryDatabase) -> (String, Option<String>, Option<i64>, i64) {
+            let connection =
+                rusqlite::Connection::open(db.path()).expect("the memory database is readable");
+            connection
+                .query_row(
+                    "SELECT status, last_error, retry_at, retry_remaining FROM jobs \
+                     WHERE kind = 'memory_stage1' AND job_key = ?1",
+                    [SESSION_ID],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .expect("the claimed phase 1 job row stays readable")
+        }
+
+        /// Claims one phase 1 job over `paths` and captures its witness exactly like the
+        /// collection pass does.
+        async fn claim(root: tempfile::TempDir, paths: Arc<PathManager>) -> LockedCommitFixture {
+            let db = Arc::new(MemoryDatabase::new(Arc::clone(&paths)));
+            db.initialize()
+                .await
+                .expect("the memory database initializes");
+            let ownership_token = match db
+                .try_claim_phase1_job(SESSION_ID, "worker", FINISHED_AT_UNIX_SECS, 60, 2)
+                .await
+                .expect("a fresh phase 1 job is claimable")
+            {
+                MemoryPhase1ClaimOutcome::Claimed { ownership_token } => ownership_token,
+                other => panic!("the fixture must claim a fresh phase 1 job: {other:?}"),
+            };
+            let observed = observe_workspace_scope(paths.as_ref(), WORKSPACE_ID).await;
+            let row = MemoryRow {
+                session_id: SESSION_ID.to_string(),
+                workspace_path: "/workspace".to_string(),
+                rollout_path: format!("/workspace/sessions/{SESSION_ID}"),
+                source_updated_at_unix_secs: FINISHED_AT_UNIX_SECS,
+                raw_memory: "raw memory".to_string(),
+                rollout_summary: "rollout summary".to_string(),
+                rollout_slug: Some("locked-legacy-commit".to_string()),
+                generated_at_unix_secs: FINISHED_AT_UNIX_SECS,
+                usage_count: 0,
+                last_usage_unix_secs: None,
+                selected_for_phase2: 0,
+                selected_for_phase2_source_updated_at: None,
+            };
+            let source = MemorySourceSession {
+                workspace_path: row.workspace_path.clone(),
+                rollout_path: row.rollout_path.clone(),
+                session_id: SESSION_ID.to_string(),
+                session_name: "Locked commit".to_string(),
+                agent_type: "coder".to_string(),
+                turn_count: 1,
+                last_finished_unix_secs: FINISHED_AT_UNIX_SECS as u64,
+            };
+            LockedCommitFixture {
+                _root: root,
+                paths,
+                db,
+                source,
+                row,
+                ownership_token,
+                observed,
+            }
+        }
+
+        /// Seeds one workspace whose scope is explicitly disabled at generation 1, which
+        /// is the state a legacy job legitimately starts from.
+        async fn seed_disabled_scope() -> LockedCommitFixture {
+            let root = tempfile::tempdir().expect("temporary root");
+            let paths = host_fixture::test_path_manager(root.path());
+            host_fixture::seed_local_workspace(
+                paths.as_ref(),
+                WORKSPACE_ID,
+                &root.path().join("workspace"),
+            )
+            .await
+            .expect("the fixture seeds one local workspace");
+            host_fixture::disable_workspace(paths.as_ref(), WORKSPACE_ID, None)
+                .await
+                .expect("the fixture disables the scope");
+            claim(root, paths).await
+        }
+
+        /// A scope that switched on while the extraction ran must not receive the
+        /// output, and the job must stay retryable evidence.
+        #[tokio::test]
+        async fn an_in_flight_enable_refuses_the_locked_legacy_commit() {
+            let fixture = seed_disabled_scope().await;
+            assert_eq!(fixture.observed.diagnostic_code(), "recorded_off");
+            let enabled = host_fixture::enable_workspace(fixture.paths.as_ref(), WORKSPACE_ID)
+                .await
+                .expect("the fixture enables the scope");
+            assert!(
+                enabled.generation() > fixture.observed.generation().unwrap(),
+                "the enable must advance the control generation the witness keeps"
+            );
+
+            assert_eq!(fixture.commit().await, LegacyPhase1Commit::Refused);
+            assert_eq!(
+                fixture.staged_outputs().await,
+                0,
+                "a stale commit must not store legacy output"
+            );
+            let (status, last_error, retry_at, retry_remaining) = phase1_job_state(&fixture.db);
+            assert_eq!(status, "error");
+            assert_eq!(last_error.as_deref(), Some(LEGACY_CIRCUIT_BREAK_STALE));
+            assert!(retry_at.is_some(), "the refused job stays retryable");
+            assert_eq!(retry_remaining, 2, "exactly one bounded retry was consumed");
+        }
+
+        /// OFF -> ON -> OFF ends on the same route the job started from, so only the
+        /// locked witness can refuse it.
+        #[tokio::test]
+        async fn an_off_on_off_round_trip_refuses_the_locked_legacy_commit() {
+            let fixture = seed_disabled_scope().await;
+            host_fixture::enable_workspace(fixture.paths.as_ref(), WORKSPACE_ID)
+                .await
+                .expect("the fixture enables the scope");
+            let off_again =
+                host_fixture::disable_workspace(fixture.paths.as_ref(), WORKSPACE_ID, None)
+                    .await
+                    .expect("the fixture disables the scope again");
+            assert!(
+                off_again.generation() > fixture.observed.generation().unwrap(),
+                "the round trip must advance the control generation"
+            );
+
+            assert_eq!(fixture.commit().await, LegacyPhase1Commit::Refused);
+            assert_eq!(fixture.staged_outputs().await, 0);
+            let (status, last_error, _, _) = phase1_job_state(&fixture.db);
+            assert_eq!(status, "error");
+            assert_eq!(last_error.as_deref(), Some(LEGACY_CIRCUIT_BREAK_STALE));
+        }
+
+        /// The unchanged OFF scope keeps the behavior it always had: the output is
+        /// stored and the job settles.
+        #[tokio::test]
+        async fn an_unchanged_off_scope_commits_under_the_lock() {
+            let fixture = seed_disabled_scope().await;
+
+            assert_eq!(
+                fixture.commit().await,
+                LegacyPhase1Commit::Written { persisted: true }
+            );
+            assert_eq!(fixture.staged_outputs().await, 1);
+            let (status, last_error, retry_at, _) = phase1_job_state(&fixture.db);
+            assert_eq!(status, "done");
+            assert_eq!(last_error, None);
+            assert_eq!(retry_at, None);
+        }
+
+        /// A record this build cannot decode is never a silent permission to write, and
+        /// the damaged bytes stay untouched.
+        #[tokio::test]
+        async fn a_damaged_control_record_refuses_the_locked_legacy_commit() {
+            let fixture = seed_disabled_scope().await;
+            let record = std::fs::read_dir(fixture.paths.workspace_intelligence_control_dir())
+                .expect("the fixture control root exists")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
+                .expect("the fixture wrote exactly one control record");
+            std::fs::write(&record, b"this is not a control record")
+                .expect("the fixture record is writable");
+
+            assert_eq!(fixture.commit().await, LegacyPhase1Commit::Refused);
+            assert_eq!(fixture.staged_outputs().await, 0);
+            let (_, last_error, _, _) = phase1_job_state(&fixture.db);
+            assert_eq!(last_error.as_deref(), Some(LEGACY_CIRCUIT_BREAK_STALE));
+            assert_eq!(
+                std::fs::read(&record).expect("the damaged record stays readable"),
+                b"this is not a control record",
+                "a refused commit must not repair or rewrite the record"
+            );
+        }
+
+        /// A host that never minted an anchor has no scope and no control lock, and it
+        /// keeps the fresh-install compatibility case: the legacy output is stored.
+        ///
+        /// What such a commit does take is the owner anchor bootstrap fence, so a first
+        /// enable of the same fresh scope cannot promote a switch between its check and
+        /// its write. The fence is the anchor's own inert lock entry: no anchor document
+        /// and no control record appear, and the fresh scope stays fresh.
+        #[tokio::test]
+        async fn a_fresh_host_without_control_evidence_commits_legacy_output() {
+            use openbitfun_services_core::workspace_intelligence_host_anchor::HOST_ANCHOR_FILE_NAME;
+
+            let root = tempfile::tempdir().expect("temporary root");
+            let paths = host_fixture::test_path_manager(root.path());
+            host_fixture::seed_local_workspace(
+                paths.as_ref(),
+                WORKSPACE_ID,
+                &root.path().join("workspace"),
+            )
+            .await
+            .expect("the fixture seeds one local workspace");
+            let fixture = claim(root, paths).await;
+            assert_eq!(fixture.observed.diagnostic_code(), "no_record");
+
+            assert_eq!(
+                fixture.commit().await,
+                LegacyPhase1Commit::Written { persisted: true }
+            );
+            assert_eq!(fixture.staged_outputs().await, 1);
+            assert!(
+                !fixture.paths.workspace_intelligence_control_dir().exists(),
+                "a scope with no anchor has no control record and takes no control lock"
+            );
+            let anchor_root = fixture.paths.workspace_intelligence_dir();
+            assert!(
+                !anchor_root.join(HOST_ANCHOR_FILE_NAME).exists(),
+                "committing legacy output must not mint an anchor document"
+            );
+            assert!(
+                anchor_root
+                    .join(format!("{HOST_ANCHOR_FILE_NAME}.lock"))
+                    .is_file(),
+                "the commit is fenced by the owner's own inert anchor lock entry"
+            );
+        }
+
+        /// The bootstrap fence is the one guard a fresh scope has, and holding it blocks
+        /// the commit before it writes.
+        ///
+        /// Nothing else serializes this case: the scope has no anchor, so it has no
+        /// control record and no record lock at all, and a first enable of the same
+        /// scope would otherwise be free to promote a switch between the commit's check
+        /// and its write. The fixture therefore proves the two halves of the fence: while
+        /// the fence is held the commit does not write, and as soon as it is released the
+        /// same commit completes.
+        #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+        #[tokio::test]
+        async fn a_held_anchor_bootstrap_fence_blocks_the_fresh_legacy_commit() {
+            use crate::service::workspace_intelligence::scoped_read_io::{
+                acquire_legacy_anchor_bootstrap,
+            };
+
+            let root = tempfile::tempdir().expect("temporary root");
+            let paths = host_fixture::test_path_manager(root.path());
+            host_fixture::seed_local_workspace(
+                paths.as_ref(),
+                WORKSPACE_ID,
+                &root.path().join("workspace"),
+            )
+            .await
+            .expect("the fixture seeds one local workspace");
+            let fixture = claim(root, paths).await;
+            assert_eq!(fixture.observed.diagnostic_code(), "no_record");
+
+            let fence = acquire_legacy_anchor_bootstrap(fixture.paths.as_ref())
+                .await
+                .expect("the owner anchor bootstrap fence is takeable on a fresh host");
+            // The same helper the process uses, so the fence under test is the production
+            // one. It borrows the fixture, so the assertions below still read the same
+            // database the commit will write.
+            let commit = fixture.commit();
+            tokio::pin!(commit);
+
+            let blocked = tokio::time::timeout(Duration::from_millis(300), &mut commit).await;
+            assert!(
+                blocked.is_err(),
+                "the fresh-scope commit must not pass the held bootstrap fence"
+            );
+            assert_eq!(
+                fixture.staged_outputs().await,
+                0,
+                "a commit waiting for the fence must not have written its output"
+            );
+            let (status, _, _, _) = phase1_job_state(&fixture.db);
+            assert_eq!(
+                status, "running",
+                "the blocked commit must not have settled its job either"
+            );
+
+            drop(fence);
+            assert_eq!(
+                commit.await,
+                LegacyPhase1Commit::Written { persisted: true },
+                "the same commit completes once the fence is released"
+            );
+            assert_eq!(fixture.staged_outputs().await, 1);
+        }
+
+        /// The guard is the owner's own per-record OS lock: the writer that owns the
+        /// control record cannot complete while the commit holds it, and completes as
+        /// soon as it is released.
+        #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+        #[tokio::test]
+        async fn the_legacy_scope_guard_is_the_owner_control_lock() {
+            use crate::service::workspace_intelligence::scoped_read_io::lock_legacy_scope;
+
+            let fixture = seed_disabled_scope().await;
+            let locked = lock_legacy_scope(fixture.paths.as_ref(), WORKSPACE_ID).await;
+            assert_eq!(locked.observation.diagnostic_code(), "recorded_off");
+            assert!(
+                locked.guard.is_some(),
+                "an anchored scope is observed while its own control lock is held"
+            );
+
+            let paths = Arc::clone(&fixture.paths);
+            let mut writer = tokio::spawn(async move {
+                host_fixture::enable_workspace(paths.as_ref(), WORKSPACE_ID).await
+            });
+            let blocked = tokio::time::timeout(Duration::from_millis(300), &mut writer).await;
+            assert!(
+                blocked.is_err(),
+                "the owner control writer must not complete while the scope guard is held"
+            );
+
+            drop(locked);
+            let enabled = writer
+                .await
+                .expect("the writer task survives")
+                .expect("the owner control writer completes once the guard is released");
+            assert_eq!(enabled.generation(), 2);
+        }
     }
 }

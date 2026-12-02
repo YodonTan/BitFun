@@ -114,8 +114,14 @@ pub struct PromptBuilderContext {
     /// the prompt hot path reads a fact instead of deciding which memory chain to use.
     /// The default is [`ScopeRoute::NotRouted`], which keeps the legacy memory path.
     pub(crate) memory_route: ScopeRoute,
-    /// Memory root the reminder reads from. Production always uses the global root;
-    /// only a test sets this, so a fixture cannot read the developer's real memories.
+    /// Memory root the reminder and `{MEMORY_ROOT}` read from instead of the global
+    /// root.
+    ///
+    /// Production sets this only for the internal `MemoryPhase2` consolidator, whose
+    /// turn runs against a private stage, so neither its prompt nor its memory
+    /// summary can name the official memory root. A test sets it through
+    /// [`PromptBuilderContext::with_memory_root_for_tests`], so a fixture never reads
+    /// the developer's real memories.
     pub(crate) memory_root_override: Option<PathBuf>,
     /// Test-only paths the scoped read uses instead of the global path manager.
     #[cfg(test)]
@@ -201,11 +207,20 @@ impl PromptBuilderContext {
         self
     }
 
-    /// Points the memory reminder at a fixture root instead of the global one.
-    #[cfg(test)]
-    pub(crate) fn with_memory_root_for_tests(mut self, root: PathBuf) -> Self {
+    /// Points the memory reminder and `{MEMORY_ROOT}` at a resolved memory root
+    /// instead of the global one.
+    ///
+    /// Production sets this only for an internal memory agent that runs against a
+    /// private stage, so its prompt can never name the official memory root.
+    pub(crate) fn with_memory_root_override(mut self, root: PathBuf) -> Self {
         self.memory_root_override = Some(root);
         self
+    }
+
+    /// Points the memory reminder at a fixture root instead of the global one.
+    #[cfg(test)]
+    pub(crate) fn with_memory_root_for_tests(self, root: PathBuf) -> Self {
+        self.with_memory_root_override(root)
     }
 
     /// Points the scoped read at fixture paths instead of the global path manager.
@@ -838,7 +853,13 @@ For instructions on locating and reading the transcripts, read: `{}`
         }
 
         if result.contains(PLACEHOLDER_MEMORY_ROOT) {
-            let memory_root = memory_root_dir();
+            // A resolved override always wins, so an internal memory agent that runs
+            // against a private stage never renders the official memory root.
+            let memory_root = self
+                .context
+                .memory_root_override
+                .clone()
+                .unwrap_or_else(memory_root_dir);
             result = result.replace(
                 PLACEHOLDER_MEMORY_ROOT,
                 &memory_root.to_string_lossy().replace('\\', "/"),
@@ -889,6 +910,7 @@ mod tests {
     use super::RuntimeContextNeeds;
     use super::ToolListingSections;
     use crate::agentic::agents::UserContextPolicy;
+    use crate::agentic::memories::workspace::memory_root_dir;
     use crate::agentic::WorkspaceBinding;
     use crate::service::workspace::RelatedPath;
     use openbitfun_core_types::{
@@ -1605,5 +1627,39 @@ mod tests {
         assert!(reminder.contains(MEMORY_FIXTURE_SUMMARY));
         assert!(reminder.contains(&memory_root.display().to_string()));
         assert!(!reminder.contains("Scoped workspace records"));
+    }
+
+    /// A resolved memory-root override replaces `{MEMORY_ROOT}`. Because the rendered
+    /// text is exactly the override, the official root cannot appear in a phase2
+    /// prompt even though the same template names it.
+    #[tokio::test]
+    async fn the_memory_root_placeholder_renders_the_resolved_override() {
+        let stage = std::env::temp_dir().join("openbitfun-memory-stage-prompt-test");
+        let context = PromptBuilderContext::new("/fixtures/memory-stage/workspace", None, None)
+            .with_memory_root_override(stage.clone());
+        let rendered = PromptBuilder::new(context)
+            .build_prompt_from_template("memory root: {MEMORY_ROOT}")
+            .await
+            .expect("the memory root placeholder should render");
+
+        let expected_stage = stage.to_string_lossy().replace('\\', "/");
+        assert_eq!(rendered, format!("memory root: {expected_stage}"));
+        assert!(!rendered.contains("{MEMORY_ROOT}"));
+    }
+
+    /// Without an override the placeholder keeps rendering the global memory root,
+    /// which is the unchanged behavior for every non-memory agent.
+    #[tokio::test]
+    async fn the_memory_root_placeholder_keeps_the_global_root_without_an_override() {
+        let context = PromptBuilderContext::new("/fixtures/memory-stage/workspace", None, None);
+        let rendered = PromptBuilder::new(context)
+            .build_prompt_from_template("{MEMORY_ROOT}")
+            .await
+            .expect("the memory root placeholder should render");
+
+        assert_eq!(
+            rendered,
+            memory_root_dir().to_string_lossy().replace('\\', "/")
+        );
     }
 }
