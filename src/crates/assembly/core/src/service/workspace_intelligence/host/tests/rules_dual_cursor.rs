@@ -26,8 +26,11 @@ use openbitfun_core_types::user_message_provenance::{
     CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION, USER_MESSAGE_PROVENANCE_METADATA_KEY,
 };
 use openbitfun_core_types::SessionKind;
+use openbitfun_services_core::session::types::{
+    SessionMetadata, SessionTurnCatalog, SessionTurnCatalogEntry, StoredSessionMetadataFile,
+};
 use openbitfun_services_core::session::{
-    DialogTurnData, DialogTurnKind, TurnStatus, UserMessageData,
+    DialogTurnData, DialogTurnKind, SessionStorageLayout, TurnStatus, UserMessageData,
 };
 use openbitfun_services_core::workspace_intelligence_rules_sidecar::{
     PendingRuleCandidate, RulesBatchAcceptance, RulesCursorPoint, RulesFrozenBound,
@@ -39,10 +42,13 @@ use crate::service::workspace_intelligence::rules_contract::{
     RulesLearningBounds, RulesSessionProvenance,
 };
 use crate::service::workspace_intelligence::rules_cursor::{
-    accept_scan_batch, freeze_upper_bound, page_batch, record_bad_input, should_skip_bad_input,
-    turn_identity, turn_point, turn_revision, verify_session_cursor, RulesAcceptOutcome,
-    RulesCursorBounds, RulesPagedBatch, RulesPagingRefusal, RulesScanFailure,
-    SessionCursorVerification,
+    accept_scan_batch, failure_leaves_interval, freeze_upper_bound, interval_failure, page_batch,
+    paged_interval, record_bad_input, should_skip_bad_input, turn_identity, turn_point,
+    turn_revision, verify_session_cursor, RulesAcceptOutcome, RulesCursorBounds, RulesPagedBatch,
+    RulesPagingRefusal, RulesScanFailure, SessionCursorVerification,
+};
+use crate::service::workspace_intelligence::session_source::{
+    read_session_interval, SessionIntervalBounds, SessionIntervalRead,
 };
 
 /// The workspace every case scans as.
@@ -271,7 +277,7 @@ fn candidate_with_provenance(
     }
 }
 
-/// Every batch-level failure: the six that must never be booked as progress.
+/// Every batch-level failure: the seven that must never be booked as progress.
 ///
 /// [`RulesScanFailure::SingleBadInput`] is deliberately not here. It is the one failure that may
 /// skip a confirmed bad turn, and it is covered by its own case.
@@ -283,6 +289,9 @@ fn batch_failures() -> Vec<RulesScanFailure> {
         RulesScanFailure::BudgetDeferred,
         RulesScanFailure::ValidationFailed,
         RulesScanFailure::SourceSnapshotStale,
+        RulesScanFailure::SourceUnreadable {
+            identity: identity("s1", 1),
+        },
     ]
 }
 
@@ -1694,8 +1703,9 @@ async fn an_acceptance_without_a_frozen_bound_or_a_matching_upper_is_refused() {
 #[tokio::test]
 async fn every_batch_level_failure_leaves_the_same_interval_to_be_offered_again() {
     // Blocks the regression where a failed batch is booked as progress: a service failure, a
-    // timeout, a cancellation, a budget deferral, a whole-output validation failure or a stale
-    // source snapshot must leave both cursors exactly where they were.
+    // timeout, a cancellation, a budget deferral, a whole-output validation failure, a stale
+    // source snapshot or a record the source could not prove must leave both cursors exactly
+    // where they were.
     let dir = tempfile::tempdir().expect("a temporary sidecar root");
     let store = store_at(dir.path());
     let upper = point("s1", 2);
@@ -1715,7 +1725,8 @@ async fn every_batch_level_failure_leaves_the_same_interval_to_be_offered_again(
             | RulesScanFailure::Cancelled
             | RulesScanFailure::BudgetDeferred
             | RulesScanFailure::ValidationFailed
-            | RulesScanFailure::SourceSnapshotStale => {}
+            | RulesScanFailure::SourceSnapshotStale
+            | RulesScanFailure::SourceUnreadable { .. } => {}
             RulesScanFailure::SingleBadInput { .. } => panic!(
                 "a single bad input is a skip, not a batch failure: it has its own case"
             ),
@@ -1934,5 +1945,848 @@ async fn records_survive_an_off_period_and_nothing_clears_them() {
         std::fs::read(&cognition).expect("the sentinel survives"),
         b"cognition-schema-v2",
         "the sidecar writes nothing outside its own root"
+    );
+}
+
+/// The `metadata.json` document the owner type reads back.
+fn interval_metadata_document(session_id: &str) -> Vec<u8> {
+    let mut metadata = SessionMetadata::new(
+        session_id.to_owned(),
+        format!("Session {session_id}"),
+        "Standard".to_owned(),
+        "model".to_owned(),
+    );
+    metadata.last_active_at = 10;
+    serde_json::to_vec(&StoredSessionMetadataFile::new(metadata))
+        .expect("the fixture metadata serializes")
+}
+
+/// The stored path of one turn record of a fixture Session.
+fn interval_turn_path(root: &Path, session_id: &str, index: usize) -> PathBuf {
+    SessionStorageLayout::new(root).turn_path(session_id, index)
+}
+
+/// Writes one stored user turn record at the path the storage layout names.
+fn write_interval_turn(root: &Path, session_id: &str, index: usize) {
+    write_interval_turn_as(
+        root,
+        session_id,
+        &turn_at(session_id, index, &format!("prompt {index}")),
+    );
+}
+
+/// Writes one arbitrary turn record as the stored turn at its own position.
+fn write_interval_turn_as(root: &Path, session_id: &str, turn: &DialogTurnData) {
+    let path = interval_turn_path(root, session_id, turn.turn_index);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("the turns directory is created");
+    }
+    std::fs::write(
+        path,
+        serde_json::to_vec(turn).expect("the fixture turn serializes"),
+    )
+    .expect("the fixture turn is written");
+}
+
+/// A stored user turn that looks like learning material but proves no admitted submission.
+///
+/// It is a user dialog with an id and a short text, so the reader's own shape predicate would count
+/// it; it carries no submission provenance, so the eligibility projection refuses it. The two
+/// answers must not disagree about the learning budget.
+fn ineligible_turn(session_id: &str, index: usize, text: &str) -> DialogTurnData {
+    let mut turn = turn_at(session_id, index, text);
+    turn.user_message.metadata = None;
+    turn
+}
+
+/// Writes the turn catalog that names these absolute positions for this Session.
+fn write_interval_catalog(root: &Path, session_id: &str, indices: &[usize]) {
+    let catalog = SessionTurnCatalog {
+        schema_version: 1,
+        session_id: session_id.to_owned(),
+        revision: "rev-1".to_owned(),
+        total_turn_count: indices.len(),
+        complete: true,
+        entries: indices
+            .iter()
+            .enumerate()
+            .map(
+                |(ordinal, storage_turn_index)| SessionTurnCatalogEntry {
+                    ordinal,
+                    storage_turn_index: *storage_turn_index,
+                    turn_id: Some(format!("{session_id}-turn-{storage_turn_index}")),
+                    preview: None,
+                    preview_truncated: false,
+                    capsule_preview: None,
+                },
+            )
+            .collect(),
+    };
+    std::fs::write(
+        root.join(session_id).join("turn-catalog.json"),
+        serde_json::to_vec(&catalog).expect("the fixture catalog serializes"),
+    )
+    .expect("the fixture catalog is written");
+}
+
+/// Writes one fully attributable fixture Session the interval reader can read.
+fn store_interval_session(root: &Path, session_id: &str, indices: &[usize]) {
+    let directory = root.join(session_id);
+    std::fs::create_dir_all(&directory).expect("the Session directory is created");
+    std::fs::write(
+        directory.join("metadata.json"),
+        interval_metadata_document(session_id),
+    )
+    .expect("the fixture metadata is written");
+    write_interval_catalog(root, session_id, indices);
+    for index in indices {
+        write_interval_turn(root, session_id, *index);
+    }
+}
+
+/// The path of the owner's staged-revert marker, the file that hides a reverted tail.
+fn interval_revert_marker(root: &Path, session_id: &str) -> PathBuf {
+    root.join(session_id).join("session-revert.json")
+}
+
+/// Interval bounds that mirror the pager's own bounds, so one read and one page agree by
+/// construction instead of by two copies of the same numbers.
+///
+/// The IO ceiling is kept generous here: a case that is not about it must never hit it, and the
+/// case that is about it states its own.
+fn interval_bounds(max_items: usize) -> SessionIntervalBounds {
+    let pager = bounds(max_items);
+    SessionIntervalBounds {
+        max_items: pager.max_items,
+        max_total_bytes: pager.max_total_bytes,
+        max_item_bytes: pager.max_item_bytes,
+        max_raw_turns: 64,
+    }
+}
+
+/// Reads one interval of a fixture Session the caller expects to be attributable.
+fn read_interval(
+    root: &Path,
+    session_id: &str,
+    settled: Option<&RulesCursorPoint>,
+    upper_index: usize,
+    read_bounds: &SessionIntervalBounds,
+) -> SessionIntervalRead {
+    read_session_interval(
+        root,
+        session_id,
+        &provenance(session_id),
+        settled,
+        &point(session_id, upper_index),
+        read_bounds,
+    )
+    .expect("the fixture Session is attributable")
+}
+
+/// The stored positions one interval read returned, in the order it returned them.
+fn read_indices(read: &SessionIntervalRead) -> Vec<usize> {
+    read.turns.iter().map(|turn| turn.turn_index).collect()
+}
+
+/// The record revision a store answers now, the expectation of its next write.
+async fn record_revision(store: &RulesSidecarStore) -> Option<u64> {
+    store
+        .read(SCOPE)
+        .await
+        .expect("the record reads")
+        .map(|snapshot| snapshot.file_revision)
+}
+
+/// The settled position a store holds for one Session.
+async fn settled_of(store: &RulesSidecarStore, session_id: &str) -> Option<RulesCursorPoint> {
+    let snapshot = store.read(SCOPE).await.expect("the record reads")?;
+    snapshot
+        .sessions
+        .get(session_id)
+        .and_then(|cursors| cursors.settled.clone())
+}
+
+/// Freezes one bound through the store, under the revision the record has right now.
+async fn freeze_store(
+    store: &RulesSidecarStore,
+    session_id: &str,
+    settled: Option<&RulesCursorPoint>,
+    upper: &RulesCursorPoint,
+) {
+    let revision = record_revision(store).await;
+    let frozen = store
+        .freeze_upper_bound(
+            SCOPE,
+            &expectation(revision),
+            &bound(session_id, settled.cloned(), upper.clone()),
+        )
+        .await
+        .expect("the freeze applies");
+    assert!(
+        matches!(frozen, RulesSidecarOutcome::Applied { .. }),
+        "the frozen bound is recorded: {frozen:?}"
+    );
+}
+
+/// Accepts one page for its own range, under the revision the record has right now.
+async fn accept_page(store: &RulesSidecarStore, page: &RulesPagedBatch) -> RulesAcceptOutcome {
+    let revision = record_revision(store).await;
+    accept_scan_batch(
+        store,
+        SCOPE,
+        &expectation(revision),
+        page,
+        &acceptance_for(page),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_long_session_pages_three_intervals_from_the_reader() {
+    // Blocks the regression where a long Session is only ever read as one bounded newest window:
+    // the reader and the pager together must walk the whole Session interval by interval, every
+    // stored position exactly once, and every interval must start strictly after the settled
+    // position the previous acceptance recorded.
+    let sessions = tempfile::tempdir().expect("a temporary session root");
+    let root = sessions.path();
+    store_interval_session(root, "s1", &(0..14).collect::<Vec<_>>());
+    let sidecar = tempfile::tempdir().expect("a temporary sidecar root");
+    let store = store_at(sidecar.path());
+
+    let mut settled: Option<RulesCursorPoint> = None;
+    let mut seen: Vec<usize> = Vec::new();
+    for upper_index in [4usize, 9, 13] {
+        let upper = point("s1", upper_index);
+        let start = settled.as_ref().map_or(0, |point| point.turn_index + 1);
+        let read = read_interval(
+            root,
+            "s1",
+            settled.as_ref(),
+            upper_index,
+            &interval_bounds(64),
+        );
+        assert_eq!(
+            read_indices(&read),
+            (start..=upper_index).collect::<Vec<_>>(),
+            "the read covers exactly this interval, exclusive after the settled position"
+        );
+        assert_eq!(
+            freeze_upper_bound(&read.turns, settled.as_ref(), &bounds(64)),
+            Some(upper.clone()),
+            "the read and the freeze name one range"
+        );
+        freeze_store(&store, "s1", settled.as_ref(), &upper).await;
+
+        let page =
+            paged_interval(&read, &provenance("s1"), settled.as_ref(), &upper, &bounds(64))
+                .expect("the interval moves forward");
+        assert!(
+            page.reached_upper,
+            "the page reaches the bound the freeze named"
+        );
+        assert!(
+            interval_failure(&read, &page).is_none(),
+            "a complete read is not a failure"
+        );
+        assert_eq!(
+            admitted(&page),
+            (start..=upper_index).collect::<Vec<_>>(),
+            "nothing earlier than the settled position is read again"
+        );
+        seen.extend(admitted(&page));
+
+        let accepted = accept_page(&store, &page).await;
+        assert!(
+            matches!(accepted, RulesAcceptOutcome::Applied { .. }),
+            "the owner accepted the batch: {accepted:?}"
+        );
+        assert_eq!(
+            settled_of(&store, "s1").await,
+            Some(upper.clone()),
+            "the accepted bound settles"
+        );
+        settled = Some(upper);
+    }
+
+    let mut unique = seen.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), seen.len(), "no position is admitted twice");
+    assert_eq!(
+        unique,
+        (0..14).collect::<Vec<_>>(),
+        "every stored turn of the Session was admitted exactly once"
+    );
+    assert_eq!(
+        settled_of(&store, "s1").await,
+        Some(point("s1", 13)),
+        "the last accepted interval leaves the Session fully settled"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_appended_after_the_frozen_upper_is_not_in_the_page() {
+    // Blocks the regression where the batch is assembled from whatever the Session holds at page
+    // time instead of from the frozen range: a turn appended after the bound was frozen must not
+    // enter the page, and the acceptance must settle the frozen bound rather than the new tail.
+    let sessions = tempfile::tempdir().expect("a temporary session root");
+    let root = sessions.path();
+    store_interval_session(root, "s1", &(0..=9).collect::<Vec<_>>());
+    let upper = point("s1", 9);
+    let sidecar = tempfile::tempdir().expect("a temporary sidecar root");
+    let store = store_at(sidecar.path());
+    freeze_store(&store, "s1", None, &upper).await;
+
+    // The Session grows after the bound was frozen: one position right behind the bound and one
+    // further away, both listed in the catalog the reader walks.
+    write_interval_turn(root, "s1", 10);
+    write_interval_turn(root, "s1", 14);
+    let mut grown: Vec<usize> = (0..=10).collect();
+    grown.push(14);
+    write_interval_catalog(root, "s1", &grown);
+
+    let read = read_interval(root, "s1", None, 9, &interval_bounds(64));
+    assert_eq!(
+        read_indices(&read),
+        (0..=9).collect::<Vec<_>>(),
+        "the read stops at its frozen bound whatever the Session holds now"
+    );
+    let page = paged_interval(&read, &provenance("s1"), None, &upper, &bounds(64))
+        .expect("the interval moves forward");
+    assert!(page.reached_upper, "the frozen bound itself is covered");
+    assert_eq!(admitted(&page), (0..=9).collect::<Vec<_>>());
+    for appended in [10usize, 14] {
+        assert!(
+            !admitted(&page).contains(&appended),
+            "a turn appended after the frozen bound is not in the page"
+        );
+    }
+
+    let accepted = accept_page(&store, &page).await;
+    assert!(
+        matches!(accepted, RulesAcceptOutcome::Applied { .. }),
+        "the frozen interval is accepted: {accepted:?}"
+    );
+    assert_eq!(
+        settled_of(&store, "s1").await,
+        Some(upper),
+        "the acceptance settles the frozen bound, never the appended tail"
+    );
+}
+
+#[tokio::test]
+async fn a_budget_deferred_read_is_reported_and_never_settled() {
+    // Blocks the regression where a bounded read is mistaken for the whole interval: the missing
+    // tail of a deferral is neither a hole nor progress, so the batch must not settle and the same
+    // interval must stay pending for the next trigger.
+    let sessions = tempfile::tempdir().expect("a temporary session root");
+    let root = sessions.path();
+    store_interval_session(root, "s1", &(0..=4).collect::<Vec<_>>());
+    let upper = point("s1", 4);
+    let sidecar = tempfile::tempdir().expect("a temporary sidecar root");
+    let store = store_at(sidecar.path());
+    freeze_store(&store, "s1", None, &upper).await;
+    let before = byte_image(sidecar.path());
+
+    let read = read_interval(root, "s1", None, 4, &interval_bounds(2));
+    assert!(read.deferred, "the item bound stopped the read");
+    assert_eq!(read_indices(&read), vec![0, 1]);
+    let page = paged_interval(&read, &provenance("s1"), None, &upper, &bounds(2))
+        .expect("the interval moves forward");
+    assert_eq!(
+        interval_failure(&read, &page),
+        Some(RulesScanFailure::BudgetDeferred),
+        "a deferral is its own failure, never a hole"
+    );
+    assert!(
+        failure_leaves_interval(&RulesScanFailure::BudgetDeferred),
+        "a deferred batch leaves its interval to be offered again"
+    );
+    assert!(
+        !page.reached_upper,
+        "a deferred read never covers its frozen bound"
+    );
+    assert_eq!(
+        page.stopped_before_gap.as_ref().map(|gap| gap.turn_index),
+        Some(2),
+        "the deferred position is named instead of becoming a silent gap"
+    );
+    assert_eq!(admitted(&page), vec![0, 1]);
+
+    let refused = accept_page(&store, &page).await;
+    assert_eq!(
+        refused,
+        RulesAcceptOutcome::Refused("upper_not_reached"),
+        "a deferred batch may not be accepted"
+    );
+    assert_eq!(
+        byte_image(sidecar.path()),
+        before,
+        "a deferred batch writes nothing"
+    );
+    assert_eq!(
+        settled_of(&store, "s1").await,
+        None,
+        "nothing settled for a batch that read only part of its interval"
+    );
+
+    // Control: the same fixture and the same store do reach the writer when the bound takes the
+    // whole interval, so the refusal above is not a fixture that can never write.
+    let complete = read_interval(root, "s1", None, 4, &interval_bounds(64));
+    let page = paged_interval(&complete, &provenance("s1"), None, &upper, &bounds(64))
+        .expect("the complete interval moves forward");
+    assert!(
+        interval_failure(&complete, &page).is_none(),
+        "a complete read carries no failure"
+    );
+    let accepted = accept_page(&store, &page).await;
+    assert!(
+        matches!(accepted, RulesAcceptOutcome::Applied { .. }),
+        "the reachable writer accepts the complete interval: {accepted:?}"
+    );
+    assert_eq!(settled_of(&store, "s1").await, Some(upper));
+}
+
+#[tokio::test]
+async fn an_unreadable_turn_is_reported_and_stops_the_page() {
+    // Blocks the regression where a record the source could not prove is read as a hole or, worse,
+    // jumped: the read names the position, the page stops in front of it, and nothing is settled.
+    let sessions = tempfile::tempdir().expect("a temporary session root");
+    let root = sessions.path();
+    store_interval_session(root, "s1", &(0..=4).collect::<Vec<_>>());
+    std::fs::remove_file(interval_turn_path(root, "s1", 2))
+        .expect("the turn record is removed from the fixture");
+    let upper = point("s1", 4);
+    let sidecar = tempfile::tempdir().expect("a temporary sidecar root");
+    let store = store_at(sidecar.path());
+    freeze_store(&store, "s1", None, &upper).await;
+    let before = byte_image(sidecar.path());
+
+    let read = read_interval(root, "s1", None, 4, &interval_bounds(64));
+    assert_eq!(read_indices(&read), vec![0, 1]);
+    assert_eq!(
+        read.unreadable.len(),
+        1,
+        "the walk stops at the first record it cannot prove"
+    );
+    assert_eq!(read.unreadable[0].turn_index, 2);
+    assert!(
+        read.gap.is_none(),
+        "an unreadable record is not a catalog hole"
+    );
+    assert!(!read.deferred);
+
+    let page = paged_interval(&read, &provenance("s1"), None, &upper, &bounds(64))
+        .expect("the interval moves forward");
+    assert_eq!(
+        page.stopped_before_gap,
+        Some(read.unreadable[0].clone()),
+        "the page names the record it could not prove"
+    );
+    assert!(!page.reached_upper);
+    assert_eq!(admitted(&page), vec![0, 1]);
+    let failure = interval_failure(&read, &page);
+    assert_eq!(
+        failure,
+        Some(RulesScanFailure::SourceUnreadable {
+            identity: read.unreadable[0].clone(),
+        }),
+        "an unreadable record is its own failure, distinct from a hole"
+    );
+    assert!(
+        failure_leaves_interval(failure.as_ref().expect("the failure is reported")),
+        "an unreadable record is retryable and leaves the interval"
+    );
+
+    let refused = accept_page(&store, &page).await;
+    assert_eq!(
+        refused,
+        RulesAcceptOutcome::Refused("upper_not_reached"),
+        "a page that stopped in front of an unreadable record may not be accepted"
+    );
+    assert_eq!(
+        byte_image(sidecar.path()),
+        before,
+        "the refusal writes nothing"
+    );
+    assert_eq!(settled_of(&store, "s1").await, None);
+}
+
+#[tokio::test]
+async fn a_real_catalog_hole_stops_the_page_without_a_failure() {
+    // Blocks the regression where a hole inside the interval is jumped over, or where it is
+    // reported as a retryable failure the caller would keep re-offering: a hole stops the page in
+    // front of the missing position and it is not a failure.
+    let sessions = tempfile::tempdir().expect("a temporary session root");
+    let root = sessions.path();
+    store_interval_session(root, "s1", &[0, 1]);
+    write_interval_turn(root, "s1", 3);
+    write_interval_turn(root, "s1", 4);
+    write_interval_catalog(root, "s1", &[0, 1, 3, 4]);
+    let upper = point("s1", 4);
+    let sidecar = tempfile::tempdir().expect("a temporary sidecar root");
+    let store = store_at(sidecar.path());
+    freeze_store(&store, "s1", None, &upper).await;
+    let before = byte_image(sidecar.path());
+
+    let read = read_interval(root, "s1", None, 4, &interval_bounds(64));
+    assert_eq!(
+        read_indices(&read),
+        vec![0, 1],
+        "the walk stops in front of the hole instead of jumping it"
+    );
+    assert_eq!(
+        read.gap.as_ref().map(|gap| gap.turn_index),
+        Some(2),
+        "the hole is named by position"
+    );
+    assert!(read.unreadable.is_empty());
+    assert!(!read.deferred);
+
+    let page = paged_interval(&read, &provenance("s1"), None, &upper, &bounds(64))
+        .expect("the interval moves forward");
+    assert_eq!(
+        page.stopped_before_gap.as_ref().map(|gap| gap.turn_index),
+        Some(2),
+        "the page stops before the missing position"
+    );
+    assert!(!page.reached_upper);
+    assert_eq!(admitted(&page), vec![0, 1]);
+    assert_eq!(
+        interval_failure(&read, &page),
+        None,
+        "a catalog hole is not a retryable failure"
+    );
+
+    let refused = accept_page(&store, &page).await;
+    assert_eq!(refused, RulesAcceptOutcome::Refused("upper_not_reached"));
+    assert_eq!(byte_image(sidecar.path()), before, "the refusal writes nothing");
+    assert_eq!(settled_of(&store, "s1").await, None);
+}
+
+#[tokio::test]
+async fn a_reverted_tail_is_never_paged() {
+    // Blocks the regression where a staged revert is invisible to the scan: the turns at or after
+    // the boundary stay on disk for redo, so they must never be learning input, and the stop is
+    // not a retryable failure because there is nothing to retry.
+    let sessions = tempfile::tempdir().expect("a temporary session root");
+    let root = sessions.path();
+    store_interval_session(root, "s1", &(0..=5).collect::<Vec<_>>());
+    std::fs::write(
+        interval_revert_marker(root, "s1"),
+        br#"{"schemaVersion":1,"boundaryTurn":3}"#,
+    )
+    .expect("the fixture revert marker is written");
+    let upper = point("s1", 5);
+    let sidecar = tempfile::tempdir().expect("a temporary sidecar root");
+    let store = store_at(sidecar.path());
+    freeze_store(&store, "s1", None, &upper).await;
+    let before = byte_image(sidecar.path());
+
+    let read = read_interval(root, "s1", None, 5, &interval_bounds(64));
+    assert_eq!(
+        read_indices(&read),
+        vec![0, 1, 2],
+        "only the visible prefix of the Session is read"
+    );
+    assert!(read.gap.is_none());
+    assert!(read.unreadable.is_empty());
+    assert!(!read.deferred);
+
+    let page = paged_interval(&read, &provenance("s1"), None, &upper, &bounds(64))
+        .expect("the interval moves forward");
+    assert_eq!(admitted(&page), vec![0, 1, 2]);
+    assert!(
+        admitted(&page).iter().all(|index| *index < 3),
+        "a turn behind the revert boundary is never paged"
+    );
+    assert!(!page.reached_upper);
+    assert_eq!(
+        interval_failure(&read, &page),
+        None,
+        "a readable revert stop is not a retryable failure"
+    );
+
+    let refused = accept_page(&store, &page).await;
+    assert_eq!(refused, RulesAcceptOutcome::Refused("upper_not_reached"));
+    assert_eq!(byte_image(sidecar.path()), before, "the refusal writes nothing");
+    assert_eq!(settled_of(&store, "s1").await, None);
+}
+
+#[tokio::test]
+async fn a_restart_resumes_from_the_accepted_settled_position() {
+    // Blocks the regression where a restarted host re-offers what it already settled or starts
+    // over from the first stored turn: the sidecar is the durable cursor, so a new store over the
+    // same root continues strictly after the accepted position.
+    let sessions = tempfile::tempdir().expect("a temporary session root");
+    let root = sessions.path();
+    store_interval_session(root, "s1", &(0..14).collect::<Vec<_>>());
+    let sidecar = tempfile::tempdir().expect("a temporary sidecar root");
+
+    let first_upper = point("s1", 4);
+    {
+        let store = store_at(sidecar.path());
+        freeze_store(&store, "s1", None, &first_upper).await;
+        let read = read_interval(root, "s1", None, 4, &interval_bounds(64));
+        let page = paged_interval(&read, &provenance("s1"), None, &first_upper, &bounds(64))
+            .expect("the interval moves forward");
+        let accepted = accept_page(&store, &page).await;
+        assert!(
+            matches!(accepted, RulesAcceptOutcome::Applied { .. }),
+            "the first interval is accepted: {accepted:?}"
+        );
+        assert_eq!(
+            settled_of(&store, "s1").await,
+            Some(first_upper.clone()),
+            "the accepted bound is the durable position"
+        );
+    }
+
+    // A new host process opens the same root: the cursor is recovered from the record, never
+    // guessed from the Session's shape.
+    let reopened = store_at(sidecar.path());
+    assert_eq!(
+        settled_of(&reopened, "s1").await,
+        Some(first_upper.clone()),
+        "the settled cursor survives the restart"
+    );
+
+    let second_upper = point("s1", 9);
+    freeze_store(&reopened, "s1", Some(&first_upper), &second_upper).await;
+    let read = read_interval(
+        root,
+        "s1",
+        Some(&first_upper),
+        9,
+        &interval_bounds(64),
+    );
+    assert_eq!(
+        read_indices(&read),
+        (5..=9).collect::<Vec<_>>(),
+        "the resumed read starts strictly after the recovered settled position"
+    );
+    let page = paged_interval(
+        &read,
+        &provenance("s1"),
+        Some(&first_upper),
+        &second_upper,
+        &bounds(64),
+    )
+    .expect("the interval moves forward");
+    assert_eq!(admitted(&page), (5..=9).collect::<Vec<_>>());
+    let accepted = accept_page(&reopened, &page).await;
+    assert!(
+        matches!(accepted, RulesAcceptOutcome::Applied { .. }),
+        "the resumed interval is accepted: {accepted:?}"
+    );
+    assert_eq!(
+        settled_of(&reopened, "s1").await,
+        Some(second_upper),
+        "the second interval settles on its own bound"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_the_page_refuses_does_not_consume_the_learning_budget() {
+    // Blocks the regression where the reader charges its learning budget for a turn the page
+    // refuses: with one item slot, a shaped turn without provenance at 0 and a valid turn at 1
+    // leave the read deferred at turn 1 on every attempt, so the batch never reaches its upper and
+    // nothing can ever settle on that Session again.
+    let sessions = tempfile::tempdir().expect("a temporary session root");
+    let root = sessions.path();
+    store_interval_session(root, "s1", &[0, 1]);
+    write_interval_turn_as(root, "s1", &ineligible_turn("s1", 0, "prompt 0"));
+
+    let upper = point("s1", 1);
+    let read = read_interval(root, "s1", None, 1, &interval_bounds(1));
+    assert_eq!(read_indices(&read), vec![0, 1], "both stored turns are read");
+    assert!(
+        !read.deferred,
+        "a turn the page refuses consumes no learning budget, so the read is not deferred"
+    );
+
+    let page = paged_interval(&read, &provenance("s1"), None, &upper, &bounds(1))
+        .expect("the interval moves forward");
+    assert_eq!(admitted(&page), vec![1], "only the eligible turn is admitted");
+    assert!(page.reached_upper, "the page reaches the frozen bound");
+    assert!(
+        interval_failure(&read, &page).is_none(),
+        "a read that covered its bound is not a failure"
+    );
+
+    let sidecar = tempfile::tempdir().expect("a temporary sidecar root");
+    let store = store_at(sidecar.path());
+    freeze_store(&store, "s1", None, &upper).await;
+    let accepted = accept_page(&store, &page).await;
+    assert!(
+        matches!(accepted, RulesAcceptOutcome::Applied { .. }),
+        "the batch settles instead of sticking: {accepted:?}"
+    );
+    assert_eq!(
+        settled_of(&store, "s1").await,
+        Some(upper.clone()),
+        "the accepted bound is the settled position"
+    );
+
+    // The reverse: two eligible turns with one item slot still defer, and a deferred batch is not
+    // settled. The deferral is real - it is just never caused by input the page refuses.
+    let both = tempfile::tempdir().expect("a temporary session root");
+    store_interval_session(both.path(), "s1", &[0, 1]);
+    let read = read_interval(both.path(), "s1", None, 1, &interval_bounds(1));
+    assert!(read.deferred, "two eligible turns do not fit one item slot");
+    assert_eq!(read_indices(&read), vec![0]);
+    let page = paged_interval(&read, &provenance("s1"), None, &upper, &bounds(1))
+        .expect("the interval moves forward");
+    assert!(!page.reached_upper);
+    let refused = accept_page(&store, &page).await;
+    assert_eq!(
+        refused,
+        RulesAcceptOutcome::Refused("upper_not_reached"),
+        "a deferred batch may not be accepted"
+    );
+    assert_eq!(
+        settled_of(&store, "s1").await,
+        Some(upper),
+        "the earlier acceptance is untouched by the deferred batch"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_frozen_upper_is_refused() {
+    // Blocks the regression where the frozen upper is compared by position alone: a turn replaced
+    // at the same index is read as covered, so a batch generated for the old text would settle
+    // against text nobody generated for.
+    let sessions = tempfile::tempdir().expect("a temporary session root");
+    let root = sessions.path();
+    store_interval_session(root, "s1", &(0..=5).collect::<Vec<_>>());
+    let upper = point("s1", 5);
+    let sidecar = tempfile::tempdir().expect("a temporary sidecar root");
+    let store = store_at(sidecar.path());
+    freeze_store(&store, "s1", None, &upper).await;
+
+    // The upper turn is replaced in place: same position, new content, new revision.
+    write_interval_turn_as(root, "s1", &turn_at("s1", 5, "prompt 5 replaced"));
+    let before = byte_image(sidecar.path());
+    let read = read_interval(root, "s1", None, 5, &interval_bounds(64));
+    let replaced = read.turns.last().expect("the replaced turn is read");
+    assert_eq!(replaced.turn_index, 5);
+    assert_ne!(
+        turn_revision(replaced),
+        upper.revision,
+        "the replaced record carries a new revision"
+    );
+
+    assert_eq!(
+        page_batch(&read.turns, &provenance("s1"), None, &upper, &bounds(64)),
+        Err(RulesPagingRefusal::UpperReplaced),
+        "a replaced frozen upper is refused, never reported as a covered batch"
+    );
+    assert_eq!(
+        paged_interval(&read, &provenance("s1"), None, &upper, &bounds(64)).err(),
+        Some(RulesPagingRefusal::UpperReplaced),
+        "the read-to-page seam refuses a replaced upper too"
+    );
+    assert_eq!(
+        byte_image(sidecar.path()),
+        before,
+        "a refused upper writes nothing"
+    );
+    assert_eq!(
+        settled_of(&store, "s1").await,
+        None,
+        "a refused upper settles nothing"
+    );
+
+    // Control: the same fixture, with the frozen turn untouched, pages and settles normally.
+    write_interval_turn_as(root, "s1", &turn_at("s1", 5, "prompt 5"));
+    let read = read_interval(root, "s1", None, 5, &interval_bounds(64));
+    let page = paged_interval(&read, &provenance("s1"), None, &upper, &bounds(64))
+        .expect("the unchanged bound pages");
+    assert!(page.reached_upper);
+    let accepted = accept_page(&store, &page).await;
+    assert!(
+        matches!(accepted, RulesAcceptOutcome::Applied { .. }),
+        "the unchanged bound still settles: {accepted:?}"
+    );
+    assert_eq!(settled_of(&store, "s1").await, Some(upper));
+}
+
+#[tokio::test]
+async fn an_ineligible_run_cannot_read_forever() {
+    // Blocks the regression where a Session of turns the page refuses is decoded without end: the
+    // read's own IO ceiling stops the walk explicitly, the batch is a deferral that leaves the
+    // interval pending, and nothing is settled or skipped.
+    let sessions = tempfile::tempdir().expect("a temporary session root");
+    let root = sessions.path();
+    store_interval_session(root, "s1", &(0..=7).collect::<Vec<_>>());
+    for index in 0..=7 {
+        write_interval_turn_as(
+            root,
+            "s1",
+            &ineligible_turn("s1", index, &format!("prompt {index}")),
+        );
+    }
+    let upper = point("s1", 7);
+    let read_bounds = SessionIntervalBounds {
+        max_items: 64,
+        max_total_bytes: 64 * 1024,
+        max_item_bytes: 4 * 1024,
+        max_raw_turns: 3,
+    };
+
+    let read = read_interval(root, "s1", None, 7, &read_bounds);
+    assert!(read.raw_limit_reached, "the IO ceiling stopped the walk");
+    assert!(
+        !read.deferred,
+        "the learning budget was never touched: no turn of the run is learning material"
+    );
+    assert_eq!(
+        read.turns.len(),
+        3,
+        "the read stops exactly at its own IO ceiling"
+    );
+    assert!(read.gap.is_none() && read.unreadable.is_empty());
+
+    let page = paged_interval(&read, &provenance("s1"), None, &upper, &bounds(64))
+        .expect("the interval moves forward");
+    assert!(
+        !page.reached_upper,
+        "a read stopped by its own ceiling covers nothing"
+    );
+    assert!(admitted(&page).is_empty(), "nothing in the run is admitted");
+    assert_eq!(
+        page.stopped_before_gap.as_ref().map(|gap| gap.turn_index),
+        Some(3),
+        "the position the ceiling stopped in front of is named"
+    );
+    assert_eq!(
+        interval_failure(&read, &page),
+        Some(RulesScanFailure::BudgetDeferred),
+        "an IO ceiling is a deferral, so the interval stays pending"
+    );
+    assert!(
+        failure_leaves_interval(&RulesScanFailure::BudgetDeferred),
+        "a deferred interval is offered again"
+    );
+
+    let sidecar = tempfile::tempdir().expect("a temporary sidecar root");
+    let store = store_at(sidecar.path());
+    freeze_store(&store, "s1", None, &upper).await;
+    let before = byte_image(sidecar.path());
+    let refused = accept_page(&store, &page).await;
+    assert_eq!(
+        refused,
+        RulesAcceptOutcome::Refused("upper_not_reached"),
+        "a batch the ceiling stopped may not be accepted"
+    );
+    assert_eq!(
+        byte_image(sidecar.path()),
+        before,
+        "the refusal writes nothing"
+    );
+    assert_eq!(
+        settled_of(&store, "s1").await,
+        None,
+        "an ineligible run settles nothing"
     );
 }

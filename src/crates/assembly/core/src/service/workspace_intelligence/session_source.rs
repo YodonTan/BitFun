@@ -89,6 +89,42 @@
 //! an existing Session's `metadata.json` or `turn-catalog.json`, and a write made by another
 //! process, are both invisible to a `stat` of the root and of the index.
 //!
+//! # Reading one Session interval, in catalog order
+//!
+//! [`read_session_interval`] is the read a rules pass performs for one Session. It answers the
+//! interval between two cursors - the position after the settled cursor, up to and including the
+//! frozen upper bound - in the catalog's own order: ascending `storage_turn_index`. The order is
+//! never a timestamp and never a "latest N" tail, and no window of this module bounds how much of
+//! a Session is reachable: a long Session is read interval by interval, so its older instructions
+//! stay learnable and a bounded batch is bounded by the interval, not by the history.
+//!
+//! Five things stop the walk, and each of them is a distinct answer:
+//!
+//! - the upper bound was covered;
+//! - a position inside the interval has no catalog entry: the read stops in front of it and names
+//!   that position in [`SessionIntervalRead::gap`], so a hole is never jumped;
+//! - the first catalog entry whose turn record cannot be read, decoded or attributed to this
+//!   Session: it is named in [`SessionIntervalRead::unreadable`] and the walk stops there, because
+//!   nothing after a position this read could not prove may be returned as if it had been read;
+//! - the caller's learning budget cannot take the next item the eligibility projection admits: the
+//!   read stops, reports [`SessionIntervalRead::deferred`], and the caller must not treat the
+//!   missing tail as a hole;
+//! - this read's own IO ceiling ([`SessionIntervalBounds::max_raw_turns`]) is reached: the read
+//!   stops, reports [`SessionIntervalRead::raw_limit_reached`], and the caller must not settle the
+//!   part it got either.
+//!
+//! The learning budget is charged by [`project_turn`], the same decision the page makes, so a turn
+//! the page would refuse never consumes a slot here. The IO ceiling is the one bound that is not
+//! about learning material: it only stops a read from decoding a Session of refused turns without
+//! end, and reaching it is an explicit deferral rather than a silent stop.
+//!
+//! A staged revert still hides turns: positions at or after the marker's boundary are not read at
+//! all, so a redo-only turn is never learned. A Session this read cannot attribute - a linked
+//! entry, an absent, unreadable or mismatched `metadata.json` or turn catalog, a revert marker
+//! this build cannot read, or provenance facts that belong to another Session - is refused whole as
+//! [`SourceReadError::SessionUnattributable`] instead of being guessed at. The read is pure: it
+//! writes nothing, creates nothing, repairs nothing and keeps no state of its own.
+//!
 //! # Calling
 //!
 //! Every read here is synchronous, bounded and lock-free. A future asynchronous host caller must
@@ -99,12 +135,17 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use openbitfun_services_core::session::types::{
-    DialogTurnData, SessionTurnCatalog, StoredSessionMetadataFile,
+    DialogTurnData, SessionTurnCatalog, SessionTurnCatalogEntry, StoredSessionMetadataFile,
 };
 use openbitfun_services_core::session::SessionStorageLayout;
+use openbitfun_services_core::workspace_intelligence_rules_sidecar::{
+    RulesCursorPoint, RulesItemIdentity,
+};
 use sha2::{Digest, Sha256};
 
 use super::cursor::{OfferedStep, ReplayCapability, ResumeEvidence, SourceMarker};
+use super::rules_contract::{RulesLearningBounds, RulesSessionProvenance};
+use super::rules_input::project_turn;
 
 /// Largest number of Session entries one observation considers.
 ///
@@ -269,8 +310,9 @@ impl SessionSnapshotObservation {
 
 /// Why a Session root could not be observed at all.
 ///
-/// A single invalid Session entry is never one of these; only the root itself can fail this
-/// way. Neither variant carries a path or any user content.
+/// A single invalid Session entry is never one of these in an observation, and neither is an
+/// unreadable turn: only the root itself or the one Session a caller named can fail this way.
+/// No variant carries a path or any user content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceReadError {
     /// The root exists but is not a directory this module may enumerate: a plain file, a
@@ -278,6 +320,15 @@ pub(crate) enum SourceReadError {
     RootNotDirectory,
     /// The root exists and is a directory, but it could not be enumerated.
     RootUnreadable,
+    /// The one Session a caller named could not be attributed to a readable Session directory:
+    /// its entry is a link, its `metadata.json` or `turn-catalog.json` is absent, unreadable or
+    /// names another session, or its staged-revert marker is one this build cannot read.
+    ///
+    /// No turn of that Session may be read, and the caller must not read it as an empty Session:
+    /// the reason is deliberately one code, because the caller's answer - refuse this Session and
+    /// report it - is the same for every one of them, while the per-entry reasons stay with the
+    /// listing [`read_session_scope_facts`] performs.
+    SessionUnattributable,
 }
 
 impl SourceReadError {
@@ -286,6 +337,7 @@ impl SourceReadError {
         match self {
             Self::RootNotDirectory => "root_not_directory",
             Self::RootUnreadable => "root_unreadable",
+            Self::SessionUnattributable => "session_unattributable",
         }
     }
 }
@@ -844,14 +896,6 @@ fn hex_digest(bytes: &[u8]) -> String {
     hex
 }
 
-/// Largest number of turns one Session contributes to the rules input.
-///
-/// Only the newest turns are useful: a rules generation takes the user's most recent
-/// instructions, and a Session with a long history must not turn one pass into a full
-/// transcript read. The bound is a reviewed starting value, not a measurement, and the
-/// calibration of it belongs to a later owner.
-pub(crate) const MAX_RULES_TURNS_PER_SESSION: usize = 8;
-
 /// File name of the owner's per-Session staged-revert marker.
 ///
 /// The owner builds this path itself in `agentic/persistence/manager.rs`
@@ -916,11 +960,418 @@ fn read_revert_boundary(layout: &SessionStorageLayout, session_id: &str) -> Sess
     }
 }
 
+/// The Session facts one attributable Session directory proves.
+///
+/// Reading them once is what lets the listing and the interval read share exactly one attribution
+/// rule: both require the metadata document and the turn catalog to name the Session the caller
+/// asked for, both refuse a linked entry without following it, and both refuse a Session whose
+/// revert marker this build cannot read.
+struct SessionAttribution {
+    /// The workspace this Session was written for, copied from its persisted metadata.
+    workspace_id: Option<String>,
+    /// The project workspace that owns this Session's storage, when the metadata records it.
+    project_workspace_id: Option<String>,
+    /// Persisted Session kind.
+    session_kind: openbitfun_core_types::SessionKind,
+    /// Whether the Session was delegated by another Session.
+    has_parent_relationship: bool,
+    /// Boundary of the staged revert marker, when the Session carries a readable one.
+    revert_boundary: Option<usize>,
+    /// The Session's own turn catalog, as persisted.
+    catalog: SessionTurnCatalog,
+}
+
+/// Reads and attributes one Session directory, or answers `None` when it is not attributable.
+///
+/// The checks run in a fixed order:
+///
+/// 1. the identifier has to be a usable session id;
+/// 2. the entry itself is inspected before anything inside it is opened: a link, junction or
+///    reparse point at the Session path is never followed, so no file behind it is read even
+///    though every path below would resolve through it, and an entry that is not a directory is
+///    not a Session;
+/// 3. `metadata.json` has to be readable inside the documented bound and has to name the entry
+///    it was read from;
+/// 4. the revert marker has to be absent or readable: an unreadable one makes the visible turn
+///    set unknowable, so the Session is refused whole instead of being read as if it had never
+///    been reverted;
+/// 5. `turn-catalog.json` has to be readable inside the documented bound and has to name the same
+///    Session. A mismatch is refused instead of being resolved in favor of either side.
+fn attribute_session(
+    layout: &SessionStorageLayout,
+    session_id: &str,
+) -> Option<SessionAttribution> {
+    if openbitfun_core_types::validate_session_id(session_id).is_err() {
+        return None;
+    }
+    match std::fs::symlink_metadata(layout.session_dir(session_id)) {
+        Ok(metadata) if entry_is_linked(&metadata) => return None,
+        Ok(metadata) if !metadata.is_dir() => return None,
+        Ok(_) => {}
+        Err(_) => return None,
+    }
+    let metadata_bytes = match read_capped(&layout.metadata_path(session_id), MAX_FILE_BYTES) {
+        FileRead::Bytes(bytes) => bytes,
+        _ => return None,
+    };
+    let stored: StoredSessionMetadataFile = serde_json::from_slice(&metadata_bytes).ok()?;
+    if stored.metadata.session_id != session_id {
+        return None;
+    }
+    let revert_boundary = match read_revert_boundary(layout, session_id) {
+        SessionRevertMarker::Absent => None,
+        SessionRevertMarker::Boundary(boundary) => Some(boundary),
+        SessionRevertMarker::Unreadable => return None,
+    };
+    let catalog_bytes = match read_capped(&layout.turn_catalog_path(session_id), MAX_FILE_BYTES) {
+        FileRead::Bytes(bytes) => bytes,
+        _ => return None,
+    };
+    let catalog: SessionTurnCatalog = serde_json::from_slice(&catalog_bytes).ok()?;
+    if catalog.session_id != session_id {
+        return None;
+    }
+    Some(SessionAttribution {
+        workspace_id: stored.metadata.workspace_id.clone(),
+        project_workspace_id: stored.metadata.project_workspace_id.clone(),
+        session_kind: stored.metadata.session_kind,
+        has_parent_relationship: stored.metadata.relationship.is_some(),
+        revert_boundary,
+        catalog,
+    })
+}
+
+/// Upper limits one Session interval read is bounded by.
+///
+/// The caller supplies all four; nothing here clamps, repairs or widens a bound, and a bound of
+/// zero admits nothing rather than meaning "unbounded". There is no default and no "latest N"
+/// fallback: how much input one batch may carry is the caller's decision, and the interval read
+/// only reports whether its bound was the reason it stopped.
+///
+/// The first three are the eligibility projection's own learning bounds and are handed to
+/// [`project_turn`] unchanged, so this read and the page over it charge the learning budget with
+/// one decision instead of two. The fourth is this read's own IO ceiling and is deliberately not
+/// part of the learning budget: a run of turns the projection refuses consumes no learning budget,
+/// so without an IO ceiling a read could walk a whole Session looking for material that is not
+/// there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionIntervalBounds {
+    /// Maximum number of admitted items one read may return.
+    pub(crate) max_items: usize,
+    /// Maximum sum of the admitted items' own text bytes.
+    pub(crate) max_total_bytes: usize,
+    /// Maximum text length of one turn the projection will still admit.
+    ///
+    /// A longer turn is excluded whole by the projection, exactly as the page excludes it: this
+    /// read still returns it like any other turn, it just does not consume learning budget.
+    pub(crate) max_item_bytes: usize,
+    /// Maximum number of stored turn records one read may decode, admitted or not.
+    ///
+    /// This is the read's own IO ceiling: it bounds how many records a walk over a Session of
+    /// refused turns may touch. Reaching it is an explicit deferral
+    /// ([`SessionIntervalRead::raw_limit_reached`]), never a silent stop and never a hole.
+    pub(crate) max_raw_turns: usize,
+}
+
+impl SessionIntervalBounds {
+    /// The eligibility projection's own view of the three learning limits.
+    fn learning(&self) -> RulesLearningBounds {
+        RulesLearningBounds {
+            max_items: self.max_items,
+            max_total_bytes: self.max_total_bytes,
+            max_item_bytes: self.max_item_bytes,
+        }
+    }
+}
+
+/// What one interval read answered.
+///
+/// Every field is a reason the read is not the whole interval: [`Self::turns`] is what it read in
+/// catalog order, [`Self::gap`] is the first position the catalog does not list,
+/// [`Self::unreadable`] names the record that stopped the read because it could not be proved,
+/// [`Self::deferred`] says the learning budget stopped it, and [`Self::raw_limit_reached`] says
+/// this read's own IO ceiling stopped it. Without one of these a caller must not page the interval.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionIntervalRead {
+    /// The readable turns of the interval, in ascending catalog order.
+    pub(crate) turns: Vec<DialogTurnData>,
+    /// The identity of the first selected turn whose record could not be read, decoded or
+    /// attributed to this Session, when the walk stopped there.
+    ///
+    /// At most one entry, because the walk stops at the first one: returning more would mean
+    /// walking past a position whose record was never proved, which is exactly the jump this
+    /// read refuses. The list is the contract - every unreadable position this read observed -
+    /// not a promise of a count.
+    pub(crate) unreadable: Vec<RulesItemIdentity>,
+    /// The identity of the first selected position the catalog does not list.
+    ///
+    /// Only the position is known, so the turn id, the message id and the revision stay empty
+    /// rather than being taken from a neighbour. The caller stops in front of it and never jumps
+    /// it.
+    pub(crate) gap: Option<RulesItemIdentity>,
+    /// Whether the caller's learning budget stopped the read before its upper bound.
+    ///
+    /// An explicit budget defer, never a silent truncation: the missing tail is neither a hole
+    /// nor an unreadable record, so a caller that cannot take the whole interval must not read
+    /// the part it got as if it were the interval, and must not settle it.
+    pub(crate) deferred: bool,
+    /// Whether this read's own IO ceiling stopped the walk before its upper bound.
+    ///
+    /// [`SessionIntervalBounds::max_raw_turns`] bounds how many records the walk decodes, admitted
+    /// or not, so a run of turns the projection refuses cannot be walked without end. Like
+    /// [`Self::deferred`] it is an explicit deferral: it is not a hole, it does not cover the
+    /// upper bound, and the caller must not settle the part it got.
+    pub(crate) raw_limit_reached: bool,
+}
+
+/// Reads the bounded interval between two cursors of one Session, in catalog order.
+///
+/// The interval is exclusive at the settled position and inclusive at the frozen upper bound, and
+/// both are positions in the catalog's own `storage_turn_index` order - never a timestamp. A
+/// settled position continues at the next position, because the settled turn itself is already
+/// accepted; a Session with no settled position starts at its first stored turn, because there is
+/// no earlier record to be contiguous with. That is the same rule the pager's own walk applies,
+/// which is what keeps this read and the page over it naming one range.
+///
+/// The learning budget is charged by [`project_turn`], the very decision the page makes, and not by
+/// a shape predicate of this module: only an admitted item consumes an item slot and its
+/// `raw_bytes`, a turn excluded whole for its length consumes nothing, and every other refusal of
+/// the projection consumes nothing either. A read that charged its own predicate instead would
+/// spend its whole budget on turns the page never admits, defer at the next eligible turn, and then
+/// repeat the identical read forever, so the batch could never reach its upper bound.
+///
+/// The walk stops at the first of these, and each is reported as its own field of
+/// [`SessionIntervalRead`]: the upper bound was covered; a position has no catalog entry; a record
+/// could not be read or attributed; the learning budget cannot take the next admitted item; or this
+/// read's own IO ceiling was reached. The last two are deferrals - the interval stays pending and
+/// must not be settled - while a hole and an unreadable record each stop the walk in front of a
+/// position the caller has to answer for. Positions at or after a readable revert boundary are not
+/// read at all, so a redo-only turn is never learning input; that stop is not a hole and not a
+/// deferral, because the record may be right there and the caller has nothing to retry.
+///
+/// `session` describes the same Session the caller asks for, and the eligibility projection is the
+/// only thing it is used for: a Session this read cannot attribute to that description is refused
+/// whole instead of being projected under facts that belong to another Session or workspace.
+///
+/// Every file is read through the same capped, link-refusing reader as the rest of this module,
+/// so a linked, oversize or unreadable file is a refusal that names its identity instead of a
+/// panic or a silent skip. Nothing is created, repaired, marked or written, and no cursor, cache
+/// or marker of any kind is kept here: the caller owns the cursor, the sidecar and the decision.
+pub(crate) fn read_session_interval(
+    sessions_root: &Path,
+    session_id: &str,
+    session: &RulesSessionProvenance,
+    settled: Option<&RulesCursorPoint>,
+    upper: &RulesCursorPoint,
+    bounds: &SessionIntervalBounds,
+) -> Result<SessionIntervalRead, SourceReadError> {
+    let root_metadata = match std::fs::symlink_metadata(sessions_root) {
+        Ok(metadata) => metadata,
+        // A root that does not exist has no Session to read, exactly as it has no Session to
+        // observe; nothing is created here.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SessionIntervalRead::default())
+        }
+        Err(_) => return Err(SourceReadError::RootUnreadable),
+    };
+    if !root_metadata.is_dir() || entry_is_linked(&root_metadata) {
+        return Err(SourceReadError::RootNotDirectory);
+    }
+    let layout = SessionStorageLayout::new(sessions_root);
+    if session.session_id != session_id {
+        // The caller attributed the read to another Session than the facts it projected under; a
+        // projection with the wrong workspace or scope would decide eligibility for input that is
+        // not this Session's, so the read is refused instead.
+        return Err(SourceReadError::SessionUnattributable);
+    }
+    let attribution = attribute_session(&layout, session_id)
+        .ok_or(SourceReadError::SessionUnattributable)?;
+
+    let mut entries = attribution.catalog.entries;
+    // The catalog position is the only order this read may use. The owner writes the entries
+    // already ordered; sorting again is what makes this read independent of which writer's
+    // projection it read, and a stable sort keeps the first record of one position first.
+    entries.sort_by_key(|entry| entry.storage_turn_index);
+    let Some(mut position) = start_interval_position(settled, &entries) else {
+        // The Session stores no turn at all: there is nothing to be contiguous with, so this is
+        // an empty read and not a hole. A settled point in such a Session is the caller's own
+        // rebase fact, which it proves with the cursor codec, not a gap here.
+        return Ok(SessionIntervalRead::default());
+    };
+
+    let mut read = SessionIntervalRead::default();
+    let mut cursor = 0usize;
+    let learning = bounds.learning();
+    let mut items = 0usize;
+    let mut total_bytes = 0usize;
+    while position <= upper.turn_index {
+        if attribution
+            .revert_boundary
+            .is_some_and(|boundary| position >= boundary)
+        {
+            // A staged revert hides this position and every one after it. The turn files stay on
+            // disk so redo can restore them, so this is a stop and not a hole: the caller has no
+            // record to retry and must not read this position as unreadable input either.
+            break;
+        }
+        let Some(entry) = entry_at_position(&entries, &mut cursor, position) else {
+            read.gap = Some(position_identity(session_id, position));
+            break;
+        };
+        let turn = match read_interval_turn(
+            &layout,
+            session_id,
+            entry,
+            attribution.revert_boundary,
+        ) {
+            Ok(turn) => turn,
+            Err(identity) => {
+                read.unreadable.push(identity);
+                break;
+            }
+        };
+        if read.turns.len() + 1 > bounds.max_raw_turns {
+            // This read's own IO ceiling, not the learning budget: a run of turns the projection
+            // refuses would otherwise be decoded without end. An explicit deferral, never a hole.
+            read.raw_limit_reached = true;
+            break;
+        }
+        match project_turn(&turn, session, &learning) {
+            Ok(item) => {
+                if items + 1 > bounds.max_items
+                    || total_bytes.saturating_add(item.raw_bytes) > bounds.max_total_bytes
+                {
+                    read.deferred = true;
+                    break;
+                }
+                items += 1;
+                total_bytes += item.raw_bytes;
+            }
+            // An overlong turn is excluded whole by the projection and every other refusal is a
+            // deterministic fact of the turn's own record. Neither is learning material and neither
+            // consumes the learning budget, so the walk returns both and continues past them, just
+            // as the page does.
+            Err(_) => {}
+        }
+        read.turns.push(turn);
+        position = match position.checked_add(1) {
+            Some(next) => next,
+            // The largest position this platform can address is the last one the inclusive bound
+            // can name, so reaching it means the walk is done.
+            None => break,
+        };
+    }
+    Ok(read)
+}
+
+/// The first position one interval read may select, or `None` when there is none.
+fn start_interval_position(
+    settled: Option<&RulesCursorPoint>,
+    entries: &[SessionTurnCatalogEntry],
+) -> Option<usize> {
+    match settled {
+        Some(point) => point.turn_index.checked_add(1),
+        None => entries.first().map(|entry| entry.storage_turn_index),
+    }
+}
+
+/// The catalog entry at one position, advancing one walk's cursor over the sorted entries.
+///
+/// A second entry at a position the walk already consumed is not read: the first record of a
+/// position is the one that position means, which is the same rule the pager applies. Reading
+/// both would return two turns for one index.
+fn entry_at_position<'a>(
+    entries: &'a [SessionTurnCatalogEntry],
+    cursor: &mut usize,
+    position: usize,
+) -> Option<&'a SessionTurnCatalogEntry> {
+    while let Some(entry) = entries.get(*cursor) {
+        if entry.storage_turn_index >= position {
+            break;
+        }
+        *cursor += 1;
+    }
+    entries
+        .get(*cursor)
+        .filter(|entry| entry.storage_turn_index == position)
+}
+
+/// Reads one selected turn, or answers the identity it must be reported under.
+///
+/// The file is read through the capped, link-refusing reader, so a missing, linked, oversize or
+/// unreadable file is a refusal rather than a panic or a partial read. The decoded record then
+/// has to name this Session and to carry the position its catalog entry names: a record that was
+/// moved, replaced or written under another index is refused instead of being admitted under the
+/// position that selected it. The revert boundary is checked on the record's own index as well as
+/// on the catalog position, so the rule that decides visibility is stated on the record itself.
+fn read_interval_turn(
+    layout: &SessionStorageLayout,
+    session_id: &str,
+    entry: &SessionTurnCatalogEntry,
+    revert_boundary: Option<usize>,
+) -> Result<DialogTurnData, RulesItemIdentity> {
+    let position = entry.storage_turn_index;
+    let refuse = || unreadable_identity(session_id, position, entry.turn_id.as_deref());
+    let bytes = match read_capped(&layout.turn_path(session_id, position), MAX_FILE_BYTES) {
+        FileRead::Bytes(bytes) => bytes,
+        _ => return Err(refuse()),
+    };
+    let turn = match serde_json::from_slice::<DialogTurnData>(&bytes) {
+        Ok(turn) => turn,
+        Err(_) => return Err(refuse()),
+    };
+    if turn.session_id != session_id {
+        return Err(refuse());
+    }
+    if turn.turn_index != position {
+        return Err(refuse());
+    }
+    if revert_boundary.is_some_and(|boundary| turn.turn_index >= boundary) {
+        return Err(refuse());
+    }
+    Ok(turn)
+}
+
+/// The identity of a position the catalog does not list.
+///
+/// Only the position is known: a missing turn carries no turn id, no message id and no revision,
+/// so those stay empty rather than being invented from a neighbour.
+fn position_identity(session_id: &str, turn_index: usize) -> RulesItemIdentity {
+    RulesItemIdentity {
+        session_id: session_id.to_owned(),
+        turn_index,
+        turn_id: String::new(),
+        message_id: String::new(),
+        revision: String::new(),
+    }
+}
+
+/// The identity of one selected turn whose persisted record could not be proved.
+///
+/// Only what the catalog states is filled in: the position and the catalog's own turn id. The
+/// message id and the authoritative revision live in the record that could not be read, so they
+/// stay empty instead of being guessed, and the caller can therefore tell this identity from one
+/// derived from a record it did read.
+fn unreadable_identity(
+    session_id: &str,
+    turn_index: usize,
+    turn_id: Option<&str>,
+) -> RulesItemIdentity {
+    RulesItemIdentity {
+        session_id: session_id.to_owned(),
+        turn_index,
+        turn_id: turn_id.unwrap_or_default().to_owned(),
+        message_id: String::new(),
+        revision: String::new(),
+    }
+}
+
 /// One Session of a workspace's own Session storage, with the facts the rules input needs.
 ///
-/// Nothing here is derived from a path, a name or a URI of the Session: the kind and the
-/// parent fact are the persisted metadata's own, and the turns are the persisted files the
-/// catalog names.
+/// Nothing here is derived from a path, a name or a URI of the Session: the kind and the parent
+/// fact are the persisted metadata's own. This listing carries no turn at all: the turns of one
+/// Session are read interval by interval through [`read_session_interval`], in the order the
+/// Session's own turn catalog states, and never from a timestamp or a "newest N" window.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionScopeSession {
     /// The Session identifier, copied verbatim from the set authority.
@@ -942,12 +1393,17 @@ pub(crate) struct SessionScopeSession {
     pub(crate) session_kind: openbitfun_core_types::SessionKind,
     /// Whether the Session was delegated by another Session.
     pub(crate) has_parent_relationship: bool,
-    /// The newest persisted turns of this Session, newest first and bounded by
-    /// [`MAX_RULES_TURNS_PER_SESSION`].
-    pub(crate) newest_turns: Vec<DialogTurnData>,
 }
 
-/// One bounded read of a workspace's own Session storage for the rules input.
+/// One read of the attributable Sessions of a workspace's own Session storage.
+///
+/// The listing is the set and attribution half of the rules input: it says which Sessions exist,
+/// which workspace and kind each of them persisted, and which entries it could not attribute at
+/// all. It reads no turn body, so nothing here is bounded by how long a Session is.
+///
+/// [`Self::sessions`] is ordered by Session identifier, so two reads of one root agree. The order
+/// of the turns *inside* one Session is not this listing's business and is not a time order: it
+/// is the order the Session's own turn catalog states, which [`read_session_interval`] applies.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionScopeFacts {
     /// Sessions this read could attribute, ordered by Session identifier.
@@ -958,18 +1414,18 @@ pub(crate) struct SessionScopeFacts {
     pub(crate) invalid_sessions: usize,
 }
 
-/// Reads the newest turns of every attributable Session of one Session storage root.
+/// Lists the attributable Sessions of one Session storage root, reading no turn body.
 ///
-/// The rules input needs the user's most recent text of each Session, so this read reuses
-/// the snapshot source's own rules instead of a second filesystem implementation: the
-/// index is the set authority, every file is read through the capped reader, a linked entry
-/// is never followed, no documented bound is exceeded, and nothing is created, repaired or
-/// written. It stops after [`MAX_RULES_TURNS_PER_SESSION`] turns of each Session, newest
-/// first.
+/// The rules input needs the set of a workspace's own Sessions and their own persisted scope
+/// facts, so this read reuses the snapshot source's own rules instead of a second filesystem
+/// implementation: the index is the set authority, every file is read through the capped reader,
+/// a linked entry is never followed, no documented bound is exceeded, and nothing is created,
+/// repaired or written. The turn order inside a Session is not decided here; it comes from that
+/// Session's catalog and is applied by [`read_session_interval`].
 ///
 /// A root that does not exist is an empty read, exactly as it is an empty observation
 /// there. An index this read cannot trust yields no Session at all rather than falling back
-/// to a directory enumeration: the turns of a directory it cannot attribute must not become
+/// to a directory enumeration: the Sessions of a directory it cannot attribute must not become
 /// the learning input of the workspace that asked.
 pub(crate) fn read_session_scope_facts(
     sessions_root: &Path,
@@ -1020,88 +1476,24 @@ pub(crate) fn read_session_scope_facts(
     })
 }
 
-/// Reads one Session's metadata and its newest bounded turns, or `None` when it is not
-/// attributable.
+/// Reads one Session's own scope facts, or `None` when it is not attributable.
 ///
-/// The metadata document has to name the entry it was read from, and the turn catalog has
-/// to name the same Session: a mismatch is refused whole instead of being resolved in favor
-/// of either side. A turn whose own `session_id` disagrees is dropped, and a turn file that
-/// cannot be read inside the bound is skipped, so one damaged turn never removes the whole
-/// Session.
-///
-/// A staged revert is the one exception to "one damaged file never removes the Session": its
-/// marker decides which turns a user can still see, so a marker this build cannot read makes
-/// the visible set unknowable, and the Session is refused whole instead of being read as if it
-/// had never been reverted.
+/// The whole attribution rule lives in [`attribute_session`], which this shares with
+/// [`read_session_interval`], so a Session listed here is exactly a Session the interval read can
+/// then walk. No turn body is read: this is the Session listing, and how long a Session is must
+/// not change what the listing states about it. The turns of one Session come from
+/// [`read_session_interval`], in that Session's catalog order.
 fn read_scope_session(
     layout: &SessionStorageLayout,
     session_id: &str,
 ) -> Option<SessionScopeSession> {
-    if openbitfun_core_types::validate_session_id(session_id).is_err() {
-        return None;
-    }
-    let metadata_bytes = match read_capped(&layout.metadata_path(session_id), MAX_FILE_BYTES) {
-        FileRead::Bytes(bytes) => bytes,
-        _ => return None,
-    };
-    let stored: StoredSessionMetadataFile = serde_json::from_slice(&metadata_bytes).ok()?;
-    if stored.metadata.session_id != session_id {
-        return None;
-    }
-    let revert_boundary = match read_revert_boundary(layout, session_id) {
-        SessionRevertMarker::Absent => None,
-        SessionRevertMarker::Boundary(boundary) => Some(boundary),
-        // A marker this build cannot read makes the visible set unknowable, so the Session is
-        // refused whole instead of being read as if it had never been reverted.
-        SessionRevertMarker::Unreadable => return None,
-    };
-    let catalog_bytes = match read_capped(&layout.turn_catalog_path(session_id), MAX_FILE_BYTES) {
-        FileRead::Bytes(bytes) => bytes,
-        _ => return None,
-    };
-    let catalog: SessionTurnCatalog = serde_json::from_slice(&catalog_bytes).ok()?;
-    if catalog.session_id != session_id {
-        return None;
-    }
-
-    let mut entries = catalog.entries;
-    if let Some(boundary) = revert_boundary {
-        // The turn files of a staged revert stay on disk so redo can restore them; the owner's
-        // visible-turn projection keeps only `turn_index < boundary_turn`. Dropping them before
-        // the count bound keeps that bound about turns a user can still see, and it avoids
-        // reading bytes this pass would discard.
-        entries.retain(|entry| entry.storage_turn_index < boundary);
-    }
-    entries.sort_by(|left, right| right.storage_turn_index.cmp(&left.storage_turn_index));
-    entries.truncate(MAX_RULES_TURNS_PER_SESSION);
-    let mut newest_turns = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let turn_path = layout.turn_path(session_id, entry.storage_turn_index);
-        let bytes = match read_capped(&turn_path, MAX_FILE_BYTES) {
-            FileRead::Bytes(bytes) => bytes,
-            _ => continue,
-        };
-        let Some(turn) = serde_json::from_slice::<DialogTurnData>(&bytes).ok() else {
-            continue;
-        };
-        if turn.session_id != session_id {
-            continue;
-        }
-        if revert_boundary.is_some_and(|boundary| turn.turn_index >= boundary) {
-            // The catalog entry and the turn's own index disagree; the owner compares the
-            // turn's own index, so that is the authority here too.
-            continue;
-        }
-        newest_turns.push(turn);
-    }
-
+    let attribution = attribute_session(layout, session_id)?;
     Some(SessionScopeSession {
         session_id: session_id.to_owned(),
-        workspace_id: stored.metadata.workspace_id.clone(),
-        project_workspace_id: stored.metadata.project_workspace_id.clone(),
-        session_kind: stored.metadata.session_kind,
-        has_parent_relationship: stored.metadata.relationship.is_some(),
-        newest_turns,
+        workspace_id: attribution.workspace_id,
+        project_workspace_id: attribution.project_workspace_id,
+        session_kind: attribution.session_kind,
+        has_parent_relationship: attribution.has_parent_relationship,
     })
 }
 
@@ -1169,11 +1561,16 @@ mod tests {
 
     use std::path::PathBuf;
 
+    use openbitfun_core_types::SessionKind;
     use openbitfun_services_core::session::types::SessionMetadata;
     use openbitfun_services_core::session::SessionMetadataStore;
 
     use crate::service::workspace_intelligence::cursor::{
         decide_step, GapReason, ReplayCapability, ResumeEvidence, StepDecision,
+    };
+    use crate::service::workspace_intelligence::rules_contract::RulesSessionProvenance;
+    use crate::service::workspace_intelligence::rules_cursor::{
+        freeze_upper_bound, page_batch, turn_point, RulesCursorBounds,
     };
 
     /// One `metadata.json` document the owner type can read back.
@@ -2111,11 +2508,23 @@ mod tests {
     }
 
     /// One persisted user turn of a scope-read fixture.
+    ///
+    /// The record carries the same user-submission provenance the pager's own fixtures use, so
+    /// one fixture turn is both readable by this module and eligible for the pager's projection:
+    /// the cross-module cases compare the two over the very same stored files.
     fn scope_turn(session_id: &str, index: usize) -> DialogTurnData {
+        use openbitfun_core_types::user_message_provenance::{
+            UserMessageProvenance, UserMessageSubmissionKind,
+            CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION, USER_MESSAGE_PROVENANCE_METADATA_KEY,
+        };
         use openbitfun_services_core::session::types::{
             DialogTurnKind, TurnStatus, UserMessageData,
         };
 
+        let provenance = UserMessageProvenance {
+            schema_version: CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+            kind: UserMessageSubmissionKind::DesktopUi,
+        };
         DialogTurnData {
             published_figures: Default::default(),
             turn_id: format!("{session_id}-turn-{index}"),
@@ -2128,7 +2537,9 @@ mod tests {
                 id: format!("{session_id}-message-{index}"),
                 content: format!("prompt {index}"),
                 timestamp: index as u64,
-                metadata: None,
+                metadata: Some(serde_json::json!({
+                    USER_MESSAGE_PROVENANCE_METADATA_KEY: provenance.encode(),
+                })),
             },
             model_rounds: Vec::new(),
             start_time: index as u64,
@@ -2145,8 +2556,8 @@ mod tests {
         }
     }
 
-    /// Writes the turn-catalog document that names these absolute turn indices.
-    fn write_turn_catalog(root: &Path, session_id: &str, indices: &[usize]) {
+    /// The turn-catalog document that names these absolute turn indices for this Session.
+    fn turn_catalog_document(session_id: &str, indices: &[usize]) -> Vec<u8> {
         use openbitfun_services_core::session::types::{
             SessionTurnCatalog, SessionTurnCatalogEntry,
         };
@@ -2172,9 +2583,14 @@ mod tests {
                 )
                 .collect(),
         };
+        serde_json::to_vec(&catalog).expect("the fixture turn catalog serializes")
+    }
+
+    /// Writes the turn-catalog document that names these absolute turn indices.
+    fn write_turn_catalog(root: &Path, session_id: &str, indices: &[usize]) {
         std::fs::write(
             root.join(session_id).join("turn-catalog.json"),
-            serde_json::to_vec(&catalog).expect("the fixture turn catalog serializes"),
+            turn_catalog_document(session_id, indices),
         )
         .expect("write the fixture turn catalog");
     }
@@ -2201,54 +2617,221 @@ mod tests {
         root.join(session_id).join(SESSION_REVERT_FILE_NAME)
     }
 
-    /// The persisted turn indices one scope read returned, newest first, plus the invalid count.
-    fn scope_turn_indices(root: &Path) -> (Vec<usize>, usize) {
-        let facts = read_session_scope_facts(root).expect("the fixture root is readable");
-        let indices = facts
-            .sessions
-            .first()
-            .map(|session| {
-                session
-                    .newest_turns
-                    .iter()
-                    .map(|turn| turn.turn_index)
-                    .collect()
-            })
-            .unwrap_or_default();
-        (indices, facts.invalid_sessions)
+    /// Writes one fully attributed fixture Session: metadata, index entry, catalog and turns.
+    fn write_scope_session(root: &Path, session_id: &str, indices: &[usize]) {
+        write_session(root, session_id, 10);
+        write_index(root, &[session_id], 1);
+        write_turn_catalog(root, session_id, indices);
+        write_scope_turns(root, session_id, indices);
     }
 
-    /// Blocks the regression where a Session that was never reverted starts losing turns: with
-    /// no marker, every catalog turn below the read bound is still returned, and the read
-    /// writes nothing.
+    /// The stored path of one fixture turn record.
+    fn turn_path_of(root: &Path, session_id: &str, index: usize) -> PathBuf {
+        SessionStorageLayout::new(root).turn_path(session_id, index)
+    }
+
+    /// Writes one turn record as given, at the position its own index names.
+    fn write_scope_turn_record(root: &Path, session_id: &str, turn: &DialogTurnData) {
+        let layout = SessionStorageLayout::new(root);
+        let path = layout.turn_path(session_id, turn.turn_index);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create the turns directory");
+        }
+        std::fs::write(
+            path,
+            serde_json::to_vec(turn).expect("the fixture turn serializes"),
+        )
+        .expect("write the fixture turn");
+    }
+
+    /// A stored user turn the eligibility projection refuses: its shape looks like learning
+    /// material, but it proves no admitted submission.
+    fn provenance_free_turn(session_id: &str, index: usize) -> DialogTurnData {
+        let mut turn = scope_turn(session_id, index);
+        turn.user_message.metadata = None;
+        turn
+    }
+
+    /// The cursor point one fixture turn of this Session is named by.
+    fn point(session_id: &str, index: usize) -> RulesCursorPoint {
+        turn_point(&scope_turn(session_id, index))
+    }
+
+    /// Bounds whose item ceiling is the one under test and whose byte ceilings are no obstacle.
+    ///
+    /// The IO ceiling is kept generous here, so a case that is not about it never hits it; the case
+    /// that is about it states its own ceiling explicitly.
+    fn interval_bounds(max_items: usize) -> SessionIntervalBounds {
+        SessionIntervalBounds {
+            max_items,
+            max_total_bytes: 1 << 20,
+            max_item_bytes: 1 << 16,
+            max_raw_turns: 64,
+        }
+    }
+
+    /// Reads one interval of a fixture Session the caller expects to be attributable.
+    fn read_interval(
+        root: &Path,
+        session_id: &str,
+        settled: Option<&RulesCursorPoint>,
+        upper_index: usize,
+        bounds: &SessionIntervalBounds,
+    ) -> SessionIntervalRead {
+        read_session_interval(
+            root,
+            session_id,
+            &session_provenance(session_id),
+            settled,
+            &point(session_id, upper_index),
+            bounds,
+        )
+        .expect("the fixture Session is attributable")
+    }
+
+    /// The stored indices one interval read returned, in the order it returned them.
+    fn read_indices(read: &SessionIntervalRead) -> Vec<usize> {
+        read.turns.iter().map(|turn| turn.turn_index).collect()
+    }
+
+    /// The persisted scope facts of one fixture Session, for the pager cross-checks.
+    fn session_provenance(session_id: &str) -> RulesSessionProvenance {
+        RulesSessionProvenance {
+            workspace_id: "workspace-a".to_owned(),
+            session_id: session_id.to_owned(),
+            session_scope_matches: true,
+            session_kind: SessionKind::Standard,
+            has_parent_relationship: false,
+        }
+    }
+
+    /// Pager bounds that mirror one interval read's own learning bounds.
+    fn cursor_bounds(bounds: &SessionIntervalBounds) -> RulesCursorBounds {
+        RulesCursorBounds {
+            max_sessions: 1,
+            max_items: bounds.max_items,
+            max_total_bytes: bounds.max_total_bytes,
+            max_item_bytes: bounds.max_item_bytes,
+        }
+    }
+
+    /// Every index of a run, as the fixtures spell one.
+    fn indices(count: usize) -> Vec<usize> {
+        (0..count).collect()
+    }
+
+    /// Blocks the regression this whole change exists for: the rules-specific newest-eight window
+    /// made every turn before the last eight of a long Session unreachable, so a user's older
+    /// instructions could never be learned and no cursor could page an authoritative interval.
     #[test]
-    fn a_missing_revert_marker_keeps_every_catalog_turn() {
+    fn the_reader_returns_every_turn_of_a_long_session() {
         let temp = temp_root();
         let root = root_path(&temp);
-        write_session(&root, "session-a", 10);
-        write_index(&root, &["session-a"], 1);
-        write_turn_catalog(&root, "session-a", &[0, 1, 2]);
-        write_scope_turns(&root, "session-a", &[0, 1, 2]);
+        let stored = indices(14);
+        write_scope_session(&root, "session-a", &stored);
 
         let before = tree_fingerprint(&root);
-        let (indices, invalid) = scope_turn_indices(&root);
+        let read = read_interval(&root, "session-a", None, 13, &interval_bounds(64));
 
-        assert_eq!(indices, vec![2, 1, 0]);
-        assert_eq!(invalid, 0);
+        assert_eq!(
+            read_indices(&read),
+            stored,
+            "every stored turn of a long Session is reachable, in ascending catalog order"
+        );
+        assert!(
+            !read.deferred,
+            "the caller's bound admitted the whole interval"
+        );
+        assert_eq!(read.gap, None, "a complete catalog has no hole");
+        assert!(read.unreadable.is_empty(), "every turn record is readable");
         assert_eq!(tree_fingerprint(&root), before, "the read writes nothing");
     }
 
-    /// Blocks the regression where a staged revert is ignored: the owner keeps the hidden turn
-    /// files on disk so redo can restore them, so a reader that trusts the catalog alone would
-    /// learn from a turn the user already reverted.
+    /// Blocks the regression where an interval read can only answer a prefix of a Session: the
+    /// three intervals of a 14-turn Session have to cover exactly 0..=13 once each.
     #[test]
-    fn a_reverted_turn_is_excluded_and_turns_below_the_boundary_survive() {
+    fn a_long_session_pages_in_three_intervals_without_losing_a_turn() {
         let temp = temp_root();
         let root = root_path(&temp);
-        write_session(&root, "session-a", 10);
-        write_index(&root, &["session-a"], 1);
-        write_turn_catalog(&root, "session-a", &[0, 1, 2, 3]);
-        write_scope_turns(&root, "session-a", &[0, 1, 2, 3]);
+        write_scope_session(&root, "session-a", &indices(14));
+        let bounds = interval_bounds(64);
+
+        let mut seen = Vec::new();
+        for (settled, upper) in [
+            (None, 4usize),
+            (Some(point("session-a", 4)), 9),
+            (Some(point("session-a", 9)), 13),
+        ] {
+            let read = read_interval(&root, "session-a", settled.as_ref(), upper, &bounds);
+            assert!(!read.deferred, "each page fits its own bound");
+            assert_eq!(read.gap, None, "no page crosses a hole");
+            let page = read_indices(&read);
+            assert!(
+                page.windows(2).all(|pair| pair[0] < pair[1]),
+                "a page is ascending, got {page:?}"
+            );
+            seen.extend(page);
+        }
+
+        assert_eq!(
+            seen,
+            indices(14),
+            "three intervals cover 0..=13 once each: no gap, no overlap, no duplicate"
+        );
+    }
+
+    /// Blocks the regression where a read answers turns stored after the bound it was frozen at:
+    /// a turn appended once the upper bound is fixed must stay out of that interval.
+    #[test]
+    fn a_turn_added_after_the_frozen_upper_is_not_returned() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &indices(10));
+        let upper = point("session-a", 9);
+        let bounds = interval_bounds(64);
+
+        let first = read_session_interval(
+            &root,
+            "session-a",
+            &session_provenance("session-a"),
+            None,
+            &upper,
+            &bounds,
+        )
+        .expect("the fixture Session is attributable");
+        assert_eq!(read_indices(&first), indices(10));
+
+        // The Session continues while the caller still holds the bound it froze.
+        let grown = indices(11);
+        write_turn_catalog(&root, "session-a", &grown);
+        write_scope_turns(&root, "session-a", &[10]);
+
+        let again = read_session_interval(
+            &root,
+            "session-a",
+            &session_provenance("session-a"),
+            None,
+            &upper,
+            &bounds,
+        )
+        .expect("the fixture Session is attributable");
+        assert_eq!(
+            read_indices(&again),
+            indices(10),
+            "the frozen bound keeps a turn stored after it out of the interval"
+        );
+        assert!(!again.deferred);
+        assert_eq!(again.gap, None);
+    }
+
+    /// Blocks the regression where a staged revert is ignored or guessed at: the owner keeps the
+    /// hidden turn files on disk so redo can restore them, so a reader that trusts the catalog
+    /// alone would learn from a turn the user already reverted.
+    #[test]
+    fn a_reverted_turn_is_never_learned() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1, 2, 3]);
         std::fs::write(
             revert_marker_path(&root, "session-a"),
             serde_json::to_vec(&serde_json::json!({
@@ -2262,14 +2845,597 @@ mod tests {
         .expect("write the fixture revert marker");
 
         let before = tree_fingerprint(&root);
-        let (indices, invalid) = scope_turn_indices(&root);
+        let read = read_interval(&root, "session-a", None, 3, &interval_bounds(64));
 
         assert_eq!(
-            indices,
-            vec![1, 0],
+            read_indices(&read),
+            vec![0, 1],
             "the reverted turns stay out while the turns below the boundary survive"
         );
-        assert_eq!(invalid, 0, "a readable marker keeps the Session attributable");
+        assert_eq!(
+            read.gap, None,
+            "a turn the owner hid is not a hole: its file is right there"
+        );
+        assert!(!read.deferred);
+        assert_eq!(tree_fingerprint(&root), before, "the read writes nothing");
+
+        // An interval that starts inside the hidden range reads nothing and is still no hole:
+        // the caller has nothing to retry, so it must not read it as a damaged record either.
+        let hidden = read_interval(
+            &root,
+            "session-a",
+            Some(&point("session-a", 1)),
+            3,
+            &interval_bounds(64),
+        );
+        assert!(hidden.turns.is_empty(), "a reverted range is never learning input");
+        assert_eq!(hidden.gap, None);
+        assert!(!hidden.deferred);
+        assert!(hidden.unreadable.is_empty());
+    }
+
+    /// Blocks the regression where a catalog hole is jumped over: the read stops in front of the
+    /// first position the catalog does not list, and the turns after it are never returned as if
+    /// the missing one had been read.
+    #[test]
+    fn a_catalog_hole_is_reported_and_not_crossed() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        // Turn 2 was never stored, so the catalog lists 0, 1 and 3.
+        write_scope_session(&root, "session-a", &[0, 1, 3]);
+
+        let read = read_interval(&root, "session-a", None, 3, &interval_bounds(64));
+
+        assert_eq!(
+            read_indices(&read),
+            vec![0, 1],
+            "the walk stops in front of the hole"
+        );
+        let gap = read.gap.expect("the hole is named");
+        assert_eq!(gap, position_identity("session-a", 2));
+        assert_eq!(gap.session_id, "session-a");
+        assert_eq!(gap.turn_index, 2);
+        assert!(
+            gap.turn_id.is_empty() && gap.message_id.is_empty() && gap.revision.is_empty(),
+            "only the position is known, so nothing is invented for the gap identity"
+        );
+        assert!(!read.deferred, "a hole is not a budget defer");
+        assert!(read.unreadable.is_empty(), "a hole is not a damaged record");
+    }
+
+    /// Blocks the regression where a bounded read quietly truncates: a bound that stops the walk
+    /// before its upper bound is reported as a defer, and the same interval with a bound that
+    /// admits everything reports the opposite.
+    #[test]
+    fn a_budget_defer_is_reported_instead_of_silently_truncating() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1, 2]);
+
+        let tight = read_interval(&root, "session-a", None, 2, &interval_bounds(1));
+
+        assert_eq!(read_indices(&tight), vec![0], "the one admitted turn arrives");
+        assert!(
+            tight.deferred,
+            "the caller's own bound stopped the read, so the missing tail is a defer"
+        );
+        assert_eq!(tight.gap, None, "a defer is not a hole");
+        assert!(tight.unreadable.is_empty());
+
+        let full = read_interval(&root, "session-a", None, 2, &interval_bounds(3));
+        assert_eq!(read_indices(&full), vec![0, 1, 2]);
+        assert!(!full.deferred, "a bound that admits the interval defers nothing");
+    }
+
+    /// Blocks the regression where the read charges the learning budget for a turn the page
+    /// refuses: with one item slot, a turn the projection refuses at 0 would defer the read at turn
+    /// 1 on every attempt, so the batch could never reach its upper bound and nothing would ever
+    /// settle.
+    #[test]
+    fn an_ineligible_turn_does_not_consume_the_learning_budget() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1]);
+        write_scope_turn_record(&root, "session-a", &provenance_free_turn("session-a", 0));
+
+        let read = read_interval(&root, "session-a", None, 1, &interval_bounds(1));
+
+        assert_eq!(
+            read_indices(&read),
+            vec![0, 1],
+            "a turn the projection refuses costs no slot, so the next turn still arrives"
+        );
+        assert!(
+            !read.deferred,
+            "the learning budget was only charged for the one admitted turn"
+        );
+        assert!(!read.raw_limit_reached);
+    }
+
+    /// Blocks the regression where a Session of turns the projection refuses is walked without end,
+    /// which would be the price of not charging refused turns to the learning budget: the read's
+    /// own IO ceiling stops it explicitly and is never reported as a hole or as a covered interval.
+    #[test]
+    fn the_raw_turn_ceiling_stops_the_read_explicitly() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1, 2, 3, 4, 5]);
+        for index in 0..6 {
+            write_scope_turn_record(&root, "session-a", &provenance_free_turn("session-a", index));
+        }
+        let bounds = SessionIntervalBounds {
+            max_items: 64,
+            max_total_bytes: 1 << 20,
+            max_item_bytes: 1 << 16,
+            max_raw_turns: 3,
+        };
+
+        let read = read_interval(&root, "session-a", None, 5, &bounds);
+
+        assert!(read.raw_limit_reached, "the IO ceiling stopped the walk");
+        assert!(
+            !read.deferred,
+            "no admitted item was deferred: the learning budget was never touched"
+        );
+        assert_eq!(
+            read.turns.len(),
+            3,
+            "the read stops exactly at its IO ceiling"
+        );
+        assert_eq!(read.gap, None, "an IO ceiling is not a hole");
+        assert!(read.unreadable.is_empty());
+    }
+
+    /// Blocks the regression where a read is projected under facts that belong to another Session
+    /// or workspace: the mismatch is refused whole instead of deciding eligibility for this Session
+    /// with someone else's scope.
+    #[test]
+    fn a_provenance_for_another_session_is_refused() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1]);
+
+        let refused = read_session_interval(
+            &root,
+            "session-a",
+            &session_provenance("session-b"),
+            None,
+            &point("session-a", 1),
+            &interval_bounds(64),
+        )
+        .expect_err("another Session's facts are refused");
+
+        assert_eq!(refused, SourceReadError::SessionUnattributable);
+    }
+
+    /// Blocks the regression where a damaged turn is silently skipped: it is named by the
+    /// identity the catalog can prove, the turns before it are still returned, and the walk stops
+    /// there instead of jumping to the next readable record.
+    #[test]
+    fn an_unreadable_turn_is_named_and_not_silently_dropped() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1, 2, 3]);
+        std::fs::write(turn_path_of(&root, "session-a", 2), b"{ not json")
+            .expect("corrupt the fixture turn");
+
+        let read = read_interval(&root, "session-a", None, 3, &interval_bounds(64));
+
+        assert_eq!(
+            read_indices(&read),
+            vec![0, 1],
+            "the turns before the damaged record are still returned"
+        );
+        assert_eq!(read.unreadable.len(), 1, "the damaged turn is named");
+        let named = &read.unreadable[0];
+        assert_eq!(named.session_id, "session-a");
+        assert_eq!(named.turn_index, 2);
+        assert_eq!(
+            named.turn_id, "session-a-turn-2",
+            "the catalog's own turn id is carried"
+        );
+        assert!(
+            named.message_id.is_empty() && named.revision.is_empty(),
+            "the message id and the revision live in the record that could not be read"
+        );
+        assert_eq!(read.gap, None, "a damaged record is not a hole");
+        assert!(!read.deferred);
+    }
+
+    /// Blocks the regression where a record stored under another position is admitted under the
+    /// catalog position that selected it: a turn whose own index disagrees is refused and named.
+    #[test]
+    fn a_turn_whose_own_index_disagrees_with_its_catalog_entry_is_refused() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1, 2]);
+        // The catalog places turn 2 at position 2, but the record stored there writes its own
+        // index as 7 - a record that was moved or rewritten, not the one the catalog names.
+        std::fs::write(
+            turn_path_of(&root, "session-a", 2),
+            serde_json::to_vec(&scope_turn("session-a", 7)).expect("the fixture turn serializes"),
+        )
+        .expect("write the mismatching fixture turn");
+
+        let read = read_interval(&root, "session-a", None, 2, &interval_bounds(64));
+
+        assert_eq!(
+            read_indices(&read),
+            vec![0, 1],
+            "the mismatching turn is not admitted"
+        );
+        assert_eq!(read.unreadable.len(), 1, "it is named instead of dropped");
+        assert_eq!(read.unreadable[0].turn_index, 2);
+        assert_eq!(read.unreadable[0].turn_id, "session-a-turn-2");
+        assert_eq!(read.gap, None);
+        assert!(!read.deferred);
+    }
+
+    /// Blocks the regression where an interval read repairs, creates or marks something: a root
+    /// that goes through a complete read, a page, a hole, a damaged record, a defer and a refusal
+    /// is byte-for-byte the root it was.
+    #[test]
+    fn the_interval_read_writes_nothing() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-long", &indices(14));
+        write_scope_session(&root, "session-hole", &[0, 1, 3]);
+        write_scope_session(&root, "session-damaged", &[0, 1, 2]);
+        std::fs::write(turn_path_of(&root, "session-damaged", 1), b"{ not json")
+            .expect("corrupt the fixture turn");
+        write_scope_session(&root, "session-reverted", &[0, 1, 2]);
+        std::fs::write(
+            revert_marker_path(&root, "session-reverted"),
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": SESSION_REVERT_SCHEMA_VERSION,
+                "boundaryTurn": 1,
+                "originalTurnEnd": 3,
+                "phase": "staged",
+            }))
+            .expect("the fixture revert marker serializes"),
+        )
+        .expect("write the fixture revert marker");
+
+        let before = tree_fingerprint(&root);
+        let complete = read_interval(&root, "session-long", None, 13, &interval_bounds(64));
+        assert_eq!(read_indices(&complete).len(), 14);
+        assert_eq!(tree_fingerprint(&root), before, "a complete read writes nothing");
+
+        let page = read_interval(
+            &root,
+            "session-long",
+            Some(&point("session-long", 4)),
+            9,
+            &interval_bounds(64),
+        );
+        assert_eq!(read_indices(&page), vec![5, 6, 7, 8, 9]);
+        assert_eq!(tree_fingerprint(&root), before, "a page writes nothing");
+
+        let hole = read_interval(&root, "session-hole", None, 3, &interval_bounds(64));
+        assert!(hole.gap.is_some());
+        assert_eq!(tree_fingerprint(&root), before, "a hole read writes nothing");
+
+        let damaged = read_interval(&root, "session-damaged", None, 2, &interval_bounds(64));
+        assert_eq!(damaged.unreadable.len(), 1);
+        assert_eq!(tree_fingerprint(&root), before, "a damaged read writes nothing");
+
+        let deferred = read_interval(&root, "session-reverted", None, 2, &interval_bounds(0));
+        assert!(deferred.deferred, "a zero-item bound admits nothing");
+        assert_eq!(tree_fingerprint(&root), before, "a defer writes nothing");
+
+        let refused = read_session_interval(
+            &root,
+            "session-missing",
+            &session_provenance("session-missing"),
+            None,
+            &point("session-missing", 0),
+            &interval_bounds(4),
+        )
+        .expect_err("an absent Session is refused");
+        assert_eq!(refused, SourceReadError::SessionUnattributable);
+        assert_eq!(tree_fingerprint(&root), before, "a refusal writes nothing");
+    }
+
+    /// Blocks the regression where an unattributable Session is read as an empty or partial one:
+    /// every way a Session can fail this read's own checks refuses the whole Session instead.
+    #[test]
+    fn an_unattributable_session_is_refused_whole() {
+        // `metadata.json` names another Session.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0]);
+        std::fs::write(
+            root.join("session-a").join("metadata.json"),
+            metadata_document("session-b", 10),
+        )
+        .expect("write the mismatching metadata");
+        assert_session_unattributable(&root, "session-a");
+
+        // The turn catalog names another Session.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0]);
+        std::fs::write(
+            root.join("session-a").join("turn-catalog.json"),
+            turn_catalog_document("session-b", &[0]),
+        )
+        .expect("write the mismatching catalog");
+        assert_session_unattributable(&root, "session-a");
+
+        // The metadata document is absent, so the Session cannot be placed in a workspace.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0]);
+        std::fs::remove_file(root.join("session-a").join("metadata.json"))
+            .expect("remove the fixture metadata");
+        assert_session_unattributable(&root, "session-a");
+
+        // The turn catalog is absent, so no position can be proven.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0]);
+        std::fs::remove_file(root.join("session-a").join("turn-catalog.json"))
+            .expect("remove the fixture turn catalog");
+        assert_session_unattributable(&root, "session-a");
+
+        // A revert marker this build cannot read, and the listing refuses the same Session.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0]);
+        std::fs::write(revert_marker_path(&root, "session-a"), b"not json")
+            .expect("write the unreadable fixture revert marker");
+        assert_session_unattributable(&root, "session-a");
+        let facts = read_session_scope_facts(&root).expect("the root is readable");
+        assert!(facts.sessions.is_empty(), "the listing refuses it too");
+        assert_eq!(facts.invalid_sessions, 1);
+
+        // A Session directory that is simply not there, and one whose identifier is not usable.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0]);
+        assert_session_unattributable(&root, "session-b");
+        assert_session_unattributable(&root, "..");
+    }
+
+    /// Blocks the regression where a linked Session entry is followed: the link names a directory
+    /// full of readable Session files, and none of them may become this workspace's input.
+    #[test]
+    fn a_linked_session_entry_is_refused_by_the_interval_read() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        let outside_temp = temp_root();
+        let outside = outside_temp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("create the outside directory");
+        write_session(&outside, "session-a", 10);
+        write_turn_catalog(&outside, "session-a", &[0]);
+        write_scope_turns(&outside, "session-a", &[0]);
+        write_index(&root, &["session-a"], 1);
+        assert!(
+            link_directory(&outside.join("session-a"), &root.join("session-a")),
+            "this machine cannot create a directory link without elevation, so the linked Session \
+             path was not evaluated: the precondition of this test does not hold"
+        );
+
+        assert_session_unattributable(&root, "session-a");
+
+        let facts = read_session_scope_facts(&root).expect("the root is readable");
+        assert!(facts.sessions.is_empty(), "the listing refuses the link too");
+        assert_eq!(facts.invalid_sessions, 1);
+    }
+
+    /// Blocks the regression where a fresh read treats a Session whose front was pruned as a hole
+    /// at position 0: with nothing settled, the read starts at the first stored turn, exactly as
+    /// the pager's own walk does.
+    #[test]
+    fn a_fresh_read_starts_at_the_first_stored_turn() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[3, 4, 5]);
+
+        let read = read_interval(&root, "session-a", None, 5, &interval_bounds(64));
+
+        assert_eq!(read_indices(&read), vec![3, 4, 5]);
+        assert_eq!(
+            read.gap, None,
+            "an earlier position nobody stored is not a hole this read must stall on"
+        );
+        assert!(!read.deferred);
+    }
+
+    /// Blocks the regression where an empty Session is read as a hole at position 0 or as an
+    /// unreadable record: it is simply nothing stored.
+    #[test]
+    fn an_empty_session_reads_as_nothing_stored() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[]);
+
+        let read = read_interval(&root, "session-a", None, 0, &interval_bounds(64));
+
+        assert!(read.turns.is_empty());
+        assert_eq!(read.gap, None, "an empty Session has no hole to report");
+        assert!(read.unreadable.is_empty());
+        assert!(!read.deferred);
+    }
+
+    /// Blocks the regression where an interval that covers nothing still walks and reports a hole:
+    /// a settled position at the frozen bound is an empty read, which is what lets a caller leave
+    /// such an interval unsettled instead of failing it.
+    #[test]
+    fn an_interval_that_cannot_advance_reads_nothing() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &indices(14));
+        let settled = point("session-a", 13);
+
+        let read = read_interval(&root, "session-a", Some(&settled), 13, &interval_bounds(64));
+
+        assert!(read.turns.is_empty());
+        assert_eq!(read.gap, None);
+        assert!(read.unreadable.is_empty());
+        assert!(!read.deferred);
+    }
+
+    /// Blocks the regression where an over-bound file is read as if it were a small one: the
+    /// existing per-file cap applies to turn records too, and the refusal names the position.
+    #[test]
+    fn an_oversize_turn_file_is_named_as_unreadable() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1]);
+        let oversize = MAX_FILE_BYTES as usize + 1;
+        std::fs::write(
+            turn_path_of(&root, "session-a", 1),
+            vec![b'x'; oversize],
+        )
+        .expect("write the oversize fixture turn");
+
+        let read = read_interval(&root, "session-a", None, 1, &interval_bounds(64));
+
+        assert_eq!(read_indices(&read), vec![0]);
+        assert_eq!(read.unreadable.len(), 1);
+        assert_eq!(read.unreadable[0].turn_index, 1);
+        assert_eq!(read.unreadable[0].turn_id, "session-a-turn-1");
+        assert_eq!(read.gap, None);
+    }
+
+    /// Blocks the regression where one position holding two catalog records is read twice: the
+    /// first record of a position is the one that position means, exactly as the pager's own
+    /// index map decides.
+    #[test]
+    fn a_duplicated_catalog_position_reads_the_first_record_once() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 0, 1]);
+
+        let read = read_interval(&root, "session-a", None, 1, &interval_bounds(64));
+
+        assert_eq!(
+            read_indices(&read),
+            vec![0, 1],
+            "the duplicated position contributes one turn"
+        );
+        assert!(!read.deferred);
+        assert_eq!(read.gap, None);
+    }
+
+    /// Blocks the regression where the reader and the pager's freeze disagree about one interval:
+    /// over the same stored turns, the bound the freeze names has to be exactly the bound the read
+    /// covers, or a page can never be accepted.
+    #[test]
+    fn the_reader_covers_the_bound_the_freeze_names() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        let stored = indices(6);
+        write_scope_session(&root, "session-a", &stored);
+        let in_memory: Vec<DialogTurnData> = stored
+            .iter()
+            .map(|index| scope_turn("session-a", *index))
+            .collect();
+        let bounds = interval_bounds(3);
+
+        let upper = freeze_upper_bound(&in_memory, None, &cursor_bounds(&bounds))
+            .expect("a Session with turns has a bound");
+        assert_eq!(
+            upper.turn_index, 2,
+            "the fixture makes the item bound the binding one"
+        );
+
+        let read = read_interval(
+            &root,
+            "session-a",
+            None,
+            upper.turn_index,
+            &interval_bounds(3),
+        );
+        assert!(
+            !read.deferred,
+            "the read must cover the bound the freeze named"
+        );
+        assert_eq!(read_indices(&read), vec![0, 1, 2]);
+        assert_eq!(read_indices(&read).last().copied(), Some(upper.turn_index));
+
+        let page = page_batch(
+            &read.turns,
+            &session_provenance("session-a"),
+            None,
+            &upper,
+            &cursor_bounds(&bounds),
+        )
+        .expect("a bound the freeze named is a readable interval");
+        assert!(page.reached_upper, "the page must reach that bound");
+        assert_eq!(page.stopped_before_gap, None);
+        assert_eq!(
+            page.items.len(),
+            3,
+            "every fixture turn of the interval is eligible input"
+        );
+    }
+
+    /// Blocks the regression where the reader and the pager name a hole differently: one hole in
+    /// one stored Session is one identity both sides use, or a caller can never tell the pager's
+    /// stop from the read's.
+    #[test]
+    fn the_reader_and_the_pager_name_the_same_gap() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1, 3]);
+        let bounds = interval_bounds(64);
+
+        let read = read_interval(&root, "session-a", None, 3, &bounds);
+        let gap = read.gap.clone().expect("the hole is named");
+
+        let page = page_batch(
+            &read.turns,
+            &session_provenance("session-a"),
+            None,
+            &point("session-a", 3),
+            &cursor_bounds(&bounds),
+        )
+        .expect("the interval is readable");
+
+        assert_eq!(
+            page.stopped_before_gap,
+            Some(gap),
+            "the pager and the reader must name one hole"
+        );
+        assert!(
+            !page.reached_upper,
+            "a page that stopped at a hole covers nothing"
+        );
+    }
+
+    /// Asserts one Session is refused whole by the interval read, with the same code every time.
+    fn assert_session_unattributable(root: &Path, session_id: &str) {
+        let error = read_session_interval(
+            root,
+            session_id,
+            &session_provenance(session_id),
+            None,
+            &point(session_id, 0),
+            &interval_bounds(4),
+        )
+        .expect_err("the Session must be refused whole");
+        assert_eq!(error, SourceReadError::SessionUnattributable);
+        assert_eq!(error.as_str(), "session_unattributable");
+    }
+
+    /// Blocks the regression where a Session that was never reverted starts losing turns: with
+    /// no marker, every catalog turn of the interval is still returned, and the read writes
+    /// nothing.
+    #[test]
+    fn a_missing_revert_marker_keeps_every_catalog_turn() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1, 2]);
+
+        let before = tree_fingerprint(&root);
+        let read = read_interval(&root, "session-a", None, 2, &interval_bounds(64));
+        let facts = read_session_scope_facts(&root).expect("the fixture root is readable");
+
+        assert_eq!(read_indices(&read), vec![0, 1, 2]);
+        assert!(!read.deferred);
+        assert_eq!(facts.invalid_sessions, 0);
         assert_eq!(tree_fingerprint(&root), before, "the read writes nothing");
     }
 
@@ -2285,10 +3451,7 @@ mod tests {
         ] {
             let temp = temp_root();
             let root = root_path(&temp);
-            write_session(&root, "session-a", 10);
-            write_index(&root, &["session-a"], 1);
-            write_turn_catalog(&root, "session-a", &[0, 1]);
-            write_scope_turns(&root, "session-a", &[0, 1]);
+            write_scope_session(&root, "session-a", &[0, 1]);
             std::fs::write(revert_marker_path(&root, "session-a"), &marker)
                 .expect("write the fixture revert marker");
 
@@ -2324,10 +3487,7 @@ mod tests {
 
         let temp = temp_root();
         let root = root_path(&temp);
-        write_session(&root, "session-a", 10);
-        write_index(&root, &["session-a"], 1);
-        write_turn_catalog(&root, "session-a", &[0, 1, 2, 3, 4]);
-        write_scope_turns(&root, "session-a", &[0, 1, 2, 3, 4]);
+        write_scope_session(&root, "session-a", &[0, 1, 2, 3, 4]);
         let owner_state = SessionRevertState {
             schema_version: OWNER_REVERT_SCHEMA_VERSION,
             boundary_turn: 4,
@@ -2341,14 +3501,15 @@ mod tests {
         )
         .expect("write the owner-shaped revert marker");
 
-        let (indices, invalid) = scope_turn_indices(&root);
+        let read = read_interval(&root, "session-a", None, 4, &interval_bounds(64));
 
         assert_eq!(
-            indices,
-            vec![3, 2, 1, 0],
+            read_indices(&read),
+            vec![0, 1, 2, 3],
             "an owner-written marker must be read with the same boundary"
         );
-        assert_eq!(invalid, 0);
+        assert_eq!(read.gap, None);
+        assert!(!read.deferred);
     }
 
     #[test]

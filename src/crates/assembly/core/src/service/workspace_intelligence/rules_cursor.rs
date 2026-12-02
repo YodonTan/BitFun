@@ -62,15 +62,45 @@
 //! [`RulesPagedBatch::excluded_overlong`] and is terminal. An admitted item a bound could not
 //! take is simply not returned: it stays pending, [`RulesPagedBatch::reached_upper`] is false,
 //! and the caller must not accept a batch that did not reach its bound. An item already behind
-//! the settled cursor is never read again. A turn that is missing or unreadable inside the
-//! interval is a gap: the page stops in front of it and names its position in
-//! [`RulesPagedBatch::stopped_before_gap`], and nothing from the gap onward is read or skipped.
+//! the settled cursor is never read again. A turn that is missing inside the interval is a gap:
+//! the page stops in front of it and names its position in
+//! [`RulesPagedBatch::stopped_before_gap`], and nothing from the gap onward is read or skipped. A
+//! turn the source could not prove is not a gap - see the next section - but it stops the page in
+//! the same way.
 //!
 //! A present turn that the eligibility projection refuses is paged over rather than treated as
 //! a gap: its refusal is a deterministic fact of its own persisted record - it is not user
 //! dialog, it proves no admitted submission, it carries no stable id, it is empty, or the
 //! Session's scope does not match - not a record this layer could not read. It consumes no
 //! budget and it is not learning material, so it is neither sent nor counted as pending.
+//!
+//! # Reading the source interval
+//!
+//! [`paged_interval`] is where a read of the Session source becomes a page, and it is the only
+//! place the two halves of one interval meet. The read answers four things - the turns it read in
+//! authoritative order, the first catalog hole, the first record it could not prove, and whether
+//! the caller's own bound stopped it - and a page may never turn any of them into progress:
+//!
+//! - a deferred read names the position it stopped at, the page does not reach its bound, and the
+//!   caller must not accept it; the read's own IO ceiling is the same kind of deferral, because a
+//!   run of turns the projection refuses consumes no learning budget and still has to stop; a
+//!   frozen bound whose stored turn was replaced is refused whole
+//!   ([`RulesPagingRefusal::UpperReplaced`]), because the page would otherwise settle text this
+//!   batch was never generated for;
+//! - a record the source could not prove is named by identity in
+//!   [`RulesPagedBatch::stopped_before_gap`], so the page stops in front of it instead of reading
+//!   it as a hole;
+//! - a catalog hole is a hole: the page stops in front of it and nothing after it is read;
+//! - [`interval_failure`] is the caller's one answer for the first two. It reports
+//!   [`RulesScanFailure::BudgetDeferred`] (for either deferral) or
+//!   [`RulesScanFailure::SourceUnreadable`], and a hole or a readable stop answers `None`, because
+//!   there is nothing to retry and nothing to skip.
+//!
+//! [`RulesScanFailure::SourceUnreadable`] is deliberately not a skippable single bad input: a
+//! record this build could not read is not a confirmed bad input, so it leaves the interval and is
+//! retried, never dropped. A page that covered its bound while the read reported a stop could only
+//! come from another read of another snapshot, so it is reported as
+//! [`RulesScanFailure::SourceSnapshotStale`] instead of being booked as progress.
 //!
 //! # A fresh Session starts at its first stored turn
 //!
@@ -135,6 +165,7 @@ use super::rules_contract::{
     RulesInputItem, RulesInputRejectionReason, RulesLearningBounds, RulesSessionProvenance,
 };
 use super::rules_input::project_turn;
+use super::session_source::SessionIntervalRead;
 
 /// Upper limits one scan walk is bounded by.
 ///
@@ -177,8 +208,8 @@ pub(crate) enum SessionCursorVerification {
 
 /// Why one interval may not be read at all.
 ///
-/// Both variants describe an interval that covers nothing, so neither can ever be answered with a
-/// page a caller might accept.
+/// Every variant describes an interval that cannot be covered by the batch it was frozen for, so
+/// none of them can ever be answered with a page a caller might accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RulesPagingRefusal {
     /// The frozen bound is the settled position itself: the batch would read zero turns.
@@ -186,6 +217,11 @@ pub(crate) enum RulesPagingRefusal {
     /// The frozen bound is behind the settled position, or behind the first position this read
     /// can continue from.
     InvertedInterval,
+    /// The turn stored at the frozen bound is no longer the record the bound names.
+    ///
+    /// Its turn id, message id or revision changed after the bound was frozen, so the text this
+    /// batch was generated for is not the text the Session now holds at that position.
+    UpperReplaced,
 }
 
 impl RulesPagingRefusal {
@@ -194,6 +230,7 @@ impl RulesPagingRefusal {
         match self {
             Self::EqualInterval => "equal_interval",
             Self::InvertedInterval => "inverted_interval",
+            Self::UpperReplaced => "upper_replaced",
         }
     }
 }
@@ -276,6 +313,15 @@ pub(crate) enum RulesScanFailure {
     SourceSnapshotStale,
     /// The bound deferred admitted input: nothing was sent, so nothing is settled.
     BudgetDeferred,
+    /// A stored turn the source could not read, decode or attribute to its Session.
+    ///
+    /// It is retryable like every other batch-level failure, because a record this build could not
+    /// prove is not a confirmed bad input: the position stops the batch, the interval stays
+    /// pending, and nothing is skipped past it.
+    SourceUnreadable {
+        /// The identity the source reported for the record it could not prove.
+        identity: RulesItemIdentity,
+    },
     /// One confirmed input is unreadable in every attempt and may be skipped.
     ///
     /// This is the only failure that may move past an item, it is only allowed after the caller's
@@ -301,7 +347,8 @@ pub(crate) fn failure_leaves_interval(failure: &RulesScanFailure) -> bool {
         | RulesScanFailure::Cancelled
         | RulesScanFailure::ValidationFailed
         | RulesScanFailure::SourceSnapshotStale
-        | RulesScanFailure::BudgetDeferred => true,
+        | RulesScanFailure::BudgetDeferred
+        | RulesScanFailure::SourceUnreadable { .. } => true,
         RulesScanFailure::SingleBadInput { .. } => false,
     }
 }
@@ -469,7 +516,9 @@ pub(crate) fn freeze_upper_bound(
 /// reach it, and [`acceptable_batch`] is the guard that enforces it.
 ///
 /// An interval that cannot advance is refused instead of being read: [`RulesPagingRefusal`] names
-/// the equal and the inverted case, and no refusal path can report a covered batch.
+/// the equal, the inverted and the replaced-upper case, and no refusal path can report a covered
+/// batch. A frozen bound names a record by identity as well as by position, so a turn replaced at
+/// the bound after the freeze refuses the page instead of settling text nobody generated for.
 pub(crate) fn page_batch(
     turns: &[DialogTurnData],
     session: &RulesSessionProvenance,
@@ -514,6 +563,12 @@ pub(crate) fn page_batch(
             page.stopped_before_gap = Some(gap_identity(&session.session_id, index));
             return Ok(page);
         };
+        if index == upper.turn_index && turn_point(turn) != *upper {
+            // The frozen bound names a record by identity, not by position alone. A turn replaced
+            // at the same index is text this batch was never generated for, so covering the bound
+            // would settle a range nobody read.
+            return Err(RulesPagingRefusal::UpperReplaced);
+        }
         match project_turn(turn, session, &learning) {
             Ok(item) => {
                 if items + 1 > bounds.max_items
@@ -545,6 +600,98 @@ pub(crate) fn page_batch(
             None => return Ok(page),
         };
     }
+}
+
+/// Turns one read of the Session source into the page over the same interval.
+///
+/// [`page_batch`] does the walk; this function is what keeps the read's own stop reasons from being
+/// swallowed. A read that deferred, hit its own IO ceiling, stopped at a catalog hole, or stopped
+/// at a record it could not prove never yields a page that covers its bound:
+/// [`RulesPagedBatch::reached_upper`] is false and
+/// [`RulesPagedBatch::stopped_before_gap`] names the position the walk stopped at. A record the
+/// source could not prove is named by its full identity, so the caller can trace it and retry the
+/// same interval; a deferred or missing position is named by its position, and the reason itself
+/// comes from [`interval_failure`].
+///
+/// The page's range still comes from the caller's cursors, so [`acceptable_batch`] binds an
+/// acceptance to this page exactly as it binds one over [`page_batch`].
+pub(crate) fn paged_interval(
+    read: &SessionIntervalRead,
+    session: &RulesSessionProvenance,
+    settled: Option<&RulesCursorPoint>,
+    upper: &RulesCursorPoint,
+    bounds: &RulesCursorBounds,
+) -> Result<RulesPagedBatch, RulesPagingRefusal> {
+    let mut page = page_batch(&read.turns, session, settled, upper, bounds)?;
+    let stopped = read_stopped(read);
+    if stopped {
+        // The read stopped inside the interval, so this page cannot have covered its bound even if
+        // the turns it did return happen to end there.
+        page.reached_upper = false;
+    }
+    if let Some(identity) = read.unreadable.first() {
+        page.stopped_before_gap = Some(identity.clone());
+    } else if let Some(gap) = &read.gap {
+        page.stopped_before_gap = Some(gap.clone());
+    } else if (read.deferred || read.raw_limit_reached) && page.stopped_before_gap.is_none() {
+        if let Some(position) = deferred_position(read, settled) {
+            page.stopped_before_gap = Some(gap_identity(&session.session_id, position));
+        }
+    }
+    Ok(page)
+}
+
+/// Whether the source read stopped somewhere inside the interval it was asked for.
+///
+/// Both deferrals - the learning budget and the read's own IO ceiling - count, because neither
+/// covers the upper bound; so do a hole and a record the source could not prove.
+fn read_stopped(read: &SessionIntervalRead) -> bool {
+    read.deferred
+        || read.raw_limit_reached
+        || read.gap.is_some()
+        || !read.unreadable.is_empty()
+}
+
+/// The failure one read of the Session source leaves behind, if any.
+///
+/// [`RulesScanFailure::BudgetDeferred`] covers both deferrals - the learning budget and the read's
+/// own IO ceiling - and, like [`RulesScanFailure::SourceUnreadable`], it leaves the interval to be
+/// offered again. A catalog hole or a readable stop answers `None`, because there is nothing to
+/// retry and nothing to skip, so the caller stops the Session where the source did.
+///
+/// The page is checked for the one contradiction the two calls cannot produce together: a page that
+/// covered its bound while the read reported a stop came from another read of another snapshot, so
+/// it is [`RulesScanFailure::SourceSnapshotStale`] and must never be accepted.
+pub(crate) fn interval_failure(
+    read: &SessionIntervalRead,
+    page: &RulesPagedBatch,
+) -> Option<RulesScanFailure> {
+    if page.reached_upper && read_stopped(read) {
+        return Some(RulesScanFailure::SourceSnapshotStale);
+    }
+    if read.deferred || read.raw_limit_reached {
+        return Some(RulesScanFailure::BudgetDeferred);
+    }
+    read.unreadable
+        .first()
+        .cloned()
+        .map(|identity| RulesScanFailure::SourceUnreadable { identity })
+}
+
+/// The position a deferred read stopped in front of.
+///
+/// The read returns every turn it read, so the turn it could not take is the one right after the
+/// last of them. Only a read that deferred before it could return its very first turn - a bound of
+/// zero on a Session with no settled position - leaves the position unknown, and a batch that
+/// stopped there is unacceptable either way.
+fn deferred_position(
+    read: &SessionIntervalRead,
+    settled: Option<&RulesCursorPoint>,
+) -> Option<usize> {
+    if let Some(turn) = read.turns.last() {
+        return turn.turn_index.checked_add(1);
+    }
+    settled.and_then(|point| point.turn_index.checked_add(1))
 }
 
 /// Whether one finished page may be offered to the candidate owner at all.
@@ -1101,7 +1248,14 @@ mod tests {
             })
             .collect();
         stored.reverse();
-        let upper = turn_point(&turn(3, "prompt 3"));
+        // The bound has to name the record the fixture actually stores: these turns carry their own
+        // timestamps, so a bound built from a freshly minted turn would name another revision.
+        let upper = turn_point(
+            stored
+                .iter()
+                .find(|turn| turn.turn_index == 3)
+                .expect("the fixture stores turn 3"),
+        );
         let page = page_batch(&stored, &provenance(), None, &upper, &bounds(16, 1_024, 64))
             .expect("the interval moves forward");
         assert_eq!(
@@ -1122,6 +1276,9 @@ mod tests {
             RulesScanFailure::BudgetDeferred,
             RulesScanFailure::ValidationFailed,
             RulesScanFailure::SourceSnapshotStale,
+            RulesScanFailure::SourceUnreadable {
+                identity: turn_identity(&turn(1, "prompt 1")),
+            },
         ] {
             assert!(
                 failure_leaves_interval(&failure),
@@ -1135,6 +1292,130 @@ mod tests {
             }),
             "a confirmed single bad input is the one answer that may move past it"
         );
+    }
+
+    /// Blocks the regression where a page from one read is accepted against another read's
+    /// interval: the contradiction between a covered page and a stopped read is reported as a
+    /// stale snapshot, never as progress.
+    #[test]
+    fn a_covered_page_over_a_stopped_read_is_a_stale_snapshot() {
+        let stored = turns(3);
+        let upper = turn_point(&stored[2]);
+        let page = page_batch(
+            &stored,
+            &provenance(),
+            None,
+            &upper,
+            &bounds(16, 64 * 1024, 4 * 1024),
+        )
+        .expect("the interval moves forward");
+        assert!(page.reached_upper, "the page covers its bound");
+        let read = SessionIntervalRead {
+            turns: Vec::new(),
+            unreadable: Vec::new(),
+            gap: None,
+            deferred: true,
+            raw_limit_reached: false,
+        };
+        assert_eq!(
+            interval_failure(&read, &page),
+            Some(RulesScanFailure::SourceSnapshotStale),
+            "a covered page cannot come from a read that stopped early"
+        );
+    }
+
+    /// Blocks the regression where the frozen bound is compared by position alone: a turn replaced
+    /// at that position after the freeze is text this batch was never generated for, so the page is
+    /// refused instead of being reported as covered.
+    #[test]
+    fn a_replaced_upper_is_refused_by_identity_not_by_position() {
+        let stored = turns(6);
+        let replaced = turn_point(&turn(5, "prompt 5 replaced"));
+        assert_eq!(replaced.turn_index, 5, "the replaced turn keeps its position");
+        assert_ne!(replaced.revision, turn_point(&stored[5]).revision);
+
+        assert_eq!(
+            page_batch(
+                &stored,
+                &provenance(),
+                None,
+                &replaced,
+                &bounds(16, 64 * 1024, 4 * 1024)
+            ),
+            Err(RulesPagingRefusal::UpperReplaced),
+            "a replaced bound is refused even when the whole interval was read"
+        );
+        assert_eq!(
+            RulesPagingRefusal::UpperReplaced.code(),
+            "upper_replaced",
+            "the refusal carries a stable code"
+        );
+
+        // The same holds when the replaced turn is the only turn the interval selects.
+        let settled = turn_point(&stored[4]);
+        assert_eq!(
+            page_batch(
+                &stored,
+                &provenance(),
+                Some(&settled),
+                &replaced,
+                &bounds(16, 64 * 1024, 4 * 1024)
+            ),
+            Err(RulesPagingRefusal::UpperReplaced),
+            "a single selected turn is compared by identity too"
+        );
+        assert_eq!(
+            page_batch(
+                &stored,
+                &provenance(),
+                Some(&settled),
+                &turn_point(&stored[5]),
+                &bounds(16, 64 * 1024, 4 * 1024)
+            )
+            .map(|page| page.reached_upper),
+            Ok(true),
+            "the unchanged bound still pages"
+        );
+    }
+
+    /// Blocks the regression where the read's own IO ceiling is read as progress: it is a deferral
+    /// like the learning budget, so the page cannot reach its bound and the interval stays pending.
+    #[test]
+    fn a_read_stopped_by_its_io_ceiling_is_a_deferral() {
+        let stored = turns(3);
+        let upper = turn_point(&stored[2]);
+        let read = SessionIntervalRead {
+            turns: stored,
+            unreadable: Vec::new(),
+            gap: None,
+            deferred: false,
+            raw_limit_reached: true,
+        };
+        let page = paged_interval(
+            &read,
+            &provenance(),
+            None,
+            &upper,
+            &bounds(16, 64 * 1024, 4 * 1024),
+        )
+        .expect("the interval moves forward");
+        assert!(
+            !page.reached_upper,
+            "a read stopped by its own ceiling covers nothing"
+        );
+        assert_eq!(
+            page.stopped_before_gap.as_ref().map(|gap| gap.turn_index),
+            Some(3),
+            "the position the ceiling stopped in front of is named"
+        );
+        assert_eq!(
+            interval_failure(&read, &page),
+            Some(RulesScanFailure::BudgetDeferred),
+            "the IO ceiling is a deferral, never a covered interval"
+        );
+        assert!(failure_leaves_interval(
+            &RulesScanFailure::BudgetDeferred
+        ));
     }
 
     /// Blocks the regression where a retry ceiling is decided here instead of by the caller, or
