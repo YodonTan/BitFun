@@ -883,11 +883,14 @@ describe('AskUserQuestionCard', () => {
     expect(container.querySelector<HTMLInputElement>('[data-openbitfun-part="custom-input"] input')?.value).toBe('  Europe  ');
     const submit = container.querySelector<HTMLButtonElement>('[data-openbitfun-part="submit"] button')!;
     act(() => { submit.click(); submit.click(); });
+    // This message is not the human's own words: it embeds the assistant's questions, so it
+    // carries the additive marker the rules projection refuses by, while the visible text and
+    // the display message stay exactly what the user is used to.
     expect(sendFollowUp).toHaveBeenCalledExactlyOnceWith(
       'Which database?\nPostgreSQL\n\nWhich regions?\nAsia\nEurope',
       'owner-session',
       'Which database?\nPostgreSQL\n\nWhich regions?\nAsia\nEurope',
-      undefined, undefined, { sendImmediately: true },
+      undefined, undefined, { sendImmediately: true, userMessageMetadata: { askUserFollowUp: true } },
     );
     expect(toolAPI.submitUserAnswers).not.toHaveBeenCalled();
     expect(toolAPI.startUserQuestionInteraction).not.toHaveBeenCalled();

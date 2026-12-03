@@ -49,6 +49,21 @@ import { useToolCardHeightContract } from './useToolCardHeightContract';
 
 const log = createLogger('AskUserQuestionCard');
 const OTHER_OPTION_VALUE = 'Other';
+
+/**
+ * Additive marker for the follow-up message this card composes from the assistant's questions.
+ *
+ * A skipped questionnaire is answered by sending one user message that joins the questions with
+ * the human's selections. It is submitted as an ordinary desktop-UI turn, so nothing about the
+ * submission distinguishes it from a prompt the human typed, and the core rules projection would
+ * learn the assistant's own question text as human words. This dedicated key marks the persisted
+ * turn instead; `kind` is left alone because it already carries the submission kind and is
+ * compared by exact value. The key is the contract with
+ * `openbitfun_core::service::workspace_intelligence::rules_contract`, whose marker table refuses
+ * a row by its presence.
+ */
+const ASK_USER_FOLLOW_UP_METADATA = { askUserFollowUp: true } as const;
+
 const subscribeToSurfaceActivation = (listener: () => void): (() => void) =>
   onSurfaceActivated(() => listener());
 
@@ -432,8 +447,13 @@ export const AskUserQuestionCard: React.FC<ToolCardProps> = ({
           const values = Array.isArray(answer) ? answer : [answer];
           return `${question.question}\n${values.join('\n')}`;
         }).join('\n\n');
+        // This message embeds the assistant's own questions, so it is not the human's own
+        // words. The dedicated metadata marker says so on the persisted turn, which is what
+        // keeps a rules projection from learning it; nothing about the text the user sees,
+        // the session it is sent to, or the answer itself changes.
         await FlowChatManager.getInstance().sendMessage(
-          message, sessionId, message, undefined, undefined, { sendImmediately: true },
+          message, sessionId, message, undefined, undefined,
+          { sendImmediately: true, userMessageMetadata: ASK_USER_FOLLOW_UP_METADATA },
         );
       } else {
         await toolAPI.submitUserAnswers(toolId, processedAnswers, sessionId);

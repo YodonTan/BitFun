@@ -867,6 +867,34 @@ mod tests {
         assert_eq!(rejected, 0);
     }
 
+    /// Blocks the regression where the card's skipped-questionnaire follow-up is learned as
+    /// human text.
+    ///
+    /// That message is submitted from the desktop UI and carries a valid `desktop_ui` provenance
+    /// record, so every other check passes: user dialog, top-level session, matching scope,
+    /// admitted kind, stable id, non-empty and inside the item bound. Its text, however, is the
+    /// assistant's own questions joined with the human's selections, so only the writer's marker
+    /// keeps it out. The whole row is refused instead of being trimmed to the lines a heuristic
+    /// guessed at, because a rule citing that id would still name text the human never typed.
+    #[test]
+    fn an_ask_user_follow_up_turn_is_rejected_by_its_marker() {
+        let mut metadata = desktop_ui_metadata();
+        metadata.insert("askUserFollowUp".to_string(), json!(true));
+        let turn = turn_with(
+            "Which database?\nPostgreSQL\n\nWhich regions?\nAsia\nEurope",
+            Some(as_value(metadata)),
+        );
+
+        assert_eq!(
+            rejection_reason(&turn, &session(), &bounds()),
+            RulesInputRejectionReason::KnownSystemGeneratedMarker("askUserFollowUp")
+        );
+        let (items, counters) = project_turns(&[turn], &session(), &bounds());
+        assert!(items.is_empty(), "a mixed follow-up is never projected as a prompt");
+        assert_eq!(counters.admitted, 0);
+        assert_eq!(counters.rejected, 1);
+    }
+
     /// Blocks the regression where the answer branch starts inventing identity or attaching
     /// the assistant question to the user's text.
     #[test]

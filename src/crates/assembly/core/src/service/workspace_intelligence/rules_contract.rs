@@ -366,7 +366,12 @@ const INIT_AGENTS_MD_METADATA_KIND: &str = "init_agents_md";
 ///   `userMessageMetadata` is preserved key by key;
 /// - `kind=init_agents_md` is written by
 ///   `agentic/coordination/scheduler.rs` (`submit_init_agents_md`), which passes it as the
-///   user-message metadata of the app-generated `/init` prompt.
+///   user-message metadata of the app-generated `/init` prompt;
+/// - `askUserFollowUp` is written by the Web UI ask-user card
+///   (`flow_chat/tool-cards/AskUserQuestionCard.tsx`) through the existing
+///   `userMessageMetadata` submission option, so the skipped-questionnaire follow-up it
+///   composes from the assistant's questions and the human's selections never becomes
+///   learning input.
 pub(crate) const KNOWN_SYSTEM_GENERATED_MARKERS: &[KnownSystemMarker] = &[
     KnownSystemMarker {
         name: BACKGROUND_DELIVERY_METADATA_KEY,
@@ -386,6 +391,18 @@ pub(crate) const KNOWN_SYSTEM_GENERATED_MARKERS: &[KnownSystemMarker] = &[
     KnownSystemMarker {
         name: "assistant_bootstrap",
         key: "assistant_bootstrap",
+        value: None,
+    },
+    // The ask-user card's skipped-questionnaire follow-up is a user-role row whose text is the
+    // assistant's own questions joined with the human's selections. It gets a dedicated
+    // presence key instead of a `kind` value, because `kind` already carries the submission
+    // kind and is compared by exact value: overwriting it would misreport the row. The writer
+    // is the web-ui card (`flow_chat/tool-cards/AskUserQuestionCard.tsx`), which passes it
+    // through the existing `userMessageMetadata` option; a row written before that change
+    // carries no marker and is not retroactively excluded by this entry.
+    KnownSystemMarker {
+        name: "askUserFollowUp",
+        key: "askUserFollowUp",
         value: None,
     },
     KnownSystemMarker {
@@ -651,6 +668,7 @@ mod tests {
                 "goal_mode",
                 "thread_goal",
                 "assistant_bootstrap",
+                "askUserFollowUp",
                 "kind=btw",
                 "kind=manual_compaction",
                 "kind=init_agents_md",
@@ -673,6 +691,7 @@ mod tests {
         assert_eq!(
             keys,
             vec![
+                "askUserFollowUp",
                 "assistant_bootstrap",
                 "backgroundDelivery",
                 "goal_mode",
@@ -749,6 +768,15 @@ mod tests {
             known_system_generated_marker(Some(&json!({"kind": "user_note"}))),
             None,
             "the `kind` key is only a marker for its documented values"
+        );
+        assert_eq!(
+            known_system_generated_marker(Some(&json!({"askUserFollowUp": true}))),
+            Some("askUserFollowUp")
+        );
+        assert_eq!(
+            known_system_generated_marker(Some(&json!({"askUserFollowUp": false}))),
+            Some("askUserFollowUp"),
+            "the dedicated key is a presence marker, so any written value marks the row"
         );
         assert_eq!(
             known_system_generated_marker(Some(&json!({"nested": {"goal_mode": true}}))),
