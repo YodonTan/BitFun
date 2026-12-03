@@ -22,10 +22,26 @@ use openbitfun_runtime_ports::{
     AgentDialogTurnRequest, AgentSubmissionSource, DialogSubmissionPolicy,
 };
 
-pub(super) fn submit_dialog_turn_request(body: SubmitDialogTurnBody) -> AgentDialogTurnRequest {
-    body.to_request(DialogSubmissionPolicy::for_source(
-        AgentSubmissionSource::DesktopUi,
-    ))
+/// Projects one `agent/submitDialogTurn` body into the runtime request.
+///
+/// A body that carries no policy is a client that declared nothing, and this
+/// server is only the transport for it: keep the desktop-UI routing label so
+/// queue priority and per-source turn behavior stay exactly as before, and
+/// claim no provenance rather than attesting a human desktop submission the
+/// client never made.
+///
+/// A client that does send a policy keeps the routing label it chose, and its
+/// attestation is still dropped: only a host that receives the human action can
+/// attest a source, so a transport client must not be able to assert owner
+/// provenance by setting `sourceAttested` on the wire. The flag stays
+/// deserializable because the same policy also crosses our own runtime IPC,
+/// where the desktop UI's attestation is real and must survive.
+pub(super) fn submit_dialog_turn_request(mut body: SubmitDialogTurnBody) -> AgentDialogTurnRequest {
+    body.policy = body.policy.map(DialogSubmissionPolicy::without_source_attestation);
+    body.to_request(
+        DialogSubmissionPolicy::for_source(AgentSubmissionSource::DesktopUi)
+            .without_source_attestation(),
+    )
 }
 
 pub(super) fn submit_dialog_turn_response(
@@ -49,6 +65,14 @@ pub(super) fn submit_dialog_turn_response(
     }
 }
 
+/// Projects one `agent/run` request into the runtime request.
+///
+/// The wire `source` is a routing label: it selects queue priority and
+/// per-source turn behavior, so it is forwarded exactly as the client sent it
+/// and no route changes. It is never an attestation, and this projection does
+/// not try to make it one: the submission owner records no provenance from a
+/// label, because only a dialog entry that received the human action can attest
+/// a source.
 pub(super) fn run_request(request: &RunMessage) -> AgentRunRequest {
     let session = match &request.session {
         RunSessionSpec::Existing { session_id } => SessionSelector::existing(session_id),
@@ -278,13 +302,15 @@ pub(super) fn config_update(
 
 #[cfg(test)]
 mod tests {
-    use openbitfun_app_server_protocol::agent::SubmitDialogTurnBody;
+    use openbitfun_app_server_protocol::agent::{RunMessage, RunSessionSpec, SubmitDialogTurnBody};
     use openbitfun_app_server_protocol::session::{SessionProcessingPhase, SessionRuntimeState};
-    use openbitfun_runtime_ports::{AgentDialogTurnExecution, AgentSubmissionSource};
+    use openbitfun_runtime_ports::{
+        AgentDialogTurnExecution, AgentSubmissionSource, DialogQueuePriority,
+        DialogSubmissionPolicy,
+    };
 
-    #[test]
-    fn missing_dialog_policy_defaults_only_at_the_server_boundary() {
-        let request = super::submit_dialog_turn_request(SubmitDialogTurnBody {
+    fn submit_dialog_turn_body(policy: Option<DialogSubmissionPolicy>) -> SubmitDialogTurnBody {
+        SubmitDialogTurnBody {
             session_id: "session-1".to_string(),
             message: "hello".to_string(),
             original_message: None,
@@ -295,17 +321,135 @@ mod tests {
             workspace_path: None,
             remote_connection_id: None,
             remote_ssh_host: None,
-            policy: None,
+            policy,
             attachments: Vec::new(),
             metadata: serde_json::Map::new(),
-        });
+        }
+    }
 
+    #[test]
+    fn missing_dialog_policy_defaults_only_at_the_server_boundary() {
+        let request = super::submit_dialog_turn_request(submit_dialog_turn_body(None));
+
+        // The routing label default is unchanged: a legacy payload that omits
+        // the policy still routes and prioritizes like a desktop UI turn.
         assert_eq!(
             request.policy.trigger_source,
             AgentSubmissionSource::DesktopUi
         );
+        assert_eq!(
+            request.policy.queue_priority,
+            DialogQueuePriority::Normal,
+            "the default must keep the desktop UI routing priority"
+        );
+        // Blocked regression: the server boundary defaulting an omitted policy
+        // to an *attested* desktop UI submission, which persisted a
+        // `desktop_ui` provenance record for a wire client that never declared
+        // one and let that client's text reach rules learning.
+        assert!(
+            !request.policy.source_attested,
+            "a policy this server defaulted is never an attestation"
+        );
+        assert_eq!(
+            request.policy.attested_trigger_source(),
+            None,
+            "an omitted policy must record no provenance"
+        );
         assert!(request.reply_route.is_none());
         assert!(request.prepended_reminders.is_empty());
+
+        // A client that supplies its own policy keeps the routing label it
+        // sent, and can never arrive attested.
+        let declared = DialogSubmissionPolicy::for_source(AgentSubmissionSource::SdkHost);
+        let declared_request =
+            super::submit_dialog_turn_request(submit_dialog_turn_body(Some(declared)));
+        assert_eq!(
+            declared_request.policy.trigger_source,
+            AgentSubmissionSource::SdkHost,
+            "the client's routing label must stay exactly as it sent it"
+        );
+        assert_eq!(
+            declared_request.policy.queue_priority,
+            DialogQueuePriority::Normal
+        );
+        // Blocked regression: a transport client must not be able to assert
+        // owner provenance, so an explicit policy may keep its label but never
+        // its attestation.
+        assert!(
+            !declared_request.policy.source_attested,
+            "an explicit wire policy can never arrive attested"
+        );
+        assert_eq!(
+            declared_request.policy.attested_trigger_source(),
+            None,
+            "an explicit wire policy must record no provenance"
+        );
+    }
+
+    /// Blocks a wire client asserting owner provenance itself.
+    ///
+    /// `sourceAttested` is part of the policy wire form, so a client can send
+    /// it as `true`. Only the host knows whether a submission came from a human
+    /// surface it owns, so the server boundary must strip the attestation and
+    /// persist no `desktop_ui` record for a client that merely claims one.
+    #[test]
+    fn wire_client_cannot_assert_the_provenance_attestation() {
+        let asserted: DialogSubmissionPolicy = serde_json::from_value(serde_json::json!({
+            "triggerSource": "desktop_ui",
+            "queuePriority": "normal",
+            "sourceAttested": true,
+        }))
+        .expect("a wire client can serialize an attested policy");
+        assert!(
+            asserted.source_attested && asserted.attested_trigger_source().is_some(),
+            "the policy wire form really can carry the attestation"
+        );
+
+        let request = super::submit_dialog_turn_request(submit_dialog_turn_body(Some(asserted)));
+        assert_eq!(
+            request.policy.trigger_source,
+            AgentSubmissionSource::DesktopUi,
+            "the client's routing label must stay exactly as it sent it"
+        );
+        assert_eq!(request.policy.queue_priority, DialogQueuePriority::Normal);
+        assert!(
+            !request.policy.source_attested,
+            "a transport client must not be able to assert owner provenance"
+        );
+        assert_eq!(
+            request.policy.attested_trigger_source(),
+            None,
+            "a client-asserted attestation must persist no provenance"
+        );
+    }
+
+    /// Blocks a boundary that narrows the client's routing label.
+    ///
+    /// `agent/run` forwards into the submission owner, which treats the source as
+    /// a routing label only and writes no provenance from it. Dropping the label
+    /// here would change queue priority and per-source turn behavior for every
+    /// client that declares one, so the projection must pass it through exactly
+    /// as sent and leave the attestation decision to the owner.
+    #[test]
+    fn run_request_forwards_the_client_routing_label() {
+        let message = RunMessage {
+            session: RunSessionSpec::Existing {
+                session_id: "session-1".to_string(),
+            },
+            message: "hello".to_string(),
+            turn_id: Some("turn-1".to_string()),
+            source: Some(AgentSubmissionSource::DesktopUi),
+        };
+
+        let request = super::run_request(&message);
+
+        assert_eq!(
+            request.source,
+            Some(AgentSubmissionSource::DesktopUi),
+            "the routing label must reach the owner unchanged"
+        );
+        assert_eq!(request.message, "hello");
+        assert_eq!(request.turn_id.as_deref(), Some("turn-1"));
     }
 
     #[test]

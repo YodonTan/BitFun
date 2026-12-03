@@ -456,6 +456,16 @@ impl Drop for RecoveryActiveTurnAdmission {
     }
 }
 
+/// Submission policy of the active-turn bookkeeping a recovery registers.
+///
+/// Recovery re-registers an interrupted turn that a previous submission
+/// already persisted; it never submits that turn again, so it has no source of
+/// its own to attest. The policy keeps the user-work routing label the runtime
+/// reads while the turn runs and clears the attestation, so recovery bookkeeping
+/// can never turn into a persisted provenance claim about who submitted it.
+fn recovery_active_turn_policy() -> DialogSubmissionPolicy {
+    DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi).without_source_attestation()
+}
 
 /// Metadata `kind` value that marks the app-generated `/init` prompt.
 ///
@@ -3369,7 +3379,7 @@ impl AgentDialogTurnPort for DialogScheduler {
                     session.agent_type.clone(),
                     String::new(),
                     None,
-                    DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi),
+                    recovery_active_turn_policy(),
                     None,
                 );
                 self.active_turns.insert(&request.session_id, active_turn);
@@ -3835,6 +3845,19 @@ mod tests {
         ));
     }
 
+    /// Blocks recovery bookkeeping becoming a submission claim.
+    ///
+    /// The policy a recovery registers decides queue priority and per-source
+    /// turn behavior, and the submission owner records provenance from its
+    /// attestation. Recovery submitted nothing, so it must attest nothing while
+    /// the turn keeps behaving like user work.
+    #[test]
+    fn recovery_active_turn_bookkeeping_attests_no_source() {
+        let policy = recovery_active_turn_policy();
+        assert_eq!(policy.attested_trigger_source(), None);
+        assert_eq!(policy.trigger_source, DialogTriggerSource::DesktopUi);
+        assert_eq!(policy.queue_priority, DialogQueuePriority::Normal);
+    }
 
     /// The persisted spelling of the `/init` marker is a contract with the rules-learning marker
     /// table: a rename would silently re-open the admission hole this marker closes.

@@ -18,6 +18,7 @@ mod subagent_workspace;
 mod submission_policy;
 mod thread_goals;
 mod turn_settlement;
+mod user_message_provenance;
 mod user_shell_command;
 mod workspace_ownership;
 mod workspace_references;

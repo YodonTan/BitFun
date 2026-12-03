@@ -3,6 +3,11 @@
 //! The standalone data migrator cannot run the live Session runtime. It still
 //! writes metadata and Turn envelopes through the same storage owners so a
 //! successful import is immediately readable by Desktop, CLI, and Server.
+//!
+//! Every Turn this module writes has its user-message provenance key removed: an imported record is
+//! another installation's copy, so it is never evidence that this user submitted the text, and no
+//! reader may treat it as learning input. Nothing else about a Turn is touched - the text, the ids,
+//! the positions and every other metadata key are written as the bundle carries them.
 
 use super::{
     DialogTurnData, SessionMetadata, SessionMetadataStore, SessionMetadataStoreError,
@@ -10,9 +15,10 @@ use super::{
     SESSION_STORAGE_SCHEMA_VERSION,
 };
 use crate::json_store::{JsonFileStore, JsonFileStoreError};
+use openbitfun_core_types::user_message_provenance::USER_MESSAGE_PROVENANCE_METADATA_KEY;
 use openbitfun_core_types::validate_session_id;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::fs;
@@ -32,6 +38,80 @@ struct BundleRepair {
 
 fn same_record(left: &impl Serialize, right: &impl Serialize) -> bool {
     matches!((serde_json::to_value(left), serde_json::to_value(right)), (Ok(left), Ok(right)) if left == right)
+}
+
+/// The stored form of one imported Turn.
+///
+/// An imported record is never evidence that a human submitted the text: the provenance key is
+/// another build's claim about its own installation, so it is removed at this write boundary,
+/// whatever schema version or kind it names. Every other metadata key, the text, the ids and the
+/// positions are written exactly as the bundle carries them, and a metadata value this function
+/// cannot edit - no metadata at all, or a value that is not an object - is left as it came in.
+fn imported_turn_record(turn: &DialogTurnData) -> StoredDialogTurnFile {
+    let mut turn = turn.clone();
+    if let Some(serde_json::Value::Object(metadata)) = turn.user_message.metadata.as_mut() {
+        metadata.remove(USER_MESSAGE_PROVENANCE_METADATA_KEY);
+    }
+    StoredDialogTurnFile::new(turn)
+}
+
+/// The equality normal form of one Turn: the turn's own content, without its provenance record.
+///
+/// The record is never part of "is this the same turn": an incoming bundle's label and the stored
+/// record are both claims about who wrote the text, not the text, its ids or its positions. An
+/// object that holds nothing but the record is the same as no metadata at all, and a record of any
+/// schema version or kind is removed like any other.
+fn turn_equivalence_form(turn: &DialogTurnData) -> StoredDialogTurnFile {
+    let mut record = imported_turn_record(turn);
+    if let Some(serde_json::Value::Object(metadata)) = record.turn.user_message.metadata.as_mut() {
+        if metadata.is_empty() {
+            record.turn.user_message.metadata = None;
+        }
+    }
+    record
+}
+
+/// Whether one bundle Turn and one persisted Turn are the same turn's content.
+///
+/// Both sides are compared in the equality normal form, so a stored provenance record - this
+/// installation's own, or one an older import left behind - never makes an otherwise identical turn
+/// look changed, and a storage schema never enters the comparison at all.
+fn same_stored_turn(left: &DialogTurnData, right: &DialogTurnData) -> bool {
+    same_record(&turn_equivalence_form(left), &turn_equivalence_form(right))
+}
+
+/// Whether a prepared bundle still describes the Session exactly as it is stored.
+///
+/// Session metadata is compared strictly: any edit to it is a change. Turns are compared in the
+/// equality normal form, because a persisted turn's provenance record is not part of its content -
+/// the import boundary sanitizes the record that the preparing client still carries, and a repair
+/// has to stay authorized across exactly that difference. Text, ids, positions and every other
+/// metadata key are still compared, so real drift is refused.
+fn same_prepared_session(current: &OfflineSessionBundle, prepared: &OfflineSessionBundle) -> bool {
+    same_record(&current.metadata, &prepared.metadata)
+        && current.turns.len() == prepared.turns.len()
+        && prepared.turns.iter().all(|prepared_turn| {
+            current
+                .turns
+                .iter()
+                .any(|stored| same_stored_turn(prepared_turn, stored))
+        })
+}
+
+/// The stored form of one Turn written back by a history repair.
+///
+/// Unchanged content is written back exactly as the stored turn is, including the provenance
+/// record this installation wrote for it: a repair is not a relabelling, and that stored record is
+/// the only evidence about the turn. Changed content is a new record, so it goes through the import
+/// normal form and carries no provenance at all - an old label must not ride along with new text.
+fn repaired_turn_record(
+    incoming: &DialogTurnData,
+    stored: &DialogTurnData,
+) -> StoredDialogTurnFile {
+    if same_stored_turn(incoming, stored) {
+        return StoredDialogTurnFile::new(stored.clone());
+    }
+    imported_turn_record(incoming)
 }
 
 impl OfflineSessionBundle {
@@ -87,7 +167,7 @@ impl OfflineSessionImportStore {
             self.json_store
                 .write_atomic_strict(
                     &self.layout.turn_path(&turn.session_id, turn.turn_index),
-                    &StoredDialogTurnFile::new(turn.clone()),
+                    &imported_turn_record(turn),
                 )
                 .await?;
         }
@@ -162,7 +242,7 @@ impl OfflineSessionImportStore {
                 self.json_store
                     .write_atomic_strict(
                         &staging_layout.turn_path(session_id, turn.turn_index),
-                        &StoredDialogTurnFile::new(turn.clone()),
+                        &imported_turn_record(turn),
                     )
                     .await?;
             }
@@ -265,6 +345,11 @@ impl OfflineSessionImportStore {
     /// Repairs an existing import under the caller's Session writer lock. The
     /// original bundle and complete target are retained before any replacement;
     /// metadata is committed last. A retry resumes without reading the source.
+    ///
+    /// The prepared `before` bundle has to describe the stored Session. That comparison is made on
+    /// the turns' own content ([`same_prepared_session`]): the preparing client's bundle usually
+    /// still carries the provenance record the import boundary sanitized, and that record on either
+    /// side is not a change of history.
     pub async fn repair_bundle(
         &self,
         before: &OfflineSessionBundle,
@@ -299,7 +384,7 @@ impl OfflineSessionImportStore {
         let current = self.load_bundle(id).await?.ok_or_else(|| {
             OfflineSessionImportError::InvalidBundle("The Session to repair is missing".into())
         })?;
-        if !same_record(&current, before) {
+        if !same_prepared_session(&current, before) {
             return Err(OfflineSessionImportError::InvalidBundle(
                 "The Session changed before history repair; preserving its current content".into(),
             ));
@@ -372,6 +457,7 @@ impl OfflineSessionImportStore {
             .list_indexed_turn_paths(id)
             .await
             .map_err(|error| OfflineSessionImportError::InvalidBundle(error.to_string()))?;
+        let mut stored_turns = BTreeMap::new();
         for (index, path) in &paths {
             let current = self
                 .json_store
@@ -382,17 +468,25 @@ impl OfflineSessionImportStore {
                         "A Turn disappeared during history repair".into(),
                     )
                 })?;
+            // A storage schema this build does not know is refused on its own terms: it is a fact
+            // about the file, not a claim that the Session's content changed.
+            if current.schema_version > SESSION_STORAGE_SCHEMA_VERSION {
+                return Err(OfflineSessionImportError::InvalidBundle(format!(
+                    "Turn {} was stored with storage schema {}, newer than this build supports \
+                     ({}); original and current content are retained",
+                    index, current.schema_version, SESSION_STORAGE_SCHEMA_VERSION
+                )));
+            }
             let matches = |bundle: &OfflineSessionBundle| {
                 bundle
                     .turns
                     .iter()
-                    .any(|turn| turn.turn_index == *index && same_record(turn, &current.turn))
+                    .any(|turn| turn.turn_index == *index && same_stored_turn(turn, &current.turn))
             };
-            if current.schema_version > SESSION_STORAGE_SCHEMA_VERSION
-                || (!matches(&repair.before) && !matches(&repair.after))
-            {
+            if !matches(&repair.before) && !matches(&repair.after) {
                 return Err(OfflineSessionImportError::InvalidBundle("Session history changed during repair; original and current content are retained".into()));
             }
+            stored_turns.insert(*index, current.turn);
         }
         if repair
             .before
@@ -403,11 +497,13 @@ impl OfflineSessionImportStore {
             return Err(OfflineSessionImportError::InvalidBundle("An original Turn is missing during history repair; refusing to recreate deleted history".into()));
         }
         for turn in &repair.after.turns {
+            let record = match stored_turns.get(&turn.turn_index) {
+                Some(stored) => repaired_turn_record(turn, stored),
+                // A turn this Session did not store yet is new content: it carries no provenance.
+                None => imported_turn_record(turn),
+            };
             self.json_store
-                .write_atomic_strict(
-                    &self.layout.turn_path(id, turn.turn_index),
-                    &StoredDialogTurnFile::new(turn.clone()),
-                )
+                .write_atomic_strict(&self.layout.turn_path(id, turn.turn_index), &record)
                 .await?;
         }
         self.metadata_store
@@ -693,5 +789,712 @@ mod tests {
             serde_json::from_slice(&fs::read(temp.path().join("session-1/metadata.json")).unwrap())
                 .unwrap();
         assert_eq!(stored.schema_version, SESSION_STORAGE_SCHEMA_VERSION);
+    }
+
+    /// The provenance record another build attaches to a message it wrote itself.
+    fn owner_written_provenance() -> serde_json::Value {
+        use openbitfun_core_types::user_message_provenance::{
+            UserMessageProvenance, UserMessageSubmissionKind,
+            CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+        };
+        UserMessageProvenance {
+            schema_version: CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+            kind: UserMessageSubmissionKind::DesktopUi,
+        }
+        .encode()
+    }
+
+    fn import_metadata(session_id: &str, turn_count: usize) -> SessionMetadata {
+        let mut metadata = SessionMetadata::new(
+            session_id.to_owned(),
+            "Imported Session".to_owned(),
+            "Standard".to_owned(),
+            "model".to_owned(),
+        );
+        metadata.turn_count = turn_count;
+        metadata.message_count = turn_count;
+        metadata
+    }
+
+    fn imported_turn(session_id: &str, index: usize, text: &str) -> DialogTurnData {
+        use crate::session::types::{DialogTurnKind, TurnStatus, UserMessageData};
+
+        DialogTurnData {
+            published_figures: Default::default(),
+            turn_id: format!("{session_id}-turn-{index}"),
+            turn_index: index,
+            session_id: session_id.to_owned(),
+            timestamp: index as u64,
+            kind: DialogTurnKind::UserDialog,
+            agent_type: Some("coder".to_owned()),
+            user_message: UserMessageData {
+                id: format!("{session_id}-message-{index}"),
+                content: text.to_owned(),
+                timestamp: index as u64,
+                metadata: None,
+            },
+            model_rounds: Vec::new(),
+            start_time: index as u64,
+            end_time: Some(index as u64 + 1),
+            duration_ms: Some(1),
+            token_usage: None,
+            finish_reason: None,
+            has_final_response: Some(true),
+            error: None,
+            error_detail: None,
+            recovery: None,
+            recovery_epoch: None,
+            status: TurnStatus::Completed,
+        }
+    }
+
+    /// The turn record one import actually persisted.
+    async fn persisted_turn(
+        store: &OfflineSessionImportStore,
+        session_id: &str,
+        index: usize,
+    ) -> StoredDialogTurnFile {
+        store
+            .json_store
+            .read_optional(&store.layout.turn_path(session_id, index))
+            .await
+            .expect("the persisted turn reads")
+            .expect("the persisted turn exists")
+    }
+
+    /// The provenance record one stored turn carries, if any.
+    ///
+    /// The import write removes the key rather than the object, so a metadata object that held only
+    /// the record stays behind as `{}`: what matters is whether a record is there, not the wrapper.
+    async fn stored_provenance_record(
+        store: &OfflineSessionImportStore,
+        session_id: &str,
+        index: usize,
+    ) -> Option<serde_json::Value> {
+        persisted_turn(store, session_id, index)
+            .await
+            .turn
+            .user_message
+            .metadata
+            .and_then(|metadata| metadata.get(USER_MESSAGE_PROVENANCE_METADATA_KEY).cloned())
+    }
+
+    /// The journal one prepared repair leaves behind, written without going through the store.
+    async fn write_repair_journal(
+        store: &OfflineSessionImportStore,
+        session_id: &str,
+        before: &OfflineSessionBundle,
+        after: &OfflineSessionBundle,
+    ) {
+        store
+            .json_store
+            .write_atomic_strict(
+                &store.layout.session_dir(session_id).join(".history-repair.json"),
+                &BundleRepair {
+                    schema_version: 1,
+                    before: before.clone(),
+                    after: after.clone(),
+                },
+            )
+            .await
+            .expect("the journal is written");
+    }
+
+    /// Every file of one Session, relative and sorted, so "nothing was written" is one comparison.
+    fn session_bytes(
+        store: &OfflineSessionImportStore,
+        session_id: &str,
+    ) -> Vec<(String, Vec<u8>)> {
+        fn walk(base: &Path, directory: &Path, found: &mut Vec<(String, Vec<u8>)>) {
+            let Ok(entries) = fs::read_dir(directory) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(base, &path, found);
+                } else {
+                    found.push((
+                        path.strip_prefix(base)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .into_owned(),
+                        fs::read(&path).unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        let directory = store.layout.session_dir(session_id);
+        let mut found = Vec::new();
+        walk(&directory, &directory, &mut found);
+        found.sort();
+        found
+    }
+
+    /// A turn carrying the provenance record this installation's own writer attaches.
+    fn locally_attested_turn(session_id: &str, index: usize, text: &str) -> DialogTurnData {
+        let mut turn = imported_turn(session_id, index, text);
+        turn.user_message.metadata = Some(serde_json::json!({
+            USER_MESSAGE_PROVENANCE_METADATA_KEY: owner_written_provenance(),
+        }));
+        turn
+    }
+
+    #[tokio::test]
+    async fn a_repair_preserves_the_locally_attested_turn() {
+        // Blocks the regression where a repair rewrites every turn through the import normal form
+        // and so erases the provenance record this installation wrote for an unchanged turn.
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let attested = locally_attested_turn("session-1", 0, "prompt the user typed here");
+        let bundle = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![attested.clone()],
+        };
+        store.write_bundle_atomic(&bundle).await.unwrap();
+        // This installation's own writer persists its record over the imported turn.
+        store
+            .json_store
+            .write_atomic_strict(
+                &store.layout.turn_path("session-1", 0),
+                &StoredDialogTurnFile::new(attested.clone()),
+            )
+            .await
+            .unwrap();
+
+        let mut after = bundle.clone();
+        after.turns[0].user_message.metadata = None;
+        store
+            .repair_bundle(&bundle, &after)
+            .await
+            .expect("the repair applies");
+
+        let persisted = persisted_turn(&store, "session-1", 0).await;
+        assert_eq!(
+            persisted
+                .turn
+                .user_message
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(USER_MESSAGE_PROVENANCE_METADATA_KEY)),
+            Some(&owner_written_provenance()),
+            "a repair never erases the provenance record this installation wrote"
+        );
+        assert_eq!(
+            persisted.turn.user_message.content,
+            "prompt the user typed here",
+            "the turn's content is unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_imported_old_label_is_never_resurrected_by_a_repair() {
+        // Blocks the regression where a repair writes the incoming bundle's provenance label back
+        // into the Session: an imported label is never evidence, before or after a repair.
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let mut turn = imported_turn("session-1", 0, "prompt from an old install");
+        turn.user_message.metadata = Some(serde_json::json!({
+            USER_MESSAGE_PROVENANCE_METADATA_KEY: {
+                "schema_version": 0,
+                "kind": "scheduled_job",
+            },
+        }));
+        let labelled = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![turn],
+        };
+        store.write_bundle_atomic(&labelled).await.unwrap();
+        assert!(
+            stored_provenance_record(&store, "session-1", 0)
+                .await
+                .is_none(),
+            "the import boundary already removed the old label"
+        );
+
+        // The repair is prepared from the stored state - which is the bundle minus the record, its
+        // emptied metadata object included - while its incoming turns still carry the old label.
+        let mut stripped = labelled.clone();
+        stripped.turns[0].user_message.metadata = Some(serde_json::json!({}));
+        store
+            .repair_bundle(&stripped, &labelled)
+            .await
+            .expect("the repair applies");
+
+        assert!(
+            stored_provenance_record(&store, "session-1", 0)
+                .await
+                .is_none(),
+            "a repair never resurrects an imported provenance label"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_stored_turn_schema_resumes() {
+        // Blocks the regression where an older stored turn file is refused as if its storage schema
+        // were a change of history: the schema is a separate fact from turn equivalence.
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let turn = imported_turn("session-1", 0, "prompt stored by an older build");
+        let bundle = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![turn.clone()],
+        };
+        store.write_bundle_atomic(&bundle).await.unwrap();
+        store
+            .json_store
+            .write_atomic_strict(
+                &store.layout.turn_path("session-1", 0),
+                &StoredDialogTurnFile {
+                    schema_version: SESSION_STORAGE_SCHEMA_VERSION - 1,
+                    turn: turn.clone(),
+                },
+            )
+            .await
+            .unwrap();
+
+        store
+            .repair_bundle(&bundle, &bundle)
+            .await
+            .expect("an older stored schema resumes");
+
+        let persisted = persisted_turn(&store, "session-1", 0).await;
+        assert_eq!(
+            persisted.turn.user_message.content,
+            "prompt stored by an older build"
+        );
+        assert_eq!(
+            persisted.schema_version, SESSION_STORAGE_SCHEMA_VERSION,
+            "the rewritten turn carries the current storage schema"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_newer_stored_turn_schema_is_refused_on_its_own_terms() {
+        // Blocks the regression where a turn written by a newer build is reported as a changed
+        // Session (and so can never be told apart from real history drift): the storage schema is
+        // its own refusal and writes nothing.
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let turn = imported_turn("session-1", 0, "prompt from a newer build");
+        let bundle = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![turn.clone()],
+        };
+        store.write_bundle_atomic(&bundle).await.unwrap();
+        store
+            .json_store
+            .write_atomic_strict(
+                &store.layout.turn_path("session-1", 0),
+                &StoredDialogTurnFile {
+                    schema_version: SESSION_STORAGE_SCHEMA_VERSION + 1,
+                    turn: turn.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        write_repair_journal(&store, "session-1", &bundle, &bundle).await;
+        let before = session_bytes(&store, "session-1");
+
+        let error = store
+            .resume_bundle_repair("session-1")
+            .await
+            .expect_err("a newer stored schema is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("storage schema"),
+            "the schema fact is reported on its own: {message}"
+        );
+        assert!(
+            !message.contains("history changed"),
+            "a schema refusal is not a history change: {message}"
+        );
+        assert_eq!(
+            session_bytes(&store, "session-1"),
+            before,
+            "a refused resume writes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_first_repair_accepts_a_labelled_source_against_a_sanitized_session() {
+        // Blocks the regression where the first repair of an imported Session is refused because
+        // the preparing client's bundle still carries the provenance record that the import already
+        // removed: authorization compares turn content, so the record on either side is ignored.
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let mut turn = imported_turn("session-1", 0, "prompt imported with a label");
+        turn.user_message.metadata = Some(serde_json::json!({
+            USER_MESSAGE_PROVENANCE_METADATA_KEY: {
+                "schema_version": 1,
+                "kind": "desktop_ui",
+            },
+        }));
+        let labelled = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![turn],
+        };
+        store.write_bundle_atomic(&labelled).await.unwrap();
+        assert!(
+            stored_provenance_record(&store, "session-1", 0)
+                .await
+                .is_none(),
+            "the import boundary sanitizes the record the client prepared"
+        );
+
+        // The repair is prepared from the labelled source and appends one new turn.
+        let mut after = labelled.clone();
+        let appended = imported_turn("session-1", 1, "prompt appended by the repair");
+        after.turns.push(appended);
+        after.metadata.turn_count = 2;
+        after.metadata.message_count = 2;
+        store
+            .repair_bundle(&labelled, &after)
+            .await
+            .expect("the first repair of a sanitized Session is authorized");
+
+        assert!(
+            stored_provenance_record(&store, "session-1", 0)
+                .await
+                .is_none(),
+            "the repair never resurrects the prepared label"
+        );
+        let first = persisted_turn(&store, "session-1", 0).await;
+        assert_eq!(
+            first.turn.user_message.content, "prompt imported with a label",
+            "the existing turn keeps its content"
+        );
+        let appended_turn = persisted_turn(&store, "session-1", 1).await;
+        assert_eq!(
+            appended_turn.turn.user_message.content, "prompt appended by the repair",
+            "the appended turn is written"
+        );
+        assert_eq!(
+            appended_turn.turn.turn_id, "session-1-turn-1",
+            "the appended turn keeps its identity"
+        );
+        let reloaded = store.load_bundle("session-1").await.unwrap().unwrap();
+        assert_eq!(reloaded.turns.len(), 2, "both turns are readable");
+        assert_eq!(reloaded.metadata.turn_count, 2, "the repair committed its metadata");
+
+        // Authorization still refuses real content drift: a stored turn that matches neither side
+        // of the prepared repair is not a sanitized label, it is a changed Session.
+        let mut drift_turn = imported_turn("session-2", 0, "prompt prepared for repair");
+        drift_turn.user_message.metadata = Some(serde_json::json!({
+            USER_MESSAGE_PROVENANCE_METADATA_KEY: {
+                "schema_version": 1,
+                "kind": "desktop_ui",
+            },
+        }));
+        let drift_before = OfflineSessionBundle {
+            metadata: import_metadata("session-2", 1),
+            turns: vec![drift_turn],
+        };
+        store.write_bundle_atomic(&drift_before).await.unwrap();
+        let mut drift_after = drift_before.clone();
+        drift_after.turns[0].user_message.content = "prompt rewritten by the repair".into();
+        let mut edited = imported_turn("session-2", 0, "prompt edited after preparation");
+        edited.user_message.metadata = Some(serde_json::json!({}));
+        store
+            .json_store
+            .write_atomic_strict(
+                &store.layout.turn_path("session-2", 0),
+                &StoredDialogTurnFile::new(edited),
+            )
+            .await
+            .unwrap();
+
+        let drift_error = store
+            .repair_bundle(&drift_before, &drift_after)
+            .await
+            .expect_err("a changed Session is refused");
+        assert!(
+            drift_error
+                .to_string()
+                .contains("The Session changed before history repair"),
+            "content drift is still refused by the authorization check: {drift_error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_stored_schema_is_validated_before_turn_equivalence() {
+        // The storage schema is an independent validation, not a by-product of turn equivalence: an
+        // older stored schema is accepted on its own terms and resumes, while a schema newer than
+        // this build refuses with the schema-specific refusal even though the turn content still
+        // matches both sides of the prepared repair, so the schema answer is produced before any
+        // equivalence answer would be.
+        let turn = imported_turn("session-a", 0, "prompt with an old but known schema");
+        let bundle = OfflineSessionBundle {
+            metadata: import_metadata("session-a", 1),
+            turns: vec![turn.clone()],
+        };
+        let older = tempfile::tempdir().unwrap();
+        let older_store = OfflineSessionImportStore::new(older.path());
+        older_store.write_bundle_atomic(&bundle).await.unwrap();
+        older_store
+            .json_store
+            .write_atomic_strict(
+                &older_store.layout.turn_path("session-a", 0),
+                &StoredDialogTurnFile {
+                    schema_version: SESSION_STORAGE_SCHEMA_VERSION - 1,
+                    turn: turn.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        write_repair_journal(&older_store, "session-a", &bundle, &bundle).await;
+        assert!(
+            older_store
+                .resume_bundle_repair("session-a")
+                .await
+                .expect("an older stored schema resumes"),
+            "the prepared repair of an older stored turn is applied"
+        );
+        let resumed = persisted_turn(&older_store, "session-a", 0).await;
+        assert_eq!(
+            resumed.turn.user_message.content,
+            "prompt with an old but known schema",
+            "the older turn's content survives the repair"
+        );
+        assert_eq!(
+            resumed.schema_version, SESSION_STORAGE_SCHEMA_VERSION,
+            "the rewritten turn carries the current storage schema"
+        );
+
+        let turn = imported_turn("session-b", 0, "prompt with a future schema");
+        let bundle = OfflineSessionBundle {
+            metadata: import_metadata("session-b", 1),
+            turns: vec![turn.clone()],
+        };
+        let newer = tempfile::tempdir().unwrap();
+        let newer_store = OfflineSessionImportStore::new(newer.path());
+        newer_store.write_bundle_atomic(&bundle).await.unwrap();
+        newer_store
+            .json_store
+            .write_atomic_strict(
+                &newer_store.layout.turn_path("session-b", 0),
+                &StoredDialogTurnFile {
+                    schema_version: SESSION_STORAGE_SCHEMA_VERSION + 1,
+                    turn: turn.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        write_repair_journal(&newer_store, "session-b", &bundle, &bundle).await;
+        let before = session_bytes(&newer_store, "session-b");
+
+        let error = newer_store
+            .resume_bundle_repair("session-b")
+            .await
+            .expect_err("a newer stored schema is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("storage schema"),
+            "the schema refusal answers first, on its own terms: {message}"
+        );
+        assert!(
+            !message.contains("history changed"),
+            "an equal-content turn is never reported as changed history: {message}"
+        );
+        assert_eq!(
+            session_bytes(&newer_store, "session-b"),
+            before,
+            "the schema refusal writes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_turn_does_not_inherit_the_stored_provenance() {
+        // Blocks the regression where a rewritten turn keeps the stored record: changed text is a
+        // new record, so the old label must not ride along with it.
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let attested = locally_attested_turn("session-1", 0, "prompt the user typed here");
+        let bundle = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![attested.clone()],
+        };
+        store.write_bundle_atomic(&bundle).await.unwrap();
+        store
+            .json_store
+            .write_atomic_strict(
+                &store.layout.turn_path("session-1", 0),
+                &StoredDialogTurnFile::new(attested.clone()),
+            )
+            .await
+            .unwrap();
+
+        let mut after = bundle.clone();
+        after.turns[0].user_message.content = "prompt the user typed here, corrected".into();
+        after.turns[0].user_message.metadata = None;
+        store
+            .repair_bundle(&bundle, &after)
+            .await
+            .expect("the repair applies");
+
+        let persisted = persisted_turn(&store, "session-1", 0).await;
+        assert_eq!(
+            persisted.turn.user_message.content,
+            "prompt the user typed here, corrected",
+            "the changed text is written"
+        );
+        assert!(
+            persisted.turn.user_message.metadata.is_none(),
+            "a changed turn carries no provenance record"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_imported_turn_loses_the_owner_written_provenance() {
+        // Blocks the regression where a bundle's own source attestation survives the import and
+        // makes another installation's text look like a submission this user made: an imported
+        // record is never evidence, so the provenance key must not reach the persisted turn.
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let mut turn = imported_turn("session-1", 0, "prompt from another machine");
+        turn.user_message.metadata = Some(serde_json::json!({
+            "customKey": { "nested": [1, 2, 3] },
+            USER_MESSAGE_PROVENANCE_METADATA_KEY: owner_written_provenance(),
+            "anotherKey": "kept",
+        }));
+        let bundle = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![turn],
+        };
+        store.write_bundle_atomic(&bundle).await.unwrap();
+
+        let persisted = persisted_turn(&store, "session-1", 0).await;
+        let metadata = persisted
+            .turn
+            .user_message
+            .metadata
+            .as_ref()
+            .expect("the remaining keys keep the metadata object");
+        assert!(
+            metadata.get(USER_MESSAGE_PROVENANCE_METADATA_KEY).is_none(),
+            "an imported record never keeps the source another build attached"
+        );
+        assert_eq!(
+            metadata.get("customKey"),
+            Some(&serde_json::json!({ "nested": [1, 2, 3] })),
+            "every other metadata key survives verbatim"
+        );
+        assert_eq!(
+            metadata.get("anotherKey"),
+            Some(&serde_json::json!("kept")),
+            "the strip removes exactly one key"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_imported_turn_without_provenance_is_unchanged() {
+        // Blocks the regression where the strip normalizes a record it has nothing to strip: a turn
+        // without metadata is written exactly as it came in, never wrapped into an empty object.
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let turn = imported_turn("session-1", 0, "prompt without metadata");
+        let bundle = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![turn],
+        };
+        store.write_bundle_atomic(&bundle).await.unwrap();
+
+        let persisted = persisted_turn(&store, "session-1", 0).await;
+        assert!(
+            persisted.turn.user_message.metadata.is_none(),
+            "an absent metadata value stays absent"
+        );
+        assert!(
+            same_record(&persisted, &StoredDialogTurnFile::new(bundle.turns[0].clone())),
+            "the persisted record is the bundle's record, unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_object_metadata_value_is_preserved() {
+        // Blocks the regression where the strip normalizes or drops a caller value it cannot edit:
+        // a metadata value that is not an object is written exactly as the bundle carries it.
+        for value in [
+            serde_json::json!("provenance is a string"),
+            serde_json::json!([USER_MESSAGE_PROVENANCE_METADATA_KEY]),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = OfflineSessionImportStore::new(temp.path());
+            let mut turn = imported_turn("session-1", 0, "prompt with an odd metadata value");
+            turn.user_message.metadata = Some(value.clone());
+            let bundle = OfflineSessionBundle {
+                metadata: import_metadata("session-1", 1),
+                turns: vec![turn],
+            };
+            store.write_bundle_atomic(&bundle).await.unwrap();
+
+            let persisted = persisted_turn(&store, "session-1", 0).await;
+            assert_eq!(
+                persisted.turn.user_message.metadata,
+                Some(value),
+                "a value the strip cannot edit is preserved byte for byte"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_import_path_still_writes_every_turn() {
+        // Blocks the regression where the strip reaches past metadata: the import still writes
+        // every turn of the bundle, with its ids, its positions and its text, in bundle order.
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let turns: Vec<DialogTurnData> = (0..3)
+            .map(|index| {
+                let mut turn = imported_turn("session-1", index, &format!("prompt {index}"));
+                turn.user_message.metadata = Some(serde_json::json!({
+                    USER_MESSAGE_PROVENANCE_METADATA_KEY: owner_written_provenance(),
+                }));
+                turn
+            })
+            .collect();
+        let ids: Vec<String> = turns.iter().map(|turn| turn.turn_id.clone()).collect();
+        let texts: Vec<String> = turns
+            .iter()
+            .map(|turn| turn.user_message.content.clone())
+            .collect();
+        let bundle = OfflineSessionBundle {
+            metadata: import_metadata("session-1", turns.len()),
+            turns,
+        };
+        store.write_bundle_atomic(&bundle).await.unwrap();
+
+        let loaded = store
+            .load_bundle("session-1")
+            .await
+            .unwrap()
+            .expect("the imported Session is readable");
+        assert_eq!(loaded.turns.len(), 3, "every turn of the bundle is written");
+        assert_eq!(
+            loaded
+                .turns
+                .iter()
+                .map(|turn| turn.turn_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "the positions are unchanged"
+        );
+        assert_eq!(
+            loaded
+                .turns
+                .iter()
+                .map(|turn| turn.turn_id.clone())
+                .collect::<Vec<_>>(),
+            ids,
+            "the ids are unchanged"
+        );
+        assert_eq!(
+            loaded
+                .turns
+                .iter()
+                .map(|turn| turn.user_message.content.clone())
+                .collect::<Vec<_>>(),
+            texts,
+            "the text is unchanged"
+        );
     }
 }

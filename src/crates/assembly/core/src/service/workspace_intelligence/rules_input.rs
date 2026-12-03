@@ -974,4 +974,51 @@ mod tests {
             );
         }
     }
+
+    /// Blocks the regression where an imported record's own attached source survives the import
+    /// boundary and becomes rules-learning input: the persisted turn carries no provenance key, so
+    /// the projection refuses it as missing provenance while the same record before the import is
+    /// admitted.
+    #[tokio::test]
+    async fn an_imported_turn_is_not_learnable() {
+        use openbitfun_services_core::session::{
+            OfflineSessionBundle, OfflineSessionImportStore, SessionMetadata, SessionStorageLayout,
+            StoredDialogTurnFile,
+        };
+
+        let turn = eligible_turn("prompt written by another installation");
+        let mut metadata = SessionMetadata::new(
+            SESSION_ID.to_owned(),
+            "Imported Session".to_owned(),
+            "Standard".to_owned(),
+            "model".to_owned(),
+        );
+        metadata.turn_count = 1;
+        metadata.message_count = 1;
+        let bundle = OfflineSessionBundle {
+            metadata,
+            turns: vec![turn.clone()],
+        };
+        assert!(
+            project_turn(&turn, &session(), &bounds()).is_ok(),
+            "the control: the same record is admitted before it crosses the import boundary"
+        );
+
+        let temp = tempfile::tempdir().expect("a temporary Sessions root");
+        OfflineSessionImportStore::new(temp.path())
+            .write_bundle_atomic(&bundle)
+            .await
+            .expect("the bundle imports");
+        let path = SessionStorageLayout::new(temp.path()).turn_path(SESSION_ID, turn.turn_index);
+        let persisted: StoredDialogTurnFile = serde_json::from_slice(
+            &std::fs::read(&path).expect("the imported turn file is written"),
+        )
+        .expect("the imported turn file decodes");
+
+        assert_eq!(
+            rejection_reason(&persisted.turn, &session(), &bounds()),
+            RulesInputRejectionReason::MissingProvenance,
+            "an imported record cannot become learning input"
+        );
+    }
 }

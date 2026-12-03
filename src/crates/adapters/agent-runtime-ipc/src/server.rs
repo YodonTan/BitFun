@@ -572,6 +572,10 @@ async fn run_initialized_connection(
                     _ => None,
                 };
                 let side_effecting = rules.side_effecting;
+                // The last hop before the handler: a shared-Runtime IPC client decided this frame
+                // itself, so it cannot bring its own submission attestation to the writer. The
+                // routing label and priority it sent are kept; only the claim is dropped.
+                let operation = operation.without_self_reported_attestation();
                 let result =
                     tokio::time::timeout(config.request_timeout, handler.execute(operation)).await;
                 let result = match result {

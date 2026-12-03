@@ -518,7 +518,15 @@ impl DialogScheduler {
             workspace_id: None,
             remote_connection_id: binding.config.remote_connection_id.clone(),
             remote_ssh_host: binding.config.remote_ssh_host.clone(),
-            policy: DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi),
+            // This host queue accepts submissions from every transport (the
+            // local UI, a remote controller, a peer host, a scripted client)
+            // and the queued message carries no original source, so the host
+            // cannot attest one. Keep the user-work routing label and clear the
+            // attestation: a queued message persists unattested instead of
+            // claiming a desktop UI submission the enqueuing transport may
+            // never have made.
+            policy: DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi)
+                .without_source_attestation(),
             execution: Default::default(),
             output_schema: None,
             reply_route: None,

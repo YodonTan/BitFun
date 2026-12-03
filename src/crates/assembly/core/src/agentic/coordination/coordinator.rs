@@ -2080,6 +2080,66 @@ impl ConversationCoordinator {
         }
     }
 
+    /// Owner-written provenance for a user-role message admitted through a
+    /// product submission path.
+    ///
+    /// The submission owner writes this key on top of the caller metadata, so
+    /// a caller-supplied value for it never survives as if the owner had
+    /// written it. A submission whose source is unknown stays unattested
+    /// instead of being guessed: an absent record is the only unattested
+    /// state, so a caller-supplied one is removed rather than kept.
+    ///
+    /// Only a written record may change the caller metadata shape. Without a
+    /// source, `None` stays `None` and a non-object caller value is returned
+    /// verbatim instead of being wrapped as `raw_metadata`, because nothing was
+    /// recorded where the caller had nothing.
+    fn user_message_metadata_with_provenance(
+        user_message_metadata: Option<serde_json::Value>,
+        source: Option<openbitfun_runtime_ports::AgentSubmissionSource>,
+    ) -> Option<serde_json::Value> {
+        use openbitfun_core_types::user_message_provenance::{
+            UserMessageProvenance, CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+            USER_MESSAGE_PROVENANCE_METADATA_KEY,
+        };
+
+        let record = source.map(|source| {
+            UserMessageProvenance {
+                schema_version: CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+                kind: user_message_submission_kind_from_source(source),
+            }
+            .encode()
+        });
+
+        match (user_message_metadata, record) {
+            // Nothing was recorded and nothing had to be recorded: the turn
+            // keeps exactly the metadata shape it had before this record
+            // existed, so unattested turns do not gain an empty object.
+            (None, None) => None,
+            (None, Some(record)) => {
+                let mut metadata = serde_json::Map::new();
+                metadata.insert(USER_MESSAGE_PROVENANCE_METADATA_KEY.to_string(), record);
+                Some(serde_json::Value::Object(metadata))
+            }
+            // A caller value that is not an object is not ours to normalize
+            // when no record is written.
+            (Some(metadata), None) if !metadata.is_object() => Some(metadata),
+            (Some(metadata), record) => {
+                let mut metadata = Self::ensure_user_message_metadata_object(Some(metadata));
+                if let Some(object) = metadata.as_object_mut() {
+                    match record {
+                        Some(record) => {
+                            object.insert(USER_MESSAGE_PROVENANCE_METADATA_KEY.to_string(), record);
+                        }
+                        None => {
+                            object.remove(USER_MESSAGE_PROVENANCE_METADATA_KEY);
+                        }
+                    }
+                }
+                Some(metadata)
+            }
+        }
+    }
+
     fn copy_output_schema_context(
         context: &mut HashMap<String, String>,
         metadata: Option<&serde_json::Value>,
@@ -4762,7 +4822,10 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             remote_connection_id,
             remote_ssh_host,
             submission_policy,
-            user_message_metadata,
+            Self::user_message_metadata_with_provenance(
+                user_message_metadata,
+                submission_policy.attested_trigger_source(),
+            ),
             Vec::new(),
             false,
         )
@@ -5416,7 +5479,10 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             remote_connection_id,
             remote_ssh_host,
             submission_policy,
-            user_message_metadata,
+            Self::user_message_metadata_with_provenance(
+                user_message_metadata,
+                submission_policy.attested_trigger_source(),
+            ),
             prepended_messages,
             false,
         )
@@ -5449,7 +5515,10 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             remote_connection_id,
             remote_ssh_host,
             submission_policy,
-            user_message_metadata,
+            Self::user_message_metadata_with_provenance(
+                user_message_metadata,
+                submission_policy.attested_trigger_source(),
+            ),
             Vec::new(),
             false,
         )
@@ -5483,7 +5552,10 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             remote_connection_id,
             remote_ssh_host,
             submission_policy,
-            user_message_metadata,
+            Self::user_message_metadata_with_provenance(
+                user_message_metadata,
+                submission_policy.attested_trigger_source(),
+            ),
             prepended_messages,
             false,
         )
@@ -15115,11 +15187,28 @@ impl openbitfun_runtime_ports::AgentSubmissionPort for ConversationCoordinator {
         } else {
             Some(serde_json::Value::Object(request.metadata.clone()))
         };
+        // `request.source` is this port's routing label, never an attestation.
+        // Whoever calls the port declares it, and an external transport can
+        // declare anything, so the owner records no provenance from it. The
+        // desktop UI does not submit through this port at all: it reaches the
+        // record through the dialog entry whose policy attests `DesktopUi`, so
+        // no trusted caller loses a record here.
+        //
+        // The label still routes exactly as before, and the caller-supplied
+        // metadata still loses its record key: the owner writes provenance or
+        // removes it, and never forwards a caller's claim.
+        let user_message_metadata =
+            Self::user_message_metadata_with_provenance(user_message_metadata, None);
 
-        self.start_dialog_turn(
+        // The dialog-submission wrapper derives the provenance from its
+        // submission policy, which here would carry the synthesized `Bot`
+        // fallback above. Call the shared start entry with the owner-written
+        // metadata instead so the unknown caller keeps no record.
+        self.start_dialog_turn_internal(
             request.session_id,
             request.message.clone(),
             Some(request.message),
+            None,
             Some(turn_id.clone()),
             session.agent_type.clone(),
             session.config.workspace_path.clone(),
@@ -15127,6 +15216,8 @@ impl openbitfun_runtime_ports::AgentSubmissionPort for ConversationCoordinator {
             session.config.remote_ssh_host.clone(),
             DialogSubmissionPolicy::for_source(trigger_source),
             user_message_metadata,
+            Vec::new(),
+            false,
         )
         .await
         .map_err(|error| {
@@ -15177,6 +15268,29 @@ impl openbitfun_runtime_ports::AgentSubmissionPort for ConversationCoordinator {
                     error.to_string(),
                 )
             })
+    }
+}
+
+/// Projects the submission port's source onto the persisted provenance kind.
+///
+/// The projection lives with the submission owner because `runtime-ports`
+/// already depends on `core-types`; the reverse edge would be a dependency
+/// cycle.
+fn user_message_submission_kind_from_source(
+    source: openbitfun_runtime_ports::AgentSubmissionSource,
+) -> openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind {
+    use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind as Kind;
+    use openbitfun_runtime_ports::AgentSubmissionSource as Source;
+
+    match source {
+        Source::DesktopUi => Kind::DesktopUi,
+        Source::DesktopApi => Kind::DesktopApi,
+        Source::AgentSession => Kind::AgentSession,
+        Source::ScheduledJob => Kind::ScheduledJob,
+        Source::RemoteRelay => Kind::RemoteRelay,
+        Source::Bot => Kind::Bot,
+        Source::Cli => Kind::Cli,
+        Source::SdkHost => Kind::SdkHost,
     }
 }
 

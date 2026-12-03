@@ -690,6 +690,21 @@ fn create_operation(workspace: &Path, name: &str) -> RuntimeIpcOperation {
 }
 
 fn submit_operation(workspace: &Path, session_id: &str, turn_id: &str) -> RuntimeIpcOperation {
+    submit_operation_with_policy(
+        workspace,
+        session_id,
+        turn_id,
+        DialogSubmissionPolicy::for_source(AgentSubmissionSource::Cli),
+    )
+}
+
+/// One submit exactly as a shared-Runtime IPC client would build it, with the policy it chose.
+fn submit_operation_with_policy(
+    workspace: &Path,
+    session_id: &str,
+    turn_id: &str,
+    policy: DialogSubmissionPolicy,
+) -> RuntimeIpcOperation {
     RuntimeIpcOperation::SubmitTurn {
         request: AgentDialogTurnRequest {
             session_id: session_id.to_string(),
@@ -703,13 +718,150 @@ fn submit_operation(workspace: &Path, session_id: &str, turn_id: &str) -> Runtim
             workspace_id: None,
             remote_connection_id: None,
             remote_ssh_host: None,
-            policy: DialogSubmissionPolicy::for_source(AgentSubmissionSource::Cli),
+            policy,
             reply_route: None,
             prepended_reminders: Vec::new(),
             attachments: Vec::new(),
             metadata: Map::new(),
         },
     }
+}
+
+/// The submit the fake handler actually received, so a test can inspect the policy that reached it.
+fn received_submit(handler: &FakeHandler) -> AgentDialogTurnRequest {
+    let calls = handler.calls.lock().expect("calls");
+    calls
+        .iter()
+        .find_map(|call| match call {
+            RuntimeIpcOperation::SubmitTurn { request } => Some(request.clone()),
+            _ => None,
+        })
+        .expect("the handler received a submit")
+}
+
+/// Blocks a shared-Runtime IPC client claiming a submission attestation for itself: the frame it
+/// sends says `sourceAttested: true`, but the handler must receive it unattested while the routing
+/// label and the queue priority it sent are kept exactly.
+#[tokio::test]
+async fn a_submit_turn_over_ipc_cannot_claim_attestation() {
+    use openbitfun_runtime_ports::DialogQueuePriority;
+
+    let handler = Arc::new(FakeHandler::default());
+    let server = TestServer::start(server_config(), handler.clone()).await;
+    let mut client = server.connect("claiming-controller").await;
+    expect_response(
+        &mut client,
+        2,
+        restore_operation(server.workspace.path(), "session-a"),
+    )
+    .await;
+
+    let claiming = submit_operation_with_policy(
+        server.workspace.path(),
+        "session-a",
+        "turn-a",
+        DialogSubmissionPolicy::new(
+            AgentSubmissionSource::DesktopUi,
+            DialogQueuePriority::High,
+        ),
+    );
+    let frame = RuntimeIpcFrame::Request {
+        request_id: 3,
+        operation: claiming,
+    };
+    // The client really does claim attestation on the wire before the server sees it.
+    let wire = serde_json::to_value(&frame).expect("serialize claiming frame");
+    assert_eq!(
+        wire["operation"]["request"]["policy"]["sourceAttested"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        wire["operation"]["request"]["policy"]["triggerSource"],
+        serde_json::json!("desktop_ui")
+    );
+    assert_eq!(
+        wire["operation"]["request"]["policy"]["queuePriority"],
+        serde_json::json!("high")
+    );
+    write_frame(&mut client, &frame).await.expect("write claiming submit");
+    assert!(matches!(
+        read_frame(&mut client).await.expect("submit response"),
+        RuntimeIpcFrame::Response {
+            result: RuntimeIpcOperationResult::TurnAccepted { .. },
+            ..
+        }
+    ));
+
+    wait_for_calls(&handler, |calls| {
+        calls
+            .iter()
+            .any(|call| matches!(call, RuntimeIpcOperation::SubmitTurn { .. }))
+    })
+    .await;
+    let received = received_submit(&handler);
+    assert!(
+        !received.policy.source_attested,
+        "a shared-Runtime IPC client cannot attest a submission to the writer"
+    );
+    assert_eq!(
+        received.policy.trigger_source,
+        AgentSubmissionSource::DesktopUi,
+        "the routing label the client sent is kept"
+    );
+    assert_eq!(
+        received.policy.queue_priority,
+        DialogQueuePriority::High,
+        "the queue priority the client sent is kept"
+    );
+    assert_eq!(received.policy.attested_trigger_source(), None);
+    drop(client);
+    server.finish().await;
+}
+
+/// Blocks a normalizer that changes anything else: an already unattested submit keeps its label,
+/// its priority and every other field exactly as the client sent them.
+#[tokio::test]
+async fn an_unattested_submit_turn_is_unchanged() {
+    use openbitfun_runtime_ports::DialogQueuePriority;
+
+    let handler = Arc::new(FakeHandler::default());
+    let server = TestServer::start(server_config(), handler.clone()).await;
+    let mut client = server.connect("unattested-controller").await;
+    expect_response(
+        &mut client,
+        2,
+        restore_operation(server.workspace.path(), "session-a"),
+    )
+    .await;
+
+    let unattested = submit_operation_with_policy(
+        server.workspace.path(),
+        "session-a",
+        "turn-a",
+        DialogSubmissionPolicy::for_source(AgentSubmissionSource::DesktopApi)
+            .without_source_attestation(),
+    );
+    expect_response(&mut client, 3, unattested.clone()).await;
+
+    wait_for_calls(&handler, |calls| {
+        calls
+            .iter()
+            .any(|call| matches!(call, RuntimeIpcOperation::SubmitTurn { .. }))
+    })
+    .await;
+    let received = RuntimeIpcOperation::SubmitTurn {
+        request: received_submit(&handler),
+    };
+    assert_eq!(
+        received, unattested,
+        "an unattested submit passes through the server unchanged"
+    );
+    assert_eq!(
+        received_submit(&handler).policy.queue_priority,
+        DialogQueuePriority::Normal
+    );
+    drop(client);
+    server.finish().await;
 }
 
 fn steer_operation(session_id: &str, turn_id: &str) -> RuntimeIpcOperation {

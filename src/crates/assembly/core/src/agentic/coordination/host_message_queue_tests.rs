@@ -1765,3 +1765,83 @@ async fn host_queue_reorder_rejects_invalid_targets_without_losing_work() {
         Some("only")
     );
 }
+
+/// Blocks a queued message becoming a desktop UI submission.
+///
+/// The host queue accepts work from every transport (local UI, remote
+/// controller, peer host, scripted client) and the queued message carries no
+/// original source, so a turn it starts must persist no provenance record. The
+/// assertion reads the turn back from the record the persistence owner wrote.
+#[test]
+fn host_queue_submission_persists_no_provenance_record() {
+    use openbitfun_core_types::user_message_provenance::{
+        UserMessageProvenance, USER_MESSAGE_PROVENANCE_METADATA_KEY,
+    };
+
+    run_host_queue_lifecycle_test(|| async {
+        let (scheduler, sessions, _, root) = test_scheduler_with_persistence(true);
+        let id = "host-queue-session";
+        let workspace = fixture_workspace_dir(root.path().join("queue-provenance"));
+        sessions
+            .create_session_with_id(
+                Some(id.into()),
+                "Queue provenance".into(),
+                "Standard".into(),
+                SessionConfig {
+                    tool_presentation_mode: Default::default(),
+                    workspace_path: Some(workspace.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        TEST_MODEL_RESOLUTION_AI_CONFIG
+            .scope(
+                host_queue_lifecycle_model(),
+                sessions.update_session_model_id(id, "queue-lifecycle-model"),
+            )
+            .await
+            .unwrap();
+        let epoch = scheduler
+            .manage_host_queue(request(None, Action::List))
+            .await
+            .unwrap()
+            .queue_epoch;
+        let submit = request(
+            Some(&epoch),
+            Action::Submit {
+                message: message("queued-provenance"),
+            },
+        );
+        let accepted = TEST_MODEL_RESOLUTION_AI_CONFIG
+            .scope(
+                host_queue_lifecycle_model(),
+                Box::pin(scheduler.execute_queue_request(submit)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.receipt.unwrap().status, Status::Started);
+
+        let storage = sessions.effective_session_storage_path(id).await.unwrap();
+        let queued = sessions
+            .persistence_manager()
+            .load_dialog_turn(&storage, id, 0)
+            .await
+            .unwrap()
+            .expect("the queued submission must be persisted before it executes");
+        assert_eq!(queued.turn_id, "queued-provenance");
+        assert_eq!(queued.user_message.content, "follow up while offline");
+        let metadata = queued.user_message.metadata.as_ref();
+        assert!(
+            metadata
+                .and_then(|metadata| metadata.get(USER_MESSAGE_PROVENANCE_METADATA_KEY))
+                .is_none(),
+            "the host queue cannot attest who submitted, so it must write no record"
+        );
+        assert_eq!(UserMessageProvenance::from_metadata(metadata), None);
+        let _ = scheduler
+            .coordinator
+            .cancel_dialog_turn(id, "queued-provenance")
+            .await;
+    });
+}

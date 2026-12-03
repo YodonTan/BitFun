@@ -210,6 +210,23 @@ impl RuntimeIpcOperation {
         )
     }
 
+    /// Drops a submission attestation this transport cannot vouch for.
+    ///
+    /// A shared-Runtime IPC client builds its own frame, so it could otherwise claim that a human
+    /// submitted through any surface it names. The routing label and the queue priority it sent are
+    /// kept exactly - they select queue priority and per-source turn behavior - but the claim that
+    /// the label is a truthful attestation is dropped, so a submission cannot arrive over this
+    /// transport already attested. Every other operation is returned untouched.
+    pub(crate) fn without_self_reported_attestation(self) -> Self {
+        match self {
+            Self::SubmitTurn { mut request } => {
+                request.policy = request.policy.without_source_attestation();
+                Self::SubmitTurn { request }
+            }
+            other => other,
+        }
+    }
+
     pub fn session_id(&self) -> Option<&str> {
         match self {
             Self::ListAgentModes {

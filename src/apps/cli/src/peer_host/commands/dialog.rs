@@ -137,6 +137,17 @@ fn peer_image_attachments(request: &Value) -> Result<Vec<AgentInputAttachment>, 
         .collect()
 }
 
+/// Submission policy for a dialog turn a controller asks this peer host to run.
+///
+/// The text comes from a controller's human action, but this process is only the
+/// host that executes it: the controller's surface (desktop, CLI, mobile) never
+/// reaches this boundary, and none of them is a direct action in the desktop UI.
+/// Keep the user-work routing label and record no provenance rather than
+/// claiming a desktop UI submission this host cannot vouch for.
+fn peer_dialog_submission_policy() -> DialogSubmissionPolicy {
+    DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi).without_source_attestation()
+}
+
 pub(crate) async fn start_dialog_turn(
     state: &PeerHostState,
     args: &Value,
@@ -287,7 +298,7 @@ async fn submit_admitted_dialog_turn(
         );
     }
 
-    let policy = DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi);
+    let policy = peer_dialog_submission_policy();
     let submit_result = state
         .agent_runtime
         .submit_dialog_turn(AgentDialogTurnRequest {
@@ -632,8 +643,8 @@ mod tests {
 
     use super::{
         accept_duplicate_submission, dialog_submission_slot, parse_user_answer_submission,
-        peer_dialog_metadata, settle_dialog_submission, DialogSubmissionFailure,
-        DIALOG_SUBMISSION_TTL,
+        peer_dialog_metadata, peer_dialog_submission_policy, settle_dialog_submission,
+        DialogSubmissionFailure, DialogTriggerSource, DIALOG_SUBMISSION_TTL,
     };
 
     #[test]
@@ -641,6 +652,18 @@ mod tests {
         // Five 120 s attempts plus 0.5 + 1 + 2 + 4 s of backoff.
         let controller_budget = std::time::Duration::from_millis(5 * 120_000 + 7_500);
         assert!(DIALOG_SUBMISSION_TTL > controller_budget);
+    }
+
+    /// Blocks a peer host attesting a desktop UI submission.
+    ///
+    /// A proxied controller action is not a direct action in the desktop UI, so
+    /// the turn keeps the user-work routing label while the persisted provenance
+    /// stays absent.
+    #[test]
+    fn proxied_dialog_turns_route_as_user_work_and_attest_no_source() {
+        let policy = peer_dialog_submission_policy();
+        assert_eq!(policy.attested_trigger_source(), None);
+        assert_eq!(policy.trigger_source, DialogTriggerSource::DesktopUi);
     }
 
     #[test]

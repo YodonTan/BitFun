@@ -150,6 +150,27 @@ fn build_app_runtime_with_queue() -> (OpenBitFunAppRuntime, Arc<EventQueue>) {
     )
 }
 
+/// Like [`build_app_runtime`] but also hands back the recording submission
+/// provider, so a test can assert what actually reached the runtime port.
+fn build_app_runtime_with_submission_provider() -> (
+    OpenBitFunAppRuntime,
+    Arc<ExampleAgentProvider>,
+) {
+    let provider = Arc::new(ExampleAgentProvider::default());
+    let events = AgentEventStream::new();
+    let runtime = AgentRuntimeBuilder::new()
+        .with_submission_port(provider.clone())
+        .with_dialog_turn_port(provider.clone())
+        .with_event_stream(events)
+        .build()
+        .expect("runtime should build with submission + dialog turn ports");
+    let event_queue = Arc::new(EventQueue::new(EventQueueConfig::default()));
+    (
+        OpenBitFunAppRuntime::new(runtime, AgentEventSource::new(event_queue)),
+        provider,
+    )
+}
+
 #[derive(Debug, Default)]
 struct SessionControlProvider {
     renamed: Mutex<Vec<AgentSessionRenameRequest>>,
@@ -1523,6 +1544,64 @@ async fn submit_turn_surfaces_provider_result() {
                 })
                 .await;
             assert!(result.is_ok(), "{result:?}");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn submission_entry_points_forward_the_client_routing_label() {
+    // Both external submission entry points carry a client-supplied `source`,
+    // and the runtime submission owner uses it as a routing label only: it
+    // selects queue priority and per-source turn behavior, so narrowing it here
+    // would change the route for every client that declares one. The label must
+    // therefore reach the port unchanged; that the owner writes no provenance
+    // from it is asserted against the owner itself, not here.
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let (server_transport, client_transport) = transport::in_memory_channel_pair();
+            let (runtime, provider) = build_app_runtime_with_submission_provider();
+            spawn_server(runtime, server_transport);
+
+            let result = AppClient
+                .builder()
+                .connect_with(client_transport, async |cx: ConnectionTo<AppServer>| {
+                    let _ = recv(cx.send_request(SubmitTurnMessage(AgentSubmissionRequest {
+                        session_id: "example-session".to_string(),
+                        message: "bare submission".to_string(),
+                        turn_id: None,
+                        source: Some(AgentSubmissionSource::DesktopUi),
+                        attachments: Vec::new(),
+                        metadata: Default::default(),
+                    })))
+                    .await?;
+                    let _ = recv(cx.send_request(RunMessage {
+                        session: RunSessionSpec::Existing {
+                            session_id: "example-session".to_string(),
+                        },
+                        message: "bare run".to_string(),
+                        turn_id: None,
+                        source: Some(AgentSubmissionSource::DesktopUi),
+                    }))
+                    .await?;
+                    Ok(())
+                })
+                .await;
+            assert!(result.is_ok(), "{result:?}");
+
+            let recorded = provider.submitted_turns.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                2,
+                "both entry points must still reach the submission port"
+            );
+            for request in recorded.iter() {
+                assert_eq!(
+                    request.source,
+                    Some(AgentSubmissionSource::DesktopUi),
+                    "the routing label must reach the submission owner unchanged"
+                );
+            }
         })
         .await;
 }

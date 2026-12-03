@@ -514,7 +514,7 @@ pub async fn dispatch(
                     turn_id,
                     agent_type,
                     workspace_path,
-                    DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi),
+                    rpc_dialog_submission_policy(),
                     None,
                     None,
                 )
@@ -743,6 +743,17 @@ pub async fn dispatch(
 
 // ── Helpers ───────────────────────────────────────────────────
 
+/// Submission policy for a dialog turn started through this RPC surface.
+///
+/// This dispatcher serves every WebSocket client that speaks the command
+/// protocol: the bundled frontend, a scripted automation client, a test harness.
+/// It cannot tell them apart and none of them is the desktop UI, so the turn
+/// keeps the user-work routing label and records no provenance instead of
+/// claiming a surface that did not submit it.
+fn rpc_dialog_submission_policy() -> DialogSubmissionPolicy {
+    DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi).without_source_attestation()
+}
+
 /// Extract the `request` field from params (Tauri convention: `{ request: { ... } }`).
 fn extract_request(params: &serde_json::Value) -> Result<&serde_json::Value> {
     params
@@ -761,4 +772,23 @@ fn workspace_root_from_request(workspace_path: Option<&str>) -> Option<PathBuf> 
     workspace_path
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rpc_dialog_submission_policy;
+    use openbitfun_core::agentic::coordination::DialogQueuePriority;
+
+    /// Blocks this RPC surface attesting a desktop UI submission.
+    ///
+    /// Every WebSocket client reaches the same `start_dialog_turn` handler, and
+    /// a scripted client is not a human action in the desktop UI. The turn must
+    /// still be admitted as user work, so the routing label and priority stay
+    /// while the persisted provenance stays absent.
+    #[test]
+    fn rpc_dialog_turns_route_as_user_work_and_attest_no_source() {
+        let policy = rpc_dialog_submission_policy();
+        assert_eq!(policy.attested_trigger_source(), None);
+        assert_eq!(policy.queue_priority, DialogQueuePriority::Normal);
+    }
 }

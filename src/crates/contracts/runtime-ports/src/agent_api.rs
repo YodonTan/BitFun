@@ -855,6 +855,19 @@ pub enum DialogQueuePriority {
 pub struct DialogSubmissionPolicy {
     pub trigger_source: DialogTriggerSource,
     pub queue_priority: DialogQueuePriority,
+    /// Whether `trigger_source` is a truthful attestation of who submitted.
+    ///
+    /// `trigger_source` is also a routing label that selects queue priority and
+    /// per-source turn behavior, so a transport that forwards work it did not
+    /// produce keeps the label but cannot claim it: the submission owner writes
+    /// a persisted provenance record only for an attested policy, and an
+    /// unattested one records nothing instead of naming a surface that never
+    /// submitted.
+    ///
+    /// Decoding defaults to unattested, so a policy written before this flag
+    /// existed, or by a caller that does not set it, is never an attestation.
+    #[serde(default)]
+    pub source_attested: bool,
 }
 
 impl DialogSubmissionPolicy {
@@ -865,6 +878,7 @@ impl DialogSubmissionPolicy {
         Self {
             trigger_source,
             queue_priority,
+            source_attested: true,
         }
     }
 
@@ -886,6 +900,26 @@ impl DialogSubmissionPolicy {
     pub const fn with_queue_priority(mut self, queue_priority: DialogQueuePriority) -> Self {
         self.queue_priority = queue_priority;
         self
+    }
+
+    /// Keeps the routing label and drops the attestation.
+    ///
+    /// Only a surface that receives work from somewhere else uses this: it
+    /// still routes and prioritizes the submission like the label says, and it
+    /// never makes a later reader believe that surface submitted it.
+    pub const fn without_source_attestation(mut self) -> Self {
+        self.source_attested = false;
+        self
+    }
+
+    /// The source a submission owner may persist, or `None` when this policy
+    /// declares no attestation.
+    pub const fn attested_trigger_source(&self) -> Option<DialogTriggerSource> {
+        if self.source_attested {
+            Some(self.trigger_source)
+        } else {
+            None
+        }
     }
 }
 
@@ -2250,6 +2284,62 @@ mod tests {
             Some(openbitfun_core_types::WorkspaceKind::Normal)
         );
         assert_eq!(serde_json::to_value(binding).unwrap(), current);
+    }
+
+    /// Blocks a forwarding surface inheriting an attestation it never made.
+    ///
+    /// The policy carries both the routing label and the attestation, so the
+    /// two must stay separable and decoding must fail closed: a policy that a
+    /// transport merely forwards can keep its label and still record nothing.
+    #[test]
+    fn submission_policy_attestation_stays_separate_from_the_routing_label() {
+        assert_eq!(
+            DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi)
+                .attested_trigger_source(),
+            Some(DialogTriggerSource::DesktopUi)
+        );
+        assert_eq!(
+            DialogSubmissionPolicy::new(DialogTriggerSource::ScheduledJob, DialogQueuePriority::Low)
+                .attested_trigger_source(),
+            Some(DialogTriggerSource::ScheduledJob)
+        );
+
+        let forwarded = DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi)
+            .without_source_attestation();
+        assert_eq!(forwarded.attested_trigger_source(), None);
+        assert_eq!(
+            forwarded.trigger_source,
+            DialogTriggerSource::DesktopUi,
+            "clearing the attestation keeps the routing label"
+        );
+        assert_eq!(forwarded.queue_priority, DialogQueuePriority::Normal);
+        assert_eq!(
+            forwarded
+                .with_queue_priority(DialogQueuePriority::High)
+                .attested_trigger_source(),
+            None,
+            "changing priority must not resurrect an attestation"
+        );
+
+        // A policy written before the flag existed decodes as unattested and
+        // keeps its routing facts.
+        let legacy = serde_json::json!({"triggerSource":"desktop_ui", "queuePriority":"normal"});
+        let decoded: DialogSubmissionPolicy = serde_json::from_value(legacy).unwrap();
+        assert!(!decoded.source_attested);
+        assert_eq!(decoded.attested_trigger_source(), None);
+        assert_eq!(decoded.trigger_source, DialogTriggerSource::DesktopUi);
+        assert_eq!(decoded.queue_priority, DialogQueuePriority::Normal);
+
+        // A round trip preserves an explicit attestation.
+        let attested = serde_json::json!({
+            "triggerSource":"desktop_ui", "queuePriority":"normal", "sourceAttested":true,
+        });
+        let decoded: DialogSubmissionPolicy = serde_json::from_value(attested.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), attested);
+        assert_eq!(
+            decoded.attested_trigger_source(),
+            Some(DialogTriggerSource::DesktopUi)
+        );
     }
 
     #[test]

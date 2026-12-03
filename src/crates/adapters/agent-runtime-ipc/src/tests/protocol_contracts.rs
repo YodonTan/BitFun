@@ -13,6 +13,7 @@ use openbitfun_runtime_ports::{
     AgentSessionLineageCancellationRequest, AgentSessionLineageRequest,
     AgentSessionLineageTranscriptRequest, AgentSessionModeUpdateRequest,
     AgentSessionModelUpdateRequest, AgentSessionRevertRequest, AgentSubmissionSource,
+    AgentTurnCancellationRequest, AgentUserShellCommandRequest,
     AgentWorkspaceReferenceSearchRequest, DialogSubmissionPolicy, WorkspaceDiffContent,
     WorkspaceDiffFile, WorkspaceDiffFileStatus, WorkspaceDiffSnapshot,
 };
@@ -657,4 +658,121 @@ fn workspace_identity_capability_and_legacy_serializer_are_explicit() {
         serde_json::from_value::<RuntimeIpcOperation>(json).unwrap(),
         projected
     );
+}
+
+fn submit_turn_request(policy: DialogSubmissionPolicy) -> AgentDialogTurnRequest {
+    AgentDialogTurnRequest {
+        session_id: "session-1".to_string(),
+        message: "hello".to_string(),
+        output_schema: None,
+        original_message: None,
+        turn_id: Some("turn-1".to_string()),
+        execution: Default::default(),
+        agent_type: "Standard".to_string(),
+        workspace_path: Some("D:/workspace/project".to_string()),
+        workspace_id: None,
+        remote_connection_id: None,
+        remote_ssh_host: None,
+        policy,
+        reply_route: None,
+        prepended_reminders: Vec::new(),
+        attachments: Vec::new(),
+        metadata: Map::new(),
+    }
+}
+
+/// Blocks a frame written before `source_attested` existed being read as an attestation: a policy
+/// without the flag decodes unattested and keeps the label and priority the old client sent.
+#[test]
+fn a_legacy_submit_turn_frame_without_the_flag_decodes_unattested() {
+    use openbitfun_runtime_ports::DialogQueuePriority;
+
+    let current = RuntimeIpcOperation::SubmitTurn {
+        request: submit_turn_request(DialogSubmissionPolicy::for_source(
+            AgentSubmissionSource::DesktopUi,
+        )),
+    };
+    // The exact frame an older client wrote: the policy has no `sourceAttested` member at all.
+    let mut legacy = serde_json::to_value(&current).expect("serialize submit turn");
+    let removed = legacy["request"]["policy"]
+        .as_object_mut()
+        .expect("policy object")
+        .remove("sourceAttested");
+    assert!(removed.is_some(), "the fixture really drops the flag");
+    assert_eq!(
+        legacy["request"]["policy"],
+        json!({"triggerSource": "desktop_ui", "queuePriority": "normal"})
+    );
+
+    let decoded: RuntimeIpcOperation =
+        serde_json::from_value(legacy).expect("decode legacy submit turn");
+    let RuntimeIpcOperation::SubmitTurn { request } = decoded else {
+        panic!("a submit turn stays a submit turn");
+    };
+    assert!(
+        !request.policy.source_attested,
+        "a frame without the flag is never an attestation"
+    );
+    assert_eq!(
+        request.policy.trigger_source,
+        AgentSubmissionSource::DesktopUi,
+        "the routing label survives decoding"
+    );
+    assert_eq!(request.policy.queue_priority, DialogQueuePriority::Normal);
+    assert_eq!(request.policy.attested_trigger_source(), None);
+}
+
+/// Blocks the normalizer widening beyond `SubmitTurn`: every other operation must come out with a
+/// byte-identical payload, so no other IPC path loses or gains anything.
+#[test]
+fn the_other_operations_keep_their_payloads() {
+    let operations = vec![
+        RuntimeIpcOperation::SteerTurn {
+            request: AgentDialogSteerRequest {
+                session_id: "session-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                content: "check tests".to_string(),
+                display_content: None,
+                attachments: Vec::new(),
+                metadata: Map::new(),
+            },
+        },
+        RuntimeIpcOperation::CancelTurn {
+            request: AgentTurnCancellationRequest {
+                session_id: "session-1".to_string(),
+                turn_id: Some("turn-1".to_string()),
+                source: Some(AgentSubmissionSource::DesktopUi),
+                requester_session_id: None,
+                reason: Some("user cancelled".to_string()),
+                wait_timeout_ms: None,
+                cancel_descendants: true,
+            },
+        },
+        RuntimeIpcOperation::CompactSession {
+            request: AgentSessionCompactionRequest {
+                session_id: "session-1".to_string(),
+                turn_id: "turn-1".to_string(),
+            },
+        },
+        RuntimeIpcOperation::RunUserShellCommand {
+            request: AgentUserShellCommandRequest {
+                session_id: "session-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                command: "git status --short".to_string(),
+            },
+        },
+    ];
+
+    for operation in operations {
+        let normalized = operation.clone().without_self_reported_attestation();
+        assert_eq!(
+            normalized, operation,
+            "only a submit turn can lose an attestation"
+        );
+        assert_eq!(
+            serde_json::to_value(&normalized).expect("serialize normalized"),
+            serde_json::to_value(&operation).expect("serialize original"),
+            "every other operation keeps its payload byte for byte"
+        );
+    }
 }

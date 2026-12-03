@@ -3408,4 +3408,226 @@ mod tests {
             "only derived rule text is stored"
         );
     }
+    /// The checkpoint digest of the pushed v1 document below.
+    ///
+    /// It is a golden value: the digest is computed over the canonical bytes of exactly
+    /// `(schema_version, scope, sessions, candidates, bad_inputs)`.
+    const V1_GOLDEN_CHECKPOINT: &str =
+        "af430106ddf5e592d9a4b8e8d0a3da12f77ca3fafb98357e7a648782e5bb0d45";
+
+    /// The exact document the pushed v1 sidecar writes, built by hand.
+    ///
+    /// Seven fields only - no answer storage - with a settled cursor, an accepted candidate and its
+    /// provenance, one excluded item and one recorded bad input.
+    fn pushed_v1_document() -> Value {
+        json!({
+            "schema_version": 1,
+            "scope": SCOPE,
+            "file_revision": 7,
+            "sessions": {
+                "session-1": {
+                    "settled": {
+                        "turn_index": 5,
+                        "turn_id": "turn-5",
+                        "message_id": "message-5",
+                        "revision": digest('b'),
+                    },
+                },
+            },
+            "candidates": [{
+                "candidate_id": "candidate-1",
+                "rule_text": "run the focused test first",
+                "provenance": [{
+                    "session_id": "session-1",
+                    "turn_index": 1,
+                    "turn_id": "turn-1",
+                    "message_id": "message-1",
+                    "revision": digest('c'),
+                }],
+                "conflict_target_ids": [],
+                "control_generation": 11,
+                "model_id": "model-1",
+                "source_revision": digest('a'),
+            }],
+            "excluded_overlong": [{
+                "session_id": "session-1",
+                "turn_index": 3,
+                "turn_id": "turn-3",
+                "message_id": "message-3",
+                "revision": digest('e'),
+            }],
+            "bad_inputs": [{
+                "identity": {
+                    "session_id": "session-1",
+                    "turn_index": 2,
+                    "turn_id": "turn-2",
+                    "message_id": "message-2",
+                    "revision": digest('d'),
+                },
+                "attempts": 2,
+                "reason_code": "revision_changed",
+            }],
+            "checkpoint_digest": V1_GOLDEN_CHECKPOINT,
+        })
+    }
+
+    /// Blocks a document change that makes an already pushed v1 file unreadable: the pushed shape
+    /// reads, keeps its revision, and the next mutation advances it by exactly one without losing
+    /// anything the file already held.
+    #[tokio::test]
+    async fn a_document_written_by_the_pushed_v1_shape_still_reads_back() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("rules-sidecar");
+        let store = sidecar_store(&root);
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        write_document(&root, SCOPE, &pushed_v1_document()).await;
+        let before = bytes(&root, SCOPE).await;
+
+        let snapshot = store.read(SCOPE).await.unwrap().unwrap();
+        assert_eq!(snapshot.schema_version, RULES_SIDECAR_SCHEMA_VERSION);
+        assert_eq!(snapshot.file_revision, 7, "the pushed revision is preserved");
+        assert_eq!(snapshot.sessions[SESSION].settled, Some(point(5, 'b')));
+        assert_eq!(snapshot.candidates.len(), 1);
+        assert_eq!(snapshot.candidates[0].candidate_id, "candidate-1");
+        assert_eq!(snapshot.bad_inputs.len(), 1);
+        assert_eq!(bytes(&root, SCOPE).await, before, "a read never rewrites the file");
+
+        // The next mutation continues from the pushed revision instead of resetting it.
+        let revision = applied(
+            store
+                .freeze_upper_bound(
+                    SCOPE,
+                    &expectation(Some(7)),
+                    &frozen(SESSION, Some(point(5, 'b')), point(9, 'd')),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(revision, 8, "one mutation advances the pushed revision by one");
+        let after = store.read(SCOPE).await.unwrap().unwrap();
+        assert_eq!(after.file_revision, 8);
+        assert_eq!(after.sessions[SESSION].frozen, Some(point(9, 'd')));
+        assert_eq!(
+            after.candidates, snapshot.candidates,
+            "continuing a pushed document loses no accepted candidate"
+        );
+        assert_eq!(after.bad_inputs, snapshot.bad_inputs);
+        let rewritten = document(&root, SCOPE).await;
+        let keys: BTreeSet<&str> = rewritten
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                "bad_inputs",
+                "candidates",
+                "checkpoint_digest",
+                "excluded_overlong",
+                "file_revision",
+                "schema_version",
+                "scope",
+                "sessions",
+            ]),
+            "the rewritten document keeps the pushed key set"
+        );
+    }
+
+    /// Pins the v1 checkpoint tuple with a golden digest: folding one more field into
+    /// `(schema_version, scope, sessions, candidates, bad_inputs)` changes this digest and would
+    /// make every already pushed file fail closed, so widening the tuple must be a versioned
+    /// decision.
+    #[tokio::test]
+    async fn the_v1_checkpoint_tuple_is_pinned() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("rules-sidecar");
+        let store = sidecar_store(&root);
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        write_document(&root, SCOPE, &pushed_v1_document()).await;
+
+        // The golden digest is this build's digest for that body: the hand-built file verifies.
+        assert_eq!(store.read(SCOPE).await.unwrap().unwrap().file_revision, 7);
+        assert_eq!(
+            document(&root, SCOPE).await["checkpoint_digest"],
+            json!(V1_GOLDEN_CHECKPOINT)
+        );
+
+        // The pinned digest is over the five-field tuple, and `excluded_overlong` is deliberately
+        // outside it: editing that list keeps the digest valid, which is the pushed behavior.
+        let mut outside = pushed_v1_document();
+        outside["excluded_overlong"] = json!([]);
+        write_document(&root, SCOPE, &outside).await;
+        assert_eq!(
+            sidecar_store(&root).read(SCOPE).await.unwrap().unwrap().file_revision,
+            7,
+            "a field outside the tuple does not decide the digest"
+        );
+
+        // A field inside the tuple does: a changed body can never be read as the pinned one.
+        let mut inside = pushed_v1_document();
+        inside["bad_inputs"][0]["attempts"] = json!(3);
+        write_document(&root, SCOPE, &inside).await;
+        let inside_bytes = bytes(&root, SCOPE).await;
+        assert_eq!(
+            sidecar_store(&root).read(SCOPE).await.unwrap_err().code(),
+            "checkpoint_mismatch",
+            "a body that does not match the pinned digest fails closed"
+        );
+        assert_eq!(bytes(&root, SCOPE).await, inside_bytes, "no repair and no reset");
+    }
+
+    /// Pins the decode contract of the pushed document: an unknown top-level key is not part of the
+    /// document, so it is never adopted as state and the next write drops it, while a document from
+    /// another schema version is refused whole. A meaningful new field therefore has to be a
+    /// versioned decision, not an accident.
+    #[tokio::test]
+    async fn the_document_still_rejects_an_unknown_field() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("rules-sidecar");
+        let store = sidecar_store(&root);
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let mut widened = pushed_v1_document();
+        widened["answers"] = json!([{
+            "answer_id": "answer-1",
+            "value": "run it first",
+        }]);
+        write_document(&root, SCOPE, &widened).await;
+        let before = bytes(&root, SCOPE).await;
+
+        // A field the pushed schema does not define is not part of the document, so it neither
+        // fails the read nor enters the checkpoint: the file still verifies and is left untouched.
+        assert_eq!(store.read(SCOPE).await.unwrap().unwrap().file_revision, 7);
+        assert_eq!(bytes(&root, SCOPE).await, before, "a read never rewrites the file");
+
+        // It is also not state: the next mutation rewrites the document without it.
+        applied(
+            store
+                .freeze_upper_bound(
+                    SCOPE,
+                    &expectation(Some(7)),
+                    &frozen(SESSION, Some(point(5, 'b')), point(9, 'd')),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            document(&root, SCOPE).await.get("answers").is_none(),
+            "an unknown key is dropped, never adopted as stored state"
+        );
+
+        // A document from another schema version is refused whole instead of being read as v1.
+        let mut newer = pushed_v1_document();
+        newer["schema_version"] = json!(RULES_SIDECAR_SCHEMA_VERSION + 1);
+        newer["scope"] = json!("scope-newer");
+        write_document(&root, "scope-newer", &newer).await;
+        let newer_bytes = bytes(&root, "scope-newer").await;
+        assert_eq!(
+            store.read("scope-newer").await.unwrap_err().code(),
+            "schema_unsupported",
+            "a newer document is never read as this one"
+        );
+        assert_eq!(bytes(&root, "scope-newer").await, newer_bytes);
+    }
 }
