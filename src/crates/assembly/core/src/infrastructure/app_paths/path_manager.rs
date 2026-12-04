@@ -332,6 +332,26 @@ impl PathManager {
         self.workspace_intelligence_dir().join("lease")
     }
 
+    /// Root of the rules-learning sidecar documents for this storage namespace.
+    ///
+    /// A sibling of `rules-answers` under the workspace-intelligence namespace, so the persisted
+    /// layout stays in the layer that owns the namespace. The sidecar store appends nothing of its
+    /// own to a root, so a caller that wants a different location must say so explicitly.
+    pub fn workspace_intelligence_rules_sidecar_dir(&self) -> PathBuf {
+        self.workspace_intelligence_dir().join("rules-sidecar")
+    }
+
+    /// Root of the rules-candidate documents for this storage namespace.
+    ///
+    /// A sibling of `rules-sidecar` and `rules-answers` under the workspace-intelligence namespace,
+    /// so candidates live in their own file space and never share a document with the pushed v1
+    /// sidecar. The candidate store appends nothing of its own to the root it is given, so this is
+    /// the exact directory it owns. A pure path derivation: it creates no directory and takes no
+    /// lock.
+    pub fn workspace_intelligence_rules_candidates_dir(&self) -> PathBuf {
+        self.workspace_intelligence_dir().join("rules-candidates")
+    }
+
     /// Process-level ownership locks for local Agent Runtime deployments.
     pub fn agent_runtime_ownership_dir(&self) -> PathBuf {
         self.user_data_dir().join("agent-runtime").join("ownership")
@@ -961,6 +981,62 @@ mod tests {
         ] {
             assert!(!path.exists(), "a path derivation must not create {path:?}");
         }
+        assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 0);
+    }
+
+    /// The rules-learning sidecar root is one named directory under the workspace-intelligence
+    /// namespace, beside the answers, control, cognition and lease roots, and naming it creates
+    /// nothing.
+    ///
+    /// Blocks a sidecar root scattered into the namespace itself: the sidecar store appends no
+    /// directory of its own, so a wrong root would put digest-named documents next to the host's
+    /// own roots.
+    #[test]
+    fn workspace_intelligence_rules_sidecar_root_is_a_namespace_child_that_creates_nothing() {
+        let fixture = tempfile::tempdir().expect("temp dir");
+        let paths = PathManager::with_user_root_for_tests(fixture.path().join("user"));
+        let sidecar = paths.workspace_intelligence_rules_sidecar_dir();
+        assert_eq!(
+            sidecar,
+            paths.workspace_intelligence_dir().join("rules-sidecar"),
+            "the sidecar root is one named directory of the namespace"
+        );
+        assert_eq!(
+            sidecar.parent(),
+            Some(paths.workspace_intelligence_dir().as_path()),
+            "the sidecar root is a child of the workspace-intelligence namespace"
+        );
+        assert!(!sidecar.exists(), "naming the root must create nothing");
+        assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 0);
+    }
+
+    /// The rules-candidate root is one named directory under the workspace-intelligence namespace,
+    /// beside the sidecar and answers roots, and naming it creates nothing.
+    ///
+    /// Blocks a candidate root scattered into the namespace itself, and blocks it sharing a
+    /// directory with the pushed v1 sidecar document: the candidate store appends no directory of
+    /// its own, so a wrong root would put its digest-named documents next to the sidecar's.
+    #[test]
+    fn workspace_intelligence_rules_candidates_root_is_a_namespace_child_that_creates_nothing() {
+        let fixture = tempfile::tempdir().expect("temp dir");
+        let paths = PathManager::with_user_root_for_tests(fixture.path().join("user"));
+        let candidates = paths.workspace_intelligence_rules_candidates_dir();
+        assert_eq!(
+            candidates,
+            paths.workspace_intelligence_dir().join("rules-candidates"),
+            "the candidate root is one named directory of the namespace"
+        );
+        assert_eq!(
+            candidates.parent(),
+            Some(paths.workspace_intelligence_dir().as_path()),
+            "the candidate root is a child of the workspace-intelligence namespace"
+        );
+        assert_ne!(
+            candidates,
+            paths.workspace_intelligence_rules_sidecar_dir(),
+            "candidates never share the v1 sidecar's directory"
+        );
+        assert!(!candidates.exists(), "naming the root must create nothing");
         assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 0);
     }
 

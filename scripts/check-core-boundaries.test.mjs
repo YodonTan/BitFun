@@ -326,6 +326,7 @@ test('Agent Runtime leaf capabilities have one managed feature and source contra
     'definition-contracts',
     'native-hook-runtime',
     'native-hook-settings',
+    'test-support',
   ]);
   assert.equal(rule.consumers.size, 11);
   assert.ok(rule.consumers.has('openbitfun-legacy-migration-adapters'));

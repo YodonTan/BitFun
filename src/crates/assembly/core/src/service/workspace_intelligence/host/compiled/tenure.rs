@@ -438,6 +438,17 @@ impl HostCore {
         *self.stop.borrow()
     }
 
+    /// Takes the exclusive pass, or reports that one is already running.
+    ///
+    /// This is the host's one mutual-exclusion fact, so a caller that must not run beside a pass
+    /// asks here instead of adding a second lock of its own. It never waits: a caller that cannot
+    /// take the pass has to answer without it. Dropping the returned guard releases the pass, which
+    /// is what makes every exit path of the caller release it too.
+    #[cfg(feature = "agent-runtime")]
+    pub(super) fn try_begin_exclusive_pass(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.pass.try_lock().ok()
+    }
+
     /// Sets a terminal state without evaluating anything.
     pub(super) async fn mark(
         &self,

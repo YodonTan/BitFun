@@ -24,8 +24,10 @@
 //! - no workspace-root derivation: the caller passes the Session storage root explicitly.
 //!   Deriving it from a workspace root would go through `PathManager::project_runtime_root`,
 //!   which migrates legacy project runtime state and is not supported for remote or assistant
-//!   workspaces. The real assembly (workspace id to Session root) belongs to the later host
-//!   wiring slice, and no consumer calls this module yet;
+//!   workspaces. The real assembly (workspace id to Session root) belongs to the host wiring
+//!   slice, which is also where the caller's root comes from: the rules pass reads its interval
+//!   through [`SessionIntervalRead`] and the standby rules stage reads its scope facts through
+//!   [`read_session_scope_facts`], so this module is reached from the product today;
 //! - no public API (`pub(crate)`), no feature of its own and no product behavior. The module is
 //!   gated on `workspace-intelligence-host` only because the Session storage layout and the
 //!   metadata types it reads belong to the `local-storage` capability that host feature

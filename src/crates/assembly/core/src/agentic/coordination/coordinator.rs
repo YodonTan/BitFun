@@ -2709,6 +2709,26 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             Arc::clone(&session_manager),
             coordination_store,
         ));
+        // The accepted-answer writer is installed here, at the one composition point that owns the
+        // answer port and this host's Session owner. The only trust it carries is the question
+        // owner's own statement that a human submitted through its form; reaching the generic
+        // answer port is not that statement.
+        //
+        // A production process builds one composition root, so the install happens once. In a test
+        // build one process holds many coordinators over one process-global answer port, so each
+        // test states the sink it means to drive: `trusted_answers` installs it explicitly.
+        #[cfg(all(
+            feature = "workspace-intelligence-host",
+            feature = "agent-runtime",
+            not(test)
+        ))]
+        let _ = crate::service::workspace_intelligence::trusted_answers::install_trusted_answer_sink(
+            session_manager.path_manager(),
+            Arc::clone(&session_manager)
+                as Arc<
+                    dyn crate::service::workspace_intelligence::trusted_answers::SessionWorkspaceResolver,
+                >,
+        );
         Self {
             session_manager,
             runtime_ownership,

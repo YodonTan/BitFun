@@ -437,6 +437,17 @@ impl ExecutionEngine {
                         "context_compression_applied",
                     )
                     .await;
+                // The compacted context is a summary, not a projection: the next assembly
+                // rebuilds the workspace rules section at its front from the currently
+                // effective set alone, so a rule retired before this compaction cannot come
+                // back through the summary. This is the automatic counterpart of the manual
+                // path's reset - without it the next turn would keep appending to the tail the
+                // discarded context carried, and new rules would silently fall out of the
+                // projected bound.
+                #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+                crate::service::workspace_intelligence::rules_injection::note_compaction(
+                    session_id,
+                );
                 let mut new_messages = vec![system_prompt_message];
                 new_messages.extend(compression_result.messages);
                 // Update session compression state

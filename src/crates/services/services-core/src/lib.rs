@@ -73,6 +73,8 @@ pub mod workspace_intelligence_store;
 #[cfg(feature = "workspace-intelligence-rules-sidecar")]
 pub mod workspace_intelligence_rules_answers;
 #[cfg(feature = "workspace-intelligence-rules-sidecar")]
+pub mod workspace_intelligence_rules_candidate_store;
+#[cfg(feature = "workspace-intelligence-rules-sidecar")]
 pub mod workspace_intelligence_rules_sidecar;
 #[cfg(feature = "workspace-intelligence-claim")]
 pub mod workspace_intelligence_claim;

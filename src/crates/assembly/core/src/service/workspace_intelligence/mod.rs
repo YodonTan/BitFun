@@ -372,6 +372,90 @@ pub(crate) mod confirm;
 // cognition feature the partition handle needs.
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 pub(crate) mod scoped_read_io;
+// P4 part 2: the durable record of an accepted human answer. The pure projection of one accepted
+// submission plus the sink that keeps the owner's acceptance order, advances past the values the
+// owner states void, resolves the Session's own workspace, gates on the derived tier and stores the
+// records through the trusted-answer store. Gated on the host feature (the answer store and the
+// anchor-to-scope resolution) and on `agent-runtime` (the answer owner's evidence type and the
+// runtime task the sink hands its work to). The coordinator that owns the answer port installs it
+// once; the rules pass reads the records back and proposes rule candidates from them, and no
+// proposal becomes a rule without a human decision on the approval surface. The only trust the
+// seam carries is the question owner's own statement that a human submitted through its form: the
+// generic answer port proves nothing about who answered.
+#[allow(dead_code)] // The writer persists each accepted answer from its own task; the drain half
+                    // that accounts for what it wrote (`drain`, `close`, `report`,
+                    // `WriteDrainReport`) is read only by this module's tests, because no host
+                    // awaits the writer at shutdown yet. The install and every write path are
+                    // reached.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(crate) mod trusted_answers;
+// The user-initiated rescan, in two units in one module. Unit 1 is `reset_learning_progress`: the
+// two store resets, host-free, which resets the rules sidecar first and the answer store second,
+// stops at the first refusal and reports the completed store plus `NotAttempted` for the other, so
+// a partial result is visible instead of being reported as a rollback. Unit 2 is `rescan_rules`:
+// the one entry the product command calls, which resolves this host's scope, refuses anything that
+// is not the `Intelligent` tier, reads the control generation and then holds the host's exclusive
+// pass across both resets, so a rescan never overlaps a running pass and never leaves the guard
+// behind. A reset rewinds the read cursor only: every stored answer keeps its id, its sequence and
+// its content, `next_submission_seq` keeps counting and every accepted rule candidate survives.
+// Gated on the host feature because both stores are; the entry additionally needs `agent-runtime`
+// for the scope resolution it goes through. The product reaches it: the desktop command
+// `rescan_rules` calls this module's `rescan_rules` through the facade entry of the same name in
+// `app`, which is the only caller.
+#[allow(dead_code)] // Unread in a `workspace-intelligence-host` build without `agent-runtime`: the
+                    // only consumer, the facade's `rescan_rules`, needs that runtime's scope
+                    // resolution and is compiled out there, so every item here is unread in that
+                    // combination. Every shipped host (desktop, server, CLI) selects both features.
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) mod rescan;
+// One explicit rules-generation pass: the generator port, one generation, and the two cursors.
+// Gated on `agent-runtime` because it resolves the model seam, opens the answer store and takes the
+// host's exclusive pass. The product reaches it through `scan_rules_once_with_deadline`, which the
+// facade's `scan_rules` calls and the desktop command `scan_rules` triggers; the rescan path resets
+// the progress first. It is deliberately on no periodic, idle or on-open trigger - a pass runs only
+// when a human asks for one - so an unwired scheduler is this term's design, not a missing wire.
+#[allow(dead_code)] // Three items are unread in every build that compiles this module: the
+                    // `Cancelled` and `UnusableReply` generator-error variants (no producer
+                    // constructs either; a failed generation arrives as model-unresolvable,
+                    // provider or timeout) and the `pending_candidates` accessor (the facade builds
+                    // its list from the candidate store directly). The pass and its report are
+                    // reached from the product.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(crate) mod rules_pass;
+// Semantic dedup of new proposals against the effective rules: one port, one model, one verdict per
+// proposal. Gated on `agent-runtime` because its production adapter resolves the same model seam
+// the pass does. The pass classifies its new proposals through it, the offline merge classifies its
+// pending batch through it, and both are driven from the facade.
+#[allow(dead_code)] // Unread in every build that compiles this module: the two request caps
+                    // (`MAX_DEDUP_CANDIDATES`, `MAX_DEDUP_EFFECTIVE`) are declared but no request
+                    // builder enforces them, and no producer constructs `DedupError::Cancelled`.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(crate) mod rules_dedup;
+// The delivery side of the same rules: the effective set rendered as an AGENTS.md-style section,
+// the append-only tail an online turn adds, and the rebuild a compaction requires. Pure, no IO, no
+// file write and no store read. Reached from the product through `rules_injection`: the turn
+// assembly appends its tail on every turn, and both compaction commit points - the manual one and
+// the automatic one - reset it so the next turn rebuilds at the front.
+#[allow(dead_code)] // `ProjectedProjection::is_complete` and `AppendTail::is_empty` are read only
+                    // by this module's tests, and in a `workspace-intelligence-host` build
+                    // without `agent-runtime` the only consumer, `rules_injection`, is compiled
+                    // out.
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) mod rules_projection;
+// The one caller of the projection: it appends a turn's rules tail after the template-built system
+// prompt, remembers per Session what that Session has already been shown, and rebuilds at the front
+// after a compaction. It writes no file, starts no scan and calls no model; gated like the pass
+// because it reads the same scope handle and the same candidate store.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(crate) mod rules_injection;
+// The offline side of the same rules: one batch of proposals classified against the effective set,
+// conflict-free rules applied through the candidate store's own merge entry and every other verdict
+// left as a pending proposal. No injection, no projection, no repository write. The product reaches
+// it through the facade's `merge_pending_rules` and `rollback_rule_merge`, which the desktop
+// commands `merge_rule_candidates` and `rollback_rule_merge` trigger; both are user-triggered only
+// and never run on a timer or from a scan pass.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(crate) mod rules_offline_merge;
 // WP2.3 legacy read-only preview: it reads one Memory database and one Memory root
 // without creating, repairing or dropping anything, and it decides no migration.
 // Gated on the WP1.6 cognition feature family, and on `agent-runtime` for the memory
@@ -443,11 +527,14 @@ pub use profiles::{
 // offers the delete, and the row still carries no partition key, digest, visibility or
 // authorization column.
 pub use app::{
-    AppRefusal, ApprovalPolicyReport, AssignmentInput, ConfirmReport, DisableReport,
-    DomainPolicyReport, EntryReport, FingerprintDto, LegacyAttributedRow, LegacyPreviewReport,
-    LegacyUnattributedRow, MigrationAssignmentCounts, MigrationDecisionInput, MigrationReport,
-    PersistedCursorReport, SavedPolicyReport, WorkspaceIntelligenceApp,
-    WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceScopeStatus,
+    AppRefusal, ApprovalPolicyReport, AssignmentInput, CandidateDecisionRequest,
+    CandidateDecisionView, CandidateListView, CandidateView, CANDIDATE_UNKNOWN_DECISION_CODE,
+    ConfirmReport, DisableReport, DomainPolicyReport, EntryReport, FingerprintDto,
+    LegacyAttributedRow, LegacyPreviewReport, LegacyUnattributedRow, MigrationAssignmentCounts,
+    MigrationDecisionInput, MigrationReport, OfflineMergeProposalView, OfflineMergeView,
+    PersistedCursorReport, RescanReport, RescanStoreReport, SavedPolicyReport, ScanReport,
+    WorkspaceIntelligenceApp, WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceScopeStatus,
+    MERGE_DEADLINE, MERGE_NO_PENDING_CODE,
 };
 
 #[cfg(test)]

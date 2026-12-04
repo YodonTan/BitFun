@@ -16,6 +16,10 @@ path = "examples/sdk_minimal.rs"
 required-features = ["agent-runtime"]
 
 [features]
+# Test-only constructors for downstream in-process tests, such as the two `AcceptedUserAnswer`
+# builders that let a consumer's test state either attestation claim. Enable only from a test
+# build; no product assembly selects it, and a production build cannot mint an unattested value.
+test-support = []
 default = []
 account-routing = ["dep:openbitfun-core-types"]
 definition-contracts = [

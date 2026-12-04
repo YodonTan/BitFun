@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:467846f42d50190c",
+  "digest": "fnv1a64:237ed2d972f0d950",
   "retiredCommandPrefixes": [
     {
       "prefix": "lsp_",
@@ -1467,6 +1467,18 @@
       "remoteWorkspace": "LocalOnly",
       "peer": {
         "kind": "controller_local"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
+      "id": "decide_rule_candidate",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteUnsupported",
+      "peer": {
+        "kind": "operator_only"
       },
       "cliPeer": {
         "kind": "unsupported",
@@ -4402,6 +4414,18 @@
       }
     },
     {
+      "id": "list_rule_candidates",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteUnsupported",
+      "peer": {
+        "kind": "operator_only"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
       "id": "list_sessions",
       "surface": "tauri_command",
       "remoteWorkspace": "LegacyUnaudited",
@@ -4675,6 +4699,18 @@
       "remoteWorkspace": "WorkspaceAgnostic",
       "peer": {
         "kind": "controller_local"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
+      "id": "merge_rule_candidates",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteUnsupported",
+      "peer": {
+        "kind": "operator_only"
       },
       "cliPeer": {
         "kind": "unsupported",
@@ -6285,6 +6321,18 @@
       }
     },
     {
+      "id": "rescan_rules",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteUnsupported",
+      "peer": {
+        "kind": "operator_only"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
       "id": "reset_agent_profile_config",
       "surface": "tauri_command",
       "remoteWorkspace": "LegacyUnaudited",
@@ -6686,6 +6734,18 @@
       }
     },
     {
+      "id": "rollback_rule_merge",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteUnsupported",
+      "peer": {
+        "kind": "operator_only"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
       "id": "rollback_session",
       "surface": "tauri_command",
       "remoteWorkspace": "RemoteUnsupported",
@@ -6857,6 +6917,18 @@
       },
       "cliPeer": {
         "kind": "handled"
+      }
+    },
+    {
+      "id": "scan_rules",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteUnsupported",
+      "peer": {
+        "kind": "operator_only"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
       }
     },
     {

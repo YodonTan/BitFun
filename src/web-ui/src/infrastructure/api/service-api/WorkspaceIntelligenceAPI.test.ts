@@ -79,6 +79,48 @@ describe('workspace intelligence command boundary', () => {
       request: { workspaceId: 'workspace-a', entryId: 'entry-1', expectedRevision: 3 },
     });
   });
+
+  // The rules group keeps the unprefixed command names it landed under, so a rename of the
+  // surface wrapper must never rename the wire boundary with it.
+  it('runs one scan and one rescan as workspace-scoped requests', async () => {
+    await workspaceIntelligenceAPI.scanRules('workspace-a');
+    expect(invoke).toHaveBeenLastCalledWith('scan_rules', { request: { workspaceId: 'workspace-a' } });
+    await workspaceIntelligenceAPI.rescanRules('workspace-a');
+    expect(invoke).toHaveBeenLastCalledWith('rescan_rules', { request: { workspaceId: 'workspace-a' } });
+  });
+
+  it('lists one workspace candidates as a workspace-scoped request', async () => {
+    await workspaceIntelligenceAPI.listRuleCandidates('workspace-a');
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('list_rule_candidates', {
+      request: { workspaceId: 'workspace-a' },
+    });
+  });
+
+  // A boolean could not say "withdraw the approval this rule already has", so the boundary
+  // carries the decision value itself and never folds one decision into another.
+  it('decides one candidate with the exact id and the decision value', async () => {
+    for (const decision of ['approve', 'reject', 'revoke'] as const) {
+      await workspaceIntelligenceAPI.decideRuleCandidate('workspace-a', 'candidate-1', decision);
+      expect(invoke).toHaveBeenLastCalledWith('decide_rule_candidate', {
+        request: { workspaceId: 'workspace-a', candidateId: 'candidate-1', decision },
+      });
+    }
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
+  // The merge and its undo are one command each: the merge names the workspace, the rollback
+  // names the merge id the answer reported, and neither sends a policy of its own.
+  it('merges one workspace candidates and rolls one merge back by its id', async () => {
+    await workspaceIntelligenceAPI.mergeRuleCandidates('workspace-a');
+    expect(invoke).toHaveBeenLastCalledWith('merge_rule_candidates', {
+      request: { workspaceId: 'workspace-a' },
+    });
+    await workspaceIntelligenceAPI.rollbackRuleMerge('workspace-a', 'merge-1');
+    expect(invoke).toHaveBeenLastCalledWith('rollback_rule_merge', {
+      request: { workspaceId: 'workspace-a', mergeId: 'merge-1' },
+    });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('workspace intelligence entry deletion gate', () => {

@@ -208,6 +208,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("debug_devtools_available",                                   LocalOnly,   ControllerLocal,  REFUSED),
     op("debug_element_picked",                                       LocalOnly,   Proxied,          CLI_NOT_IMPLEMENTED),
     op("debug_open_devtools",                                        LocalOnly,   ControllerLocal,  REFUSED),
+    op("decide_rule_candidate",                                     Unsupported, OperatorOnly,     REFUSED),
     op("decompress_path",                                            Routed,      Proxied,          CLI_NOT_IMPLEMENTED),
     op("delete_agent_companion_pet_package",                         Unaudited,   ControllerLocal,  REFUSED),
     op("delete_all_archived_sessions",                               Unaudited,   Proxied,          HANDLED),
@@ -464,6 +465,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("list_project_permission_audit",                              Agnostic,    Proxied,          HANDLED),
     op("list_project_permission_grants",                             Agnostic,    Proxied,          HANDLED),
     op("list_removed_external_sessions",                             Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),
+    op("list_rule_candidates",                                      Unsupported, OperatorOnly,     REFUSED),
     op("list_sessions",                                              Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
     op("list_skill_market",                                          Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
     op("list_subagents",                                             Routed,      Proxied,          HANDLED),
@@ -488,6 +490,10 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("mark_openbitfun_control_surface_ready",                          Agnostic,    ControllerLocal,  REFUSED),
     op("mark_openbitfun_control_surface_unready",                        Agnostic,    ControllerLocal,  REFUSED),
     op("market_image_load",                                         Agnostic,    ControllerLocal,  REFUSED),
+    // A rules merge is one workspace-intelligence host operation: it classifies through the
+    // workspace's own explicit model and writes the candidate store this process owns. There is no
+    // remote or peer counterpart in this delivery, so both stances answer the explicit refusal.
+    op("merge_rule_candidates",                                      Unsupported, OperatorOnly,     REFUSED),
     op("miniapp_agent_cancel",                                       Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
     op("miniapp_agent_cancel_stale_runs",                            Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
     op("miniapp_agent_ensure_session",                               LocalOnly,   Proxied,          CLI_NOT_IMPLEMENTED),
@@ -623,6 +629,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("report_ide_control_result",                                  Unaudited,   ControllerLocal,  REFUSED),
     op("report_miniapp_web_result",                                      Agnostic,    ControllerLocal,  REFUSED),
     op("report_openbitfun_control_result",                            Agnostic,    ControllerLocal,  REFUSED),
+    op("rescan_rules",                                               Unsupported, OperatorOnly,     REFUSED),
     op("reset_agent_profile_config",                                 Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
     op("reset_assistant_workspace",                                  Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
     op("reset_config",                                               Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
@@ -657,6 +664,8 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("review_platform_update_auth_token",                          Agnostic,    Proxied,          CLI_NO_DESKTOP_IDE_SURFACE),
     op("rollback_frontend_update",                                   LocalOnly,   ControllerLocal,  REFUSED),
     op("rollback_miniapp",                                           Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
+    // The undo side of `merge_rule_candidates`, with the same host-only stance.
+    op("rollback_rule_merge",                                        Unsupported, OperatorOnly,     REFUSED),
     op("rollback_session",                                           Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),
     op("rollback_session_to_turn",                                   Unsupported, Proxied,          HANDLED),
     op("run_init_agents_md",                                         Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
@@ -672,6 +681,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("save_session_metadata",                                      Unaudited,   Proxied,          HANDLED),
     op("save_session_turn",                                          Unaudited,   Proxied,          HANDLED),
     op("save_web_search_credential",                                 Agnostic,    Proxied,          HANDLED),
+    op("scan_rules",                                                 Unsupported, OperatorOnly,     REFUSED),
     op("scan_workspace_info",                                        Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),
     op("search_build_index",                                         Unsupported,      Proxied,          CLI_NO_DESKTOP_IDE_SURFACE),
     op("search_file_contents",                                       Routed,      Proxied,          CLI_NO_DESKTOP_IDE_SURFACE),

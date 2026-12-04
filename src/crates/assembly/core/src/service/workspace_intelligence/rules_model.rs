@@ -153,6 +153,20 @@ async fn load_rules_model_library() -> Result<AIConfig, RulesModelRefusal> {
         .map_err(|_| RulesModelRefusal::ReferenceUnresolvable)
 }
 
+/// Resolves one explicit reference against the library this host can see right now.
+///
+/// It is [`acquire_explicit_rules_model`] without the client factory: a caller that only has to
+/// decide whether the reference still names exactly one enabled model (a scan pass that must refuse
+/// *before* it freezes anything) asks this, and a caller that is about to send asks the acquiring
+/// entry point. Both read the same library through the same resolution rule, so the two answers
+/// cannot disagree.
+pub(crate) async fn resolve_rules_model_reference(
+    reference: &WorkspaceModelRef,
+) -> Result<(), RulesModelRefusal> {
+    let library = load_rules_model_library().await?;
+    resolve_explicit_rules_model(Some(&library), reference)
+}
+
 /// Acquires the client of the workspace's own explicitly configured model.
 ///
 /// The order is fixed: the library is read first, the reference is re-resolved against it, and

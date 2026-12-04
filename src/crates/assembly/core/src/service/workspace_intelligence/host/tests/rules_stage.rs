@@ -30,7 +30,10 @@ use openbitfun_core_types::user_message_provenance::{
 };
 use openbitfun_services_core::session::{
     DialogTurnData, DialogTurnKind, SessionMetadata, SessionStorageLayout, SessionTurnCatalog,
-    SessionTurnCatalogEntry, StoredSessionMetadataFile, TurnStatus, UserMessageData,
+    SessionTurnCatalogEntry, TurnStatus, UserMessageData,
+};
+use openbitfun_services_core::workspace_intelligence_rules_answers::{
+    record_answer, TrustedAnswerAuthor, TrustedAnswerRecord, ANSWERS_DIRECTORY,
 };
 
 /// The outcome code this build owes every eligible scope: the sidecar store exists, but nothing
@@ -83,9 +86,10 @@ fn eligible_turn(session_id: &str, index: usize, timestamp: u64, text: &str) -> 
 
 /// Writes one Session into a real Session storage root, in the shapes the owner writes.
 ///
-/// The metadata carries this workspace's persisted attribution, so the Session would be
-/// admitted by a reader that trusted it.
-fn write_real_session(
+/// The metadata carries this workspace's persisted attribution and goes through the owner's own
+/// metadata store, so the Session is listed by the index the set authority is built from: a reader
+/// that trusted the metadata would admit it, and a listing that trusted the index can find it.
+async fn write_real_session(
     root: &Path,
     session_id: &str,
     workspace_id: &str,
@@ -100,13 +104,10 @@ fn write_real_session(
     );
     metadata.workspace_id = Some(workspace_id.to_owned());
     metadata.project_workspace_id = Some(workspace_id.to_owned());
-    std::fs::create_dir_all(root.join(session_id)).expect("the fixture Session directory");
-    std::fs::write(
-        layout.metadata_path(session_id),
-        serde_json::to_vec(&StoredSessionMetadataFile::new(metadata))
-            .expect("the fixture metadata serializes"),
-    )
-    .expect("write the fixture metadata");
+    openbitfun_services_core::session::SessionMetadataStore::new(root.to_path_buf())
+        .save_metadata(&metadata)
+        .await
+        .expect("the owner writes the fixture metadata and its index entry");
 
     let catalog = SessionTurnCatalog {
         schema_version: 1,
@@ -195,6 +196,25 @@ fn files_under(root: &Path) -> Vec<PathBuf> {
 
 /// Stores the model reference a scope binds, without touching its enable switch.
 async fn seed_model_ref(fixture: &Fixture, scope: &str, reference: &str) {
+    seed_control_field(
+        fixture,
+        scope,
+        ControlFieldUpdate::Set(reference.to_owned()),
+    )
+    .await;
+}
+
+/// Clears the model reference a scope binds, so its derived tier is the baseline.
+async fn clear_model_ref(fixture: &Fixture, scope: &str) {
+    seed_control_field(fixture, scope, ControlFieldUpdate::Clear).await;
+}
+
+/// Writes one field of the control record as a confirmed owner update would.
+async fn seed_control_field(
+    fixture: &Fixture,
+    scope: &str,
+    model_ref: ControlFieldUpdate<String>,
+) {
     let generation = fixture.control_generation(scope).await;
     fixture
         .control()
@@ -202,12 +222,45 @@ async fn seed_model_ref(fixture: &Fixture, scope: &str, reference: &str) {
             scope,
             ControlGenerationExpectation::Exactly(generation),
             WorkspaceIntelligenceControlPatch {
-                model_ref: ControlFieldUpdate::Set(reference.to_owned()),
+                model_ref,
                 ..Default::default()
             },
         )
         .await
         .expect("the reference is stored");
+}
+
+/// Stores one attested answer for one fixture workspace, under its own control scope.
+async fn seed_answer(host: &RulesHost, workspace_id: &str, session_id: &str, value: &str) {
+    let record = TrustedAnswerRecord {
+        schema_version: 1,
+        workspace_id: workspace_id.to_owned(),
+        session_id: session_id.to_owned(),
+        submission_id: format!("{session_id}-submission"),
+        answer_id: format!("{session_id}-answer-0"),
+        question_key: Some("question:0".to_owned()),
+        value: value.to_owned(),
+        author: TrustedAnswerAuthor::FormSubmission,
+    };
+    record_answer(
+        &host.fixture.paths.workspace_intelligence_dir(),
+        host.scope(workspace_id),
+        workspace_id,
+        &record,
+    )
+    .await
+    .expect("the fixture answer is stored");
+}
+
+/// Every answer document under one user root, sorted.
+fn answer_documents(paths: &PathManager) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(
+        paths.workspace_intelligence_dir().join(ANSWERS_DIRECTORY),
+    )
+    .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+    .unwrap_or_default();
+    found.sort();
+    found
 }
 
 /// One host over one temporary user root, its scopes, and the resolution fact its stage reads.
@@ -466,11 +519,12 @@ async fn a_steady_unwired_notice_is_reported_once_per_scope() {
 }
 
 #[tokio::test]
-async fn the_unwired_notice_answers_before_any_session_read() {
-    // Blocks the regression where the stage reads user text without a trigger. The decoy is a
-    // Session root that any reader would have to fail on: it is a file where the root has to be
-    // a directory. A read-before-the-notice would surface a read failure instead of the stage's
-    // own code.
+async fn a_reader_failure_never_replaces_the_unwired_notice() {
+    // Blocks the regression where a read the stage does not act on decides the stage's answer. The
+    // decoy is a Session root any reader would have to fail on: it is a file where the root has to
+    // be a directory. The bounded read of the transition pass fails on it and says so, and the
+    // outcome is still this build's own notice - the stage never reports a reader's code as its
+    // own, and never writes into the storage it could not read.
     let host = boot(
         &["workspace-a"],
         true,
@@ -489,9 +543,20 @@ async fn the_unwired_notice_answers_before_any_session_read() {
 
     host.run_pass().await;
 
+    let report = host.report("workspace-a");
     assert_unwired_notice(
-        &host.report("workspace-a"),
-        "the notice answers before a Session byte is read",
+        &report,
+        "the notice is the stage's own answer, whatever the reader could not read",
+    );
+    assert_ne!(
+        report.answer_read_code(),
+        "none",
+        "the reader's failure is reported beside the notice, not instead of it"
+    );
+    assert_eq!(
+        report.answers_available(),
+        0,
+        "a reader that could not list a Session offers nothing"
     );
     assert_eq!(
         std::fs::read(&sessions_root).expect("the decoy survives"),
@@ -609,7 +674,8 @@ async fn a_persisted_eligible_turn_is_neither_marked_scanned_nor_dropped() {
         "session-a",
         "workspace-a",
         &[eligible_turn("session-a", 0, 1_000, "a real prompt")],
-    );
+    )
+    .await;
     let before = tree_digest(&sessions_root);
 
     host.run_pass().await;
@@ -653,18 +719,316 @@ async fn two_scopes_each_answer_their_own_unwired_notice() {
     }
 }
 
+#[tokio::test]
+async fn the_stage_reads_answers_only_for_an_authorised_scope() {
+    // Blocks reading a scope's answers before the admission chain admitted it, and blocks a scope
+    // that is not intelligent from opening the answer store at all. The intelligent scope reports
+    // what it can see; the baseline scope in the same user root reports nothing, even though that
+    // root already holds another scope's answer document; the disabled scope never reaches the
+    // stage and creates no answer directory.
+    let host = boot(
+        &["workspace-a", "workspace-c"],
+        true,
+        Some(REFERENCE),
+        WorkspaceModelResolution::Resolved,
+    )
+    .await;
+    let sessions_root = host
+        .fixture
+        .paths
+        .project_sessions_dir(&host.workspace_root("workspace-a"));
+    write_real_session(
+        &sessions_root,
+        "session-a",
+        "workspace-a",
+        &[eligible_turn("session-a", 0, 1_000, "a real prompt")],
+    )
+    .await;
+    seed_answer(&host, "workspace-a", "session-a", "a typed answer").await;
+    // The second scope keeps the enable switch but loses its reference: it is baseline.
+    clear_model_ref(&host.fixture, host.scope("workspace-c")).await;
+    // The first pass is the warm-up: the claim, the anchor and the Session snapshot cursor all
+    // write on it, so the steady state this case compares against starts after it. It is also the
+    // pass that reads the scope's own answers: the answer read runs on an outcome transition, and
+    // every later pass of the same outcome reads nothing.
+    host.run_pass().await;
+    let transition = host.report("workspace-a");
+    assert_eq!(
+        transition.answers_available(),
+        1,
+        "the transition pass reports the answer this scope can see"
+    );
+    assert_eq!(transition.answers_excluded(), 0);
+    assert_eq!(transition.answers_deferred(), 0);
+    assert_eq!(transition.answer_read_code(), "none");
+    let documents_before = answer_documents(&host.fixture.paths);
+    let files_before = files_under(&host.fixture.paths.user_root_dir());
+
+    host.run_pass().await;
+
+    let intelligent = host.report("workspace-a");
+    assert_unwired_notice(&intelligent, "the trigger is still unwired");
+    assert!(
+        intelligent.repeated(),
+        "the second pass repeats the recorded outcome"
+    );
+    assert_eq!(
+        (
+            intelligent.answers_available(),
+            intelligent.answers_excluded(),
+            intelligent.answers_deferred()
+        ),
+        (0, 0, 0),
+        "a pass that repeats the notice reads no answer at all"
+    );
+    assert_eq!(intelligent.answer_read_code(), "none");
+
+    let baseline = host.report("workspace-c");
+    assert_eq!(baseline.outcome(), Some(RulesStageOutcome::BaselineTier));
+    assert_eq!(
+        (
+            baseline.answers_available(),
+            baseline.answers_excluded(),
+            baseline.answers_deferred()
+        ),
+        (0, 0, 0),
+        "a baseline scope reads no answer, even with a store in the same root"
+    );
+    assert_eq!(
+        answer_documents(&host.fixture.paths),
+        documents_before,
+        "no scope created a second answer document"
+    );
+    assert_eq!(
+        files_under(&host.fixture.paths.user_root_dir()),
+        files_before,
+        "the pass created no path at all"
+    );
+
+    let off = boot(
+        &["workspace-b"],
+        false,
+        Some(REFERENCE),
+        WorkspaceModelResolution::Resolved,
+    )
+    .await;
+    let off_files = files_under(&off.fixture.paths.user_root_dir());
+    off.run_pass().await;
+    assert_eq!(
+        off.maybe_report("workspace-b"),
+        None,
+        "a disabled scope is never published, so the stage never runs for it"
+    );
+    assert!(
+        !off.fixture
+            .paths
+            .workspace_intelligence_dir()
+            .join(ANSWERS_DIRECTORY)
+            .exists(),
+        "an off scope never creates the answer store"
+    );
+    assert_eq!(
+        files_under(&off.fixture.paths.user_root_dir()),
+        off_files,
+        "an off scope creates no path at all"
+    );
+}
+
+#[tokio::test]
+async fn a_store_read_failure_is_reported_and_nothing_advances() {
+    // Blocks a torn answer document becoming a panic, a repair or a silent zero: the class is
+    // reported, the document keeps its bytes and no cursor moves.
+    let host = boot(
+        &["workspace-a"],
+        true,
+        Some(REFERENCE),
+        WorkspaceModelResolution::Resolved,
+    )
+    .await;
+    let sessions_root = host
+        .fixture
+        .paths
+        .project_sessions_dir(&host.workspace_root("workspace-a"));
+    write_real_session(
+        &sessions_root,
+        "session-a",
+        "workspace-a",
+        &[eligible_turn("session-a", 0, 1_000, "a real prompt")],
+    )
+    .await;
+    seed_answer(&host, "workspace-a", "session-a", "a typed answer").await;
+    // The document is torn before the first pass, because the answer read runs on an outcome
+    // transition only: this is the pass that reports the failure. The cursor the case holds fixed
+    // is captured after it, so the repeat below cannot be confused with a first pass that
+    // legitimately writes one.
+    let document = answer_documents(&host.fixture.paths)
+        .into_iter()
+        .next()
+        .expect("the fixture stored one answer document");
+    std::fs::write(&document, b"{ not a document").expect("the torn document is written");
+    let torn = std::fs::read(&document).expect("the torn document reads");
+    host.run_pass().await;
+    let transition = host.report("workspace-a");
+    assert_unwired_notice(&transition, "a store failure does not change the outcome");
+    assert_ne!(
+        transition.answer_read_code(),
+        "none",
+        "the failure class is reported by the pass that reads"
+    );
+    assert_eq!(
+        (transition.answers_available(), transition.answers_excluded()),
+        (0, 0),
+        "an unreadable store offers nothing"
+    );
+    let cursor_before = host.recorded("workspace-a");
+
+    host.run_pass().await;
+
+    let report = host.report("workspace-a");
+    assert_unwired_notice(&report, "a store failure does not change the outcome");
+    assert!(
+        report.repeated(),
+        "the second pass repeats the notice, so it reads nothing"
+    );
+    assert_eq!(
+        (report.answers_available(), report.answers_excluded()),
+        (0, 0),
+        "a pass that reads nothing offers nothing"
+    );
+    assert_eq!(
+        std::fs::read(&document).expect("the torn document survives"),
+        torn,
+        "a read never repairs, truncates or rewrites the document it could not read"
+    );
+    assert_eq!(
+        host.recorded("workspace-a"),
+        cursor_before,
+        "nothing advances past input nobody generated from"
+    );
+}
+
+#[tokio::test]
+async fn the_stage_still_refuses_trigger_unwired_and_calls_no_model() {
+    // Blocks the answer read being turned into a generation: the counts are reported, the outcome
+    // stays the unwired refusal, and the stage keeps no name for a model call.
+    let host = boot(
+        &["workspace-a"],
+        true,
+        Some(REFERENCE),
+        WorkspaceModelResolution::Resolved,
+    )
+    .await;
+    let sessions_root = host
+        .fixture
+        .paths
+        .project_sessions_dir(&host.workspace_root("workspace-a"));
+    write_real_session(
+        &sessions_root,
+        "session-a",
+        "workspace-a",
+        &[eligible_turn("session-a", 0, 1_000, "a real prompt")],
+    )
+    .await;
+    seed_answer(&host, "workspace-a", "session-a", "a typed answer").await;
+
+    host.run_pass().await;
+
+    let report = host.report("workspace-a");
+    assert_eq!(report.outcome(), Some(RulesStageOutcome::TriggerUnwired));
+    assert_eq!(report.code(), SCAN_TRIGGER_UNWIRED);
+    assert!(
+        report.answers_available() > 0,
+        "the read happened, and generation still does not"
+    );
+    assert_no_rules_entry(&host, "workspace-a");
+}
+
+#[tokio::test]
+async fn an_unwired_stage_does_not_touch_the_answer_store() {
+    // Blocks the standby pass reading the whole answer half of every eligible scope and then
+    // refusing anyway. The read belongs to an outcome transition - the first observation of a
+    // scope, and any pass whose outcome differs from the one recorded before it - so it happens
+    // once per scope here and never again: the transition pass reports the answer it can see, and
+    // every pass that repeats the notice reads nothing at all.
+    //
+    // The observer is a torn answer document: a read would report its failure class, so `none`
+    // after the tear is proof the store was not opened.
+    let host = boot(
+        &["workspace-a"],
+        true,
+        Some(REFERENCE),
+        WorkspaceModelResolution::Resolved,
+    )
+    .await;
+    let sessions_root = host
+        .fixture
+        .paths
+        .project_sessions_dir(&host.workspace_root("workspace-a"));
+    write_real_session(
+        &sessions_root,
+        "session-a",
+        "workspace-a",
+        &[eligible_turn("session-a", 0, 1_000, "a real prompt")],
+    )
+    .await;
+    seed_answer(&host, "workspace-a", "session-a", "a typed answer").await;
+
+    host.run_pass().await;
+    let transition = host.report("workspace-a");
+    assert_unwired_notice(&transition, "the outcome is still the unwired notice");
+    assert!(
+        !transition.repeated(),
+        "the first observation of a scope is a transition"
+    );
+    assert_eq!(
+        transition.answers_available(),
+        1,
+        "the transition pass does read the scope's answers once"
+    );
+    assert_eq!(transition.answer_read_code(), "none");
+
+    let document = answer_documents(&host.fixture.paths)
+        .into_iter()
+        .next()
+        .expect("the fixture stored one answer document");
+    std::fs::write(&document, b"{ not a document").expect("the torn document is written");
+    let torn = std::fs::read(&document).expect("the torn document reads");
+
+    for pass in 2..=3 {
+        host.run_pass().await;
+        let report = host.report("workspace-a");
+        assert_unwired_notice(&report, &format!("pass {pass} repeats the notice"));
+        assert!(
+            report.repeated(),
+            "pass {pass} repeats the recorded outcome, so it is not a transition"
+        );
+        assert_eq!(
+            report.answer_read_code(),
+            "none",
+            "pass {pass}: a read would have reported the torn document's failure class"
+        );
+        assert_eq!(
+            report.answers_available(),
+            0,
+            "pass {pass} reports no answer, because it read none"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&document).expect("the torn document survives"),
+        torn,
+        "a skipped read never repairs, truncates or rewrites the document"
+    );
+}
+
 #[test]
-fn the_stage_names_no_reader_no_model_and_no_cursor_write() {
-    // Blocks the regression where a Session read, a model call or a cursor write is wired back
-    // into the periodic stage while no trigger feeds it. The module has no such name at all,
-    // which is the structural half of "no user text is read without a frozen interval". The list
-    // names each layer a wiring would have to go through, not only the typed seams: a raw client
-    // call or an inline blocking read is as forbidden as the abstractions above them.
+fn the_stage_names_no_model_no_prompt_and_no_cursor_write() {
+    // Blocks the regression where a model call, a prompt build or a cursor write is wired into the
+    // periodic stage. The reader half is authorised: the stage lists this scope's own Sessions and
+    // reads their stored answers, and that read is the only input path. Everything above it - the
+    // generator, the prompt, the output validation and the cursor write - must stay unnamed until a
+    // trigger hands a frozen interval to the stage.
     let source = include_str!("../compiled/rules.rs");
     for forbidden in [
-        "session_source",
-        "read_session_scope_facts",
-        "SessionScopeFacts",
         "RulesCandidateGenerator",
         "ExplicitWorkspaceModelGenerator",
         "RulesPrompt",
@@ -675,7 +1039,6 @@ fn the_stage_names_no_reader_no_model_and_no_cursor_write() {
         "CursorRecord",
         "SourceMarker",
         "rules_prompt",
-        "spawn_blocking",
         "send_message",
         "send_rules_request",
         "acquire_explicit_rules_model",
@@ -687,4 +1050,8 @@ fn the_stage_names_no_reader_no_model_and_no_cursor_write() {
             "the periodic stage must not name `{forbidden}`"
         );
     }
+    assert!(
+        source.contains("read_scope_answers"),
+        "the answer read is the stage's only input path"
+    );
 }

@@ -1966,6 +1966,17 @@ impl ExecutionEngine {
                 None,
             )
             .await?;
+        let system_prompt = self
+            .with_workspace_rules(
+                system_prompt,
+                &input.context.session_id,
+                input
+                    .context
+                    .workspace
+                    .as_ref()
+                    .and_then(|workspace| workspace.workspace_id.as_deref()),
+            )
+            .await;
 
         Self::log_turn_prompt_scaffold(
             &input.context.session_id,
@@ -1979,6 +1990,55 @@ impl ExecutionEngine {
             system_prompt_message: Message::system(system_prompt),
             prepended_prompt_reminders,
         })
+    }
+
+    /// Appends this turn's workspace rules tail to the core system prompt it was given.
+    ///
+    /// The core is exactly what the prompt cache stores and returns, so the tail is composed here,
+    /// after that lookup, and is never written into the cache. A cached prompt therefore carries
+    /// no tail, and the cache identity keeps keying the template-built core alone: a stale cache
+    /// entry can never hand a turn a rules section that contradicts the effective set, because the
+    /// section is recomputed from a fresh read on every assembly.
+    ///
+    /// A turn with no workspace, and a build without the workspace intelligence host, answer the
+    /// core unchanged and read nothing.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    async fn with_workspace_rules(
+        &self,
+        core: String,
+        session_id: &str,
+        workspace_id: Option<&str>,
+    ) -> String {
+        let Some(workspace_id) = workspace_id else {
+            return core;
+        };
+        let paths = self.session_manager.path_manager();
+        let (prompt, tail) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                core,
+                paths.as_ref(),
+                session_id,
+                workspace_id,
+            )
+            .await;
+        if !tail.is_empty() {
+            debug!(
+                "Workspace rules tail composed: session_id={}, code={}",
+                session_id, tail.code
+            );
+        }
+        prompt
+    }
+
+    /// A build without the workspace intelligence host composes no rules tail.
+    #[cfg(not(all(feature = "workspace-intelligence-host", feature = "agent-runtime")))]
+    async fn with_workspace_rules(
+        &self,
+        core: String,
+        _session_id: &str,
+        _workspace_id: Option<&str>,
+    ) -> String {
+        core
     }
 
     fn log_turn_prompt_scaffold(
@@ -3208,6 +3268,13 @@ impl ExecutionEngine {
                         "manual_context_compaction_applied",
                     )
                     .await;
+                // The compacted context is a summary, not a projection: the next assembly rebuilds
+                // the workspace rules section at its front from the currently effective set alone,
+                // so a rule retired before this compaction cannot come back through the summary.
+                #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+                crate::service::workspace_intelligence::rules_injection::note_compaction(
+                    &session_id,
+                );
 
                 session.compression_state.increment_compression_count();
                 let compression_count = session.compression_state.compression_count;
@@ -9110,5 +9177,222 @@ mod tests {
             duration_ms: Some(1),
             image_attachments: None,
         })
+    }
+
+    /// Blocks the compaction wiring being dropped: the engine's applied-compaction branch resets
+    /// this Session's delivered projection, so the next assembly rebuilds the rules section at the
+    /// front from the currently effective set alone instead of appending to a section the compacted
+    /// context no longer holds. The stores, the scope and the assembly are the real ones; the
+    /// compaction commit is driven through the same three calls the engine performs, in its order,
+    /// because `compact_session_context` itself needs a model-backed scaffold and the global AI
+    /// client factory a unit test cannot install.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn a_compaction_rebuilds_the_rules_projection_at_the_front_of_the_next_prompt() {
+        use crate::service::workspace_intelligence::host_fixture::{
+            enable_workspace, seed_local_workspace, test_path_manager,
+        };
+        use crate::service::workspace_intelligence::rules_injection;
+        use crate::service::workspace_intelligence::rules_projection::{
+            PROJECTION_COMPLETE_CODE, RULES_SECTION_TITLE,
+        };
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            decide_candidate, record_pending_candidates, CandidateDecision, CandidateProvenance,
+            PendingCandidate,
+        };
+        use openbitfun_services_core::workspace_intelligence_store::{
+            ControlFieldUpdate, ControlGenerationExpectation, WorkspaceIntelligenceControlPatch,
+            WorkspaceIntelligenceStore,
+        };
+
+        const WORKSPACE: &str = "workspace-compaction";
+        const SESSION: &str = "session-compaction";
+        const CORE: &str = "## System\n\nYou are OpenBitFun.\n";
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_local_workspace(&paths, WORKSPACE, &temp.path().join("workspace"))
+            .await
+            .expect("one local workspace");
+        enable_workspace(&paths, WORKSPACE)
+            .await
+            .expect("the scope enables");
+        // Only an `Intelligent` scope (enabled with an explicit reference) injects anything.
+        let scope = crate::service::workspace_intelligence::scoped_read_io::resolve_scope_handle(
+            &paths, WORKSPACE,
+        )
+        .await
+        .expect("the scope resolves")
+        .1
+        .as_str();
+        let control = WorkspaceIntelligenceStore::new(
+            paths.workspace_intelligence_control_dir(),
+            vec![1],
+        );
+        let generation = control
+            .read(&scope)
+            .await
+            .expect("the control record reads")
+            .expect("the control record exists")
+            .control_generation;
+        control
+            .update(
+                &scope,
+                ControlGenerationExpectation::Exactly(generation),
+                WorkspaceIntelligenceControlPatch {
+                    model_ref: ControlFieldUpdate::Set("workspace-model".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the reference is stored");
+
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let mut approved = Vec::new();
+        for (index, statement) in ["keep the focused test green", "prefer unit tests"]
+            .into_iter()
+            .enumerate()
+        {
+            let candidate = PendingCandidate::content_addressed(
+                statement,
+                vec![CandidateProvenance::prompt(
+                    "session-source",
+                    index,
+                    format!("turn-{index}"),
+                    format!("message-{index}"),
+                    "a".repeat(64),
+                )],
+                Vec::new(),
+            );
+            record_pending_candidates(
+                &root,
+                &scope,
+                WORKSPACE,
+                generation + 1,
+                "workspace-model",
+                "source-revision",
+                std::slice::from_ref(&candidate),
+            )
+            .await
+            .expect("the proposal is recorded");
+            decide_candidate(
+                &root,
+                &scope,
+                WORKSPACE,
+                &candidate.candidate_id,
+                CandidateDecision::Approve,
+            )
+            .await
+            .expect("the proposal is approved");
+            approved.push(candidate.candidate_id);
+        }
+        let withdrawn = approved[1].clone();
+
+        // The first assembly delivers both rules and the Session is remembered as having seen them.
+        let (first, first_tail) = rules_injection::system_prompt_with_rules(
+            CORE.to_owned(),
+            &paths,
+            SESSION,
+            WORKSPACE,
+        )
+        .await;
+        assert_eq!(first_tail.code, PROJECTION_COMPLETE_CODE);
+        assert!(first.contains("keep the focused test green"));
+        assert!(first.contains("prefer unit tests"));
+
+        // A human withdraws one rule, and then a real compaction commits: the three calls the
+        // engine's applied branch performs, in its order.
+        decide_candidate(
+            &root,
+            &scope,
+            WORKSPACE,
+            &withdrawn,
+            CandidateDecision::Revoke,
+        )
+        .await
+        .expect("the approval is withdrawn");
+        let persistence = Arc::new(
+            PersistenceManager::new(Arc::clone(&paths)).expect("the persistence manager"),
+        );
+        let session_manager = SessionManager::new(
+            Arc::new(SessionContextStore::new()),
+            Arc::clone(&persistence),
+            SessionManagerConfig {
+                max_active_sessions: 4,
+                session_idle_timeout: std::time::Duration::from_secs(60),
+                auto_save_interval: std::time::Duration::from_secs(60),
+                enable_persistence: false,
+                prompt_cache_policy: PromptCachePolicy::default(),
+            },
+        );
+        session_manager
+            .replace_context_messages(
+                SESSION,
+                vec![Message::system("compacted summary".to_string())],
+            )
+            .await;
+        session_manager
+            .invalidate_prompt_cache(
+                SESSION,
+                crate::agentic::session::PromptCacheScope::All,
+                "manual_context_compaction_applied",
+            )
+            .await;
+        rules_injection::note_compaction(SESSION);
+
+        // The next assembly rebuilds at the front: the withdrawn rule is gone from the text a model
+        // would read, and nothing is appended to the section the summary replaced.
+        let (second, second_tail) = rules_injection::system_prompt_with_rules(
+            CORE.to_owned(),
+            &paths,
+            SESSION,
+            WORKSPACE,
+        )
+        .await;
+        assert_eq!(
+            second_tail.code, PROJECTION_COMPLETE_CODE,
+            "the rebuild is a whole section at the front, not an append to the old one"
+        );
+        assert_eq!(
+            second.matches(RULES_SECTION_TITLE).count(),
+            1,
+            "exactly one section, and it is the rebuilt one"
+        );
+        assert!(second.starts_with(CORE), "the template core is still the prefix");
+        assert!(second.contains("keep the focused test green"));
+        assert!(
+            !second.contains("prefer unit tests"),
+            "a rule retired before the compaction appears nowhere afterwards"
+        );
+        assert!(
+            !second.contains("Invalidate"),
+            "a rebuild appends no directive: the earlier text is discarded, not corrected"
+        );
+    }
+
+    /// Blocks the reset line leaving the compaction commit: the behavioural case above drives the
+    /// calls in the engine's order, and this pins that the engine really makes them in that order.
+    #[test]
+    fn the_compaction_commit_resets_the_rules_projection() {
+        let source = include_str!("execution_engine.rs");
+        // Production only: the test modules below declare their own calls, and a scan that read
+        // them would pass on a tree where the engine no longer resets anything.
+        let production = source
+            .split("#[path = \"compression_tests.rs\"]")
+            .next()
+            .expect("the source reads");
+        let replaced = production
+            .find(".replace_context_messages(&session_id, compressed_messages.clone())")
+            .expect("the applied-compaction branch replaces the context");
+        let invalidated = production
+            .find("\"manual_context_compaction_applied\"")
+            .expect("and invalidates the cached prompt of that Session");
+        let reset = production
+            .find("rules_injection::note_compaction(")
+            .expect("and resets the delivered rules projection");
+        assert!(
+            replaced < invalidated && invalidated < reset,
+            "the projection reset follows the context replacement and the cache invalidation"
+        );
     }
 }

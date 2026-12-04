@@ -1,0 +1,2297 @@
+//! The explicit rules-generation pass: one pass, one generation, two cursors.
+//!
+//! Every case drives the real entry over a real host, the real control store, the real sidecar and
+//! the real answer store. The only seam is the generator, which is the pass's own port: no case
+//! reaches a network, a model or a configuration service.
+//!
+//! What these cases pin is the pass contract: one generation per pass, frozen bounds before a byte
+//! is generated, no advance on any failure, a legal zero-candidate batch that still advances, no
+//! rescan of settled input, and no candidate ever reaching the request.
+use super::*;
+
+use super::super::compiled::{
+    install_rules_model_resolution_for_tests, RulesModelResolutionRegistration,
+};
+use crate::service::workspace_intelligence::mode::WorkspaceModelResolution;
+use openbitfun_services_core::workspace_intelligence_rules_sidecar::{
+    RulesItemIdentity as StoredItemIdentity, RulesSidecarSnapshot,
+};
+use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+    decide_candidate, read_candidates, read_effective, read_effective_set, read_increments,
+    CandidateDecision, CandidateProvenance, CandidateSourceKind, CandidateState, DedupIncrement,
+    DedupVerdict, EffectiveRuleSet, StoredCandidate, StoredDedupIncrement,
+};
+use crate::service::workspace_intelligence::rules_cursor::turn_identity;
+use crate::service::workspace_intelligence::rules_pass::{
+    pending_candidates, scan_rules_once, scan_rules_once_with_deadline, RulesGenerator,
+    RulesGeneratorError, ScanReport, GENERATOR_CANCELLED_CODE, GENERATOR_PROVIDER_CODE,
+    GENERATOR_TIMEOUT_CODE, MAX_PASS_ITEMS, MAX_PASS_ITEM_BYTES, MAX_PASS_REQUEST_BYTES,
+    MAX_PASS_TOTAL_BYTES, SCAN_ANSWER_UNPROJECTABLE_CODE, SCAN_GENERATED_CODE,
+    SCAN_INVALID_REPLY_CODE, SCAN_MODEL_UNRESOLVABLE_CODE, SCAN_NO_CANDIDATES_CODE,
+    SCAN_NO_INPUT_CODE, SCAN_REQUEST_TOO_LARGE_CODE, SCAN_STORE_REFUSED_CODE,
+};
+use crate::service::workspace_intelligence::rules_candidates::RulesGenerationRaw;
+use crate::service::workspace_intelligence::rules_dedup::{
+    DedupError as RulesDedupError, DedupRequest, DedupVerdicts, RulesSemanticDedup,
+};
+use crate::service::workspace_intelligence::rules_request::RulesPrompt;
+use crate::service::workspace_intelligence::rescan::{
+    SCOPE_BUSY_CODE, SCOPE_NOT_INTELLIGENT_CODE,
+};
+use openbitfun_core_types::user_message_provenance::{
+    UserMessageProvenance, UserMessageSubmissionKind,
+    CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION, USER_MESSAGE_PROVENANCE_METADATA_KEY,
+};
+use openbitfun_services_core::session::{
+    DialogTurnData, DialogTurnKind, SessionMetadata, SessionStorageLayout, SessionTurnCatalog,
+    SessionTurnCatalogEntry, TurnStatus, UserMessageData,
+};
+use openbitfun_services_core::workspace_intelligence_rules_answers::{
+    read_scan_state, record_answer, TrustedAnswerAuthor, TrustedAnswerRecord, MAX_ITEM_SEND_BYTES,
+};
+use openbitfun_services_core::workspace_intelligence_rules_sidecar::{
+    RulesSidecarStore, RULES_SIDECAR_SCHEMA_VERSION,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// The workspace every case scans.
+const WORKSPACE: &str = "workspace-a";
+/// The Session every case seeds first.
+const SESSION: &str = "session-a";
+/// The model reference an intelligent fixture stores.
+const REFERENCE: &str = "workspace-model-a";
+/// The candidate schema tag a valid reply carries.
+const CANDIDATE_SCHEMA: &str = "rules_generation_candidates_v1";
+
+/// One persisted user dialog turn a direct desktop-UI submission produced.
+fn turn(session_id: &str, index: usize, text: &str) -> DialogTurnData {
+    let provenance = UserMessageProvenance {
+        schema_version: CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+        kind: UserMessageSubmissionKind::DesktopUi,
+    };
+    let timestamp = 1_000 + index as u64;
+    DialogTurnData {
+        published_figures: Default::default(),
+        turn_id: format!("{session_id}-turn-{index}"),
+        turn_index: index,
+        session_id: session_id.to_owned(),
+        timestamp,
+        kind: DialogTurnKind::UserDialog,
+        agent_type: Some("coder".to_owned()),
+        user_message: UserMessageData {
+            id: format!("{session_id}-message-{index}"),
+            content: text.to_owned(),
+            timestamp,
+            metadata: Some(json!({
+                USER_MESSAGE_PROVENANCE_METADATA_KEY: provenance.encode(),
+            })),
+        },
+        model_rounds: Vec::new(),
+        start_time: timestamp,
+        end_time: Some(timestamp + 1),
+        duration_ms: Some(1),
+        token_usage: None,
+        finish_reason: None,
+        has_final_response: Some(true),
+        error: None,
+        error_detail: None,
+        recovery: None,
+        recovery_epoch: Some(1),
+        status: TurnStatus::Completed,
+    }
+}
+
+/// A run of eligible turns, indices `0..count`.
+fn turns(count: usize) -> Vec<DialogTurnData> {
+    (0..count)
+        .map(|index| turn(SESSION, index, &format!("prompt {index}")))
+        .collect()
+}
+
+/// A run of eligible turns of one Session, indices `0..count`.
+fn session_turns(session_id: &str, count: usize) -> Vec<DialogTurnData> {
+    (0..count)
+        .map(|index| turn(session_id, index, &format!("prompt {index}")))
+        .collect()
+}
+
+/// The identity of one seeded turn, computed by the production codec.
+fn identity(index: usize) -> StoredItemIdentity {
+    turn_identity(&turn(SESSION, index, &format!("prompt {index}")))
+}
+
+/// Writes one fully attributable Session through the owner's own metadata store.
+async fn write_session(
+    root: &Path,
+    session_id: &str,
+    workspace_id: &str,
+    turns: &[DialogTurnData],
+) {
+    let layout = SessionStorageLayout::new(root);
+    let mut metadata = SessionMetadata::new(
+        session_id.to_owned(),
+        format!("Session {session_id}"),
+        "Standard".to_owned(),
+        "model".to_owned(),
+    );
+    metadata.workspace_id = Some(workspace_id.to_owned());
+    metadata.project_workspace_id = Some(workspace_id.to_owned());
+    openbitfun_services_core::session::SessionMetadataStore::new(root.to_path_buf())
+        .save_metadata(&metadata)
+        .await
+        .expect("the owner writes the fixture metadata and its index entry");
+
+    let catalog = SessionTurnCatalog {
+        schema_version: 1,
+        session_id: session_id.to_owned(),
+        revision: "rev-1".to_owned(),
+        total_turn_count: turns.len(),
+        complete: true,
+        entries: turns
+            .iter()
+            .enumerate()
+            .map(|(ordinal, turn)| SessionTurnCatalogEntry {
+                ordinal,
+                storage_turn_index: turn.turn_index,
+                turn_id: Some(turn.turn_id.clone()),
+                preview: None,
+                preview_truncated: false,
+                capsule_preview: None,
+            })
+            .collect(),
+    };
+    std::fs::write(
+        layout.turn_catalog_path(session_id),
+        serde_json::to_vec(&catalog).expect("the fixture turn catalog serializes"),
+    )
+    .expect("write the fixture turn catalog");
+    for turn in turns {
+        let path = layout.turn_path(session_id, turn.turn_index);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("the fixture turns directory");
+        }
+        std::fs::write(
+            path,
+            serde_json::to_vec(turn).expect("the fixture turn serializes"),
+        )
+        .expect("write the fixture turn");
+    }
+}
+
+/// The deterministic generator double the pass's own port allows.
+///
+/// It reads no global state, opens no socket and answers every call with the reply it holds now, so
+/// a case can change the answer between two passes of one fixture. An optional side effect runs
+/// while the pass is suspended inside the generation, which is the only moment a store can be
+/// damaged between the freeze a pass performs and the release it performs afterwards.
+struct FakeGenerator {
+    reply: Mutex<Result<RulesGenerationRaw, RulesGeneratorError>>,
+    calls: AtomicUsize,
+    prompts: Mutex<Vec<RulesPrompt>>,
+    on_call: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl FakeGenerator {
+    fn returning(reply: impl Into<String>) -> Arc<Self> {
+        Self::with(Ok(RulesGenerationRaw {
+            raw_text: reply.into(),
+        }))
+    }
+
+    fn refusing(error: RulesGeneratorError) -> Arc<Self> {
+        Self::with(Err(error))
+    }
+
+    fn with(reply: Result<RulesGenerationRaw, RulesGeneratorError>) -> Arc<Self> {
+        Arc::new(Self {
+            reply: Mutex::new(reply),
+            calls: AtomicUsize::new(0),
+            prompts: Mutex::new(Vec::new()),
+            on_call: Mutex::new(None),
+        })
+    }
+
+    /// Answers the next calls with this reply.
+    fn answer(&self, reply: impl Into<String>) {
+        *self.reply.lock().unwrap() = Ok(RulesGenerationRaw {
+            raw_text: reply.into(),
+        });
+    }
+
+    /// Runs this once, while the first pass is waiting for its reply.
+    fn during(self: &Arc<Self>, action: impl Fn() + Send + Sync + 'static) {
+        *self.on_call.lock().unwrap() = Some(Box::new(action));
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn prompts(&self) -> Vec<RulesPrompt> {
+        self.prompts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl RulesGenerator for FakeGenerator {
+    async fn generate(
+        &self,
+        prompt: RulesPrompt,
+    ) -> Result<RulesGenerationRaw, RulesGeneratorError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.prompts.lock().unwrap().push(prompt);
+        if let Some(action) = self.on_call.lock().unwrap().take() {
+            // One-shot: a retried pass must not re-damage what the caller repaired.
+            action();
+        }
+        self.reply.lock().unwrap().clone()
+    }
+}
+
+/// A generator that answers only after a delay, so a case can exceed the pass's own deadline.
+struct SlowGenerator {
+    delay: std::time::Duration,
+    calls: AtomicUsize,
+}
+
+impl SlowGenerator {
+    fn sleeping(delay: std::time::Duration) -> Self {
+        Self {
+            delay,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl RulesGenerator for SlowGenerator {
+    async fn generate(
+        &self,
+        _prompt: RulesPrompt,
+    ) -> Result<RulesGenerationRaw, RulesGeneratorError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Ok(RulesGenerationRaw {
+            raw_text: empty_reply(),
+        })
+    }
+}
+
+/// One host over one temporary user root, its single enabled scope, and its Session storage.
+struct PassHost {
+    fixture: Fixture,
+    scope: String,
+    host: WorkspaceIntelligenceHost,
+    sessions_root: PathBuf,
+    // Kept alive for the whole case: dropping them ends a seam the host reads.
+    _resolution: RulesModelResolutionRegistration,
+    _first_pass: super::super::pauses::FirstPassDeferral,
+}
+
+/// Boots one host over one workspace, under the stated control and resolution facts.
+async fn boot(
+    enabled: bool,
+    reference: Option<&str>,
+    resolution: WorkspaceModelResolution,
+) -> PassHost {
+    let fixture = Fixture::new().await;
+    fixture
+        .publish(vec![local_record(&fixture, WORKSPACE, WORKSPACE)])
+        .await;
+    let host_id = fixture.anchor().await;
+    let scope = fixture.scope(&host_id, WORKSPACE);
+    let binding = fixture.binding(&host_id, WORKSPACE).await;
+    fixture
+        .seed_control(&scope, enabled, Some(Fixture::bound_policy(&binding)))
+        .await;
+    if let Some(reference) = reference {
+        seed_model_ref(&fixture, &scope, reference).await;
+    }
+    let resolution = install_rules_model_resolution_for_tests(&fixture.paths, resolution);
+    let first_pass = super::super::pauses::defer_first_pass(fixture.paths.user_root_dir());
+    let host = WorkspaceIntelligenceHost::bootstrap_with_options(
+        Arc::clone(&fixture.paths),
+        source(),
+        WorkspaceIntelligenceHostSurface::Desktop,
+        RuntimeDeployment::Embedded,
+        options(sleeping()),
+    )
+    .await;
+    let sessions_root = fixture
+        .paths
+        .project_sessions_dir(&fixture.dir.path().join(WORKSPACE));
+    PassHost {
+        fixture,
+        scope,
+        host,
+        sessions_root,
+        _resolution: resolution,
+        _first_pass: first_pass,
+    }
+}
+
+/// Stores the model reference a scope binds, without touching its enable switch.
+async fn seed_model_ref(fixture: &Fixture, scope: &str, reference: &str) {
+    let generation = fixture
+        .control()
+        .read(scope)
+        .await
+        .expect("the control record reads")
+        .expect("the control record exists")
+        .control_generation;
+    fixture
+        .control()
+        .update(
+            scope,
+            ControlGenerationExpectation::Exactly(generation),
+            WorkspaceIntelligenceControlPatch {
+                model_ref: ControlFieldUpdate::Set(reference.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the reference is stored");
+}
+
+impl PassHost {
+    /// The sidecar root this host's pass writes under.
+    fn sidecar_root(&self) -> PathBuf {
+        self.fixture.paths.workspace_intelligence_rules_sidecar_dir()
+    }
+
+    /// The answer store's root.
+    fn answers_root(&self) -> PathBuf {
+        self.fixture.paths.workspace_intelligence_dir()
+    }
+
+    /// The sidecar snapshot of this scope, when the store holds one.
+    async fn snapshot(&self) -> Option<RulesSidecarSnapshot> {
+        RulesSidecarStore::new(self.sidecar_root(), vec![RULES_SIDECAR_SCHEMA_VERSION])
+            .read(&self.scope)
+            .await
+            .expect("the sidecar reads")
+    }
+
+    /// The settled position this scope holds for one Session.
+    async fn settled(&self, session_id: &str) -> Option<usize> {
+        self.snapshot()
+            .await
+            .and_then(|snapshot| {
+                snapshot
+                    .sessions
+                    .get(session_id)
+                    .and_then(|cursors| cursors.settled.as_ref().map(|point| point.turn_index))
+            })
+    }
+
+    /// The frozen bound this scope holds for one Session.
+    async fn frozen(&self, session_id: &str) -> Option<usize> {
+        self.snapshot()
+            .await
+            .and_then(|snapshot| {
+                snapshot
+                    .sessions
+                    .get(session_id)
+                    .and_then(|cursors| cursors.frozen.as_ref().map(|point| point.turn_index))
+            })
+    }
+
+    /// The pending candidates this scope holds.
+    async fn candidates(&self) -> Vec<StoredCandidate> {
+        pending_candidates(
+            &self.fixture.paths.workspace_intelligence_rules_candidates_dir(),
+            &self.scope,
+            WORKSPACE,
+        )
+        .await
+        .expect("the pending set reads")
+    }
+
+    /// Every candidate this scope holds, decided ones included.
+    async fn all_candidates(&self) -> Vec<StoredCandidate> {
+        read_candidates(
+            &self.fixture.paths.workspace_intelligence_rules_candidates_dir(),
+            &self.scope,
+            WORKSPACE,
+        )
+        .await
+        .expect("the candidate document reads")
+        .map(|snapshot| snapshot.candidates)
+        .unwrap_or_default()
+    }
+
+    /// The semantic-dedup log of this scope, in append order.
+    async fn increments(&self) -> Vec<StoredDedupIncrement> {
+        read_increments(
+            &self.fixture.paths.workspace_intelligence_rules_candidates_dir(),
+            &self.scope,
+            WORKSPACE,
+        )
+        .await
+        .expect("the dedup log reads")
+    }
+
+    /// The approved candidates folded through the log: what a projection may carry.
+    async fn effective_set(&self) -> EffectiveRuleSet {
+        read_effective_set(
+            &self.fixture.paths.workspace_intelligence_rules_candidates_dir(),
+            &self.scope,
+            WORKSPACE,
+        )
+        .await
+        .expect("the effective set reads")
+    }
+
+    /// The effective (approved) candidates of this scope.
+    async fn effective(&self) -> Vec<(String, String)> {
+        read_effective(
+            &self.fixture.paths.workspace_intelligence_rules_candidates_dir(),
+            &self.scope,
+            WORKSPACE,
+        )
+        .await
+        .expect("the effective set reads")
+    }
+
+    /// Approves or rejects one candidate through the real store.
+    async fn decide(&self, candidate_id: &str, decision: CandidateDecision) {
+        decide_candidate(
+            &self.fixture.paths.workspace_intelligence_rules_candidates_dir(),
+            &self.scope,
+            WORKSPACE,
+            candidate_id,
+            decision,
+        )
+        .await
+        .expect("the decision is recorded");
+    }
+
+    /// The stored answer cursor of one Session.
+    async fn answer_cursors(
+        &self,
+        session_id: &str,
+    ) -> Option<openbitfun_services_core::workspace_intelligence_rules_answers::AnswerScanCursors>
+    {
+        read_scan_state(&self.answers_root(), &self.scope, WORKSPACE, session_id)
+            .await
+            .expect("the answer cursor reads")
+    }
+
+    /// Stores one attested answer for this scope.
+    async fn record_answer(&self, session_id: &str, answer_id: &str, value: &str) {
+        let record = TrustedAnswerRecord {
+            schema_version: 1,
+            workspace_id: WORKSPACE.to_owned(),
+            session_id: session_id.to_owned(),
+            submission_id: format!("{session_id}-submission"),
+            answer_id: answer_id.to_owned(),
+            question_key: Some("question:0".to_owned()),
+            value: value.to_owned(),
+            author: TrustedAnswerAuthor::FormSubmission,
+        };
+        record_answer(&self.answers_root(), &self.scope, WORKSPACE, &record)
+            .await
+            .expect("the fixture answer is stored");
+    }
+
+    /// Every byte of the Session storage, so "nothing was read or written" is one comparison.
+    fn session_bytes(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(dir: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else {
+                    found.push((path.clone(), std::fs::read(&path).unwrap_or_default()));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&self.sessions_root, &mut found);
+        found.sort();
+        found
+    }
+}
+
+/// A valid reply naming exactly these items.
+fn reply_citing(item_ids: &[&str], rule: &str) -> String {
+    json!({
+        "schema": CANDIDATE_SCHEMA,
+        "rules": [{
+            "rule": rule,
+            "provenance_item_ids": item_ids,
+            "conflict_target_ids": [],
+        }],
+    })
+    .to_string()
+}
+
+/// A valid reply with no rule at all.
+fn empty_reply() -> String {
+    json!({ "schema": CANDIDATE_SCHEMA, "rules": [] }).to_string()
+}
+
+/// The one document `root` holds, for a fixture whose user root carries exactly one scope.
+fn single_document(root: &Path) -> PathBuf {
+    let mut documents: Vec<PathBuf> = std::fs::read_dir(root)
+        .expect("the document root exists")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .collect();
+    documents.sort();
+    assert_eq!(documents.len(), 1, "one scope holds one document");
+    documents.remove(0)
+}
+
+/// The one sidecar document this scope owns under `root`, which must exist by the time it is asked.
+fn sidecar_document(root: &Path) -> PathBuf {
+    single_document(root)
+}
+
+/// Which fact of the control record a case changes while the pass is inside its generation.
+#[derive(Debug, Clone, Copy)]
+enum ControlChange {
+    /// A new control generation: the record was rewritten under the generation.
+    Generation,
+    /// The enable switch was flipped off.
+    Disabled,
+}
+
+/// One pass over the fixture, with the generator given and every proposal classified as unique.
+async fn run(host: &PassHost, generator: &FakeGenerator) -> ScanReport {
+    run_with_dedup(host, generator, &AllUniqueDedup).await
+}
+
+/// One pass over the fixture, with both seams given.
+async fn run_with_dedup(
+    host: &PassHost,
+    generator: &FakeGenerator,
+    dedup: &dyn RulesSemanticDedup,
+) -> ScanReport {
+    scan_rules_once(
+        &host.fixture.paths,
+        &host.host,
+        WORKSPACE,
+        generator as &dyn RulesGenerator,
+        dedup,
+    )
+    .await
+}
+
+/// The classifier the cases that do not care about dedup use: every proposal is unique.
+struct AllUniqueDedup;
+
+#[async_trait::async_trait]
+impl RulesSemanticDedup for AllUniqueDedup {
+    async fn classify(
+        &self,
+        request: DedupRequest,
+    ) -> Result<DedupVerdicts, RulesDedupError> {
+        Ok(unique_for(&request))
+    }
+}
+
+/// Every proposal of one request classified as unique.
+fn unique_for(request: &DedupRequest) -> DedupVerdicts {
+    DedupVerdicts {
+        increments: request
+            .candidates
+            .iter()
+            .map(|rule| DedupIncrement {
+                candidate_id: rule.candidate_id.clone(),
+                verdict: DedupVerdict::Unique,
+            })
+            .collect(),
+    }
+}
+
+/// A classifier that never answers, so a case can prove the pass does not wait for one.
+///
+/// The pass runs under the host-wide exclusive fence, so a classifier that never returns would pin
+/// every scope's `scan_rules` and `rescan_rules` at `scope_busy` for as long as the process lives.
+struct HungDedup;
+
+#[async_trait::async_trait]
+impl RulesSemanticDedup for HungDedup {
+    async fn classify(
+        &self,
+        _request: DedupRequest,
+    ) -> Result<DedupVerdicts, RulesDedupError> {
+        std::future::pending::<Result<DedupVerdicts, RulesDedupError>>().await
+    }
+}
+
+/// The classifier a dedup case drives: it answers with whatever the case says, records every request
+/// it was given and counts its calls.
+struct FakeDedup {
+    behaviour:
+        Mutex<Box<dyn Fn(&DedupRequest) -> Result<DedupVerdicts, RulesDedupError> + Send + Sync>>,
+    calls: AtomicUsize,
+    requests: Mutex<Vec<DedupRequest>>,
+}
+
+impl FakeDedup {
+    fn with(
+        behaviour: impl Fn(&DedupRequest) -> Result<DedupVerdicts, RulesDedupError>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            behaviour: Mutex::new(Box::new(behaviour)),
+            calls: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn all_unique() -> Arc<Self> {
+        Self::with(|request| Ok(unique_for(request)))
+    }
+
+    fn refusing(error: RulesDedupError) -> Arc<Self> {
+        Self::with(move |_| Err(error))
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn requests(&self) -> Vec<DedupRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl RulesSemanticDedup for FakeDedup {
+    async fn classify(
+        &self,
+        request: DedupRequest,
+    ) -> Result<DedupVerdicts, RulesDedupError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let answer = (self.behaviour.lock().unwrap())(&request);
+        self.requests.lock().unwrap().push(request);
+        answer
+    }
+}
+
+/// What one case wants said about a proposal that restates an effective rule.
+#[derive(Debug, Clone, Copy)]
+enum Restates {
+    Duplicate,
+    Equivalent,
+    Conflict,
+}
+
+/// A classifier that marks the proposal whose text is `new_text` against the effective rule whose
+/// text is `target_text`, and calls everything else unique.
+///
+/// It resolves both ids from the request it is given, so a case never has to know a content-addressed
+/// id before the pass computes it.
+fn marking(
+    new_text: &'static str,
+    target_text: &'static str,
+    restates: Restates,
+) -> impl Fn(&DedupRequest) -> Result<DedupVerdicts, RulesDedupError> + Send + Sync {
+    move |request| {
+        let mut verdicts = unique_for(request);
+        let Some(target) = request
+            .effective
+            .iter()
+            .find(|rule| rule.rule_text == target_text)
+        else {
+            return Err(RulesDedupError::UnusableReply);
+        };
+        for increment in &mut verdicts.increments {
+            let is_marked = request
+                .candidates
+                .iter()
+                .any(|rule| {
+                    rule.candidate_id == increment.candidate_id && rule.rule_text == new_text
+                });
+            if !is_marked {
+                continue;
+            }
+            increment.verdict = match restates {
+                Restates::Duplicate => DedupVerdict::DuplicateOf(target.candidate_id.clone()),
+                Restates::Equivalent => DedupVerdict::EquivalentTo(target.candidate_id.clone()),
+                Restates::Conflict => {
+                    DedupVerdict::ConflictsWith(vec![target.candidate_id.clone()])
+                }
+            };
+        }
+        Ok(verdicts)
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_pass_generates_once_and_advances_the_covered_inputs() {
+    // Blocks the regression where a pass reads input without ever settling it, or settles input it
+    // did not generate from: one generation, and both cursors of the covered interval advance.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    host.record_answer(SESSION, "answer-1", "a typed answer").await;
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&identity(0).message_id],
+        "run the focused test first",
+    ));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_GENERATED_CODE);
+    assert_eq!(report.model_id.as_deref(), Some(REFERENCE));
+    assert_eq!(report.sessions_listed, 1);
+    assert_eq!(report.sessions_settled, 1);
+    assert_eq!(report.candidates, 1);
+    assert_eq!(report.prompts_sent, 2, "both stored prompts are in the batch");
+    assert_eq!(report.answers_sent, 1, "the attested answer is in the batch");
+    assert_eq!(generator.calls(), 1, "one pass generates once");
+    assert_eq!(host.settled(SESSION).await, Some(1), "the interval settles");
+    assert_eq!(host.frozen(SESSION).await, None, "the freeze is consumed");
+    let cursors = host
+        .answer_cursors(SESSION)
+        .await
+        .expect("the answer cursor exists");
+    assert_eq!(cursors.settled_seq, Some(1), "the answer shard settles too");
+    assert_eq!(cursors.frozen_seq, None, "the answer freeze is consumed");
+}
+
+#[tokio::test]
+async fn a_provider_failure_advances_nothing_and_leaves_no_frozen_bound() {
+    // Blocks the regression where a failed generation still settles the input it never generated
+    // from, and the one where the bound it froze is left behind for good: a pass that accepts
+    // nothing gives every bound it froze back, so the store holds no frozen cursor at all and the
+    // next pass freezes the same interval anew.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    host.record_answer(SESSION, "answer-1", "a typed answer").await;
+    let failing = FakeGenerator::refusing(RulesGeneratorError::Provider);
+
+    let report = run(&host, &failing).await;
+
+    assert_eq!(report.code, GENERATOR_PROVIDER_CODE);
+    assert_eq!(report.candidates, 0);
+    assert_eq!(host.settled(SESSION).await, None, "nothing settles");
+    assert!(host.candidates().await.is_empty(), "no candidate is recorded");
+    assert_eq!(
+        host.frozen(SESSION).await,
+        None,
+        "the failed pass gives the bound it froze back instead of pinning the Session"
+    );
+    assert_eq!(
+        host.answer_cursors(SESSION)
+            .await
+            .and_then(|cursors| cursors.frozen_seq),
+        None,
+        "the answer shard is released too"
+    );
+    assert_eq!(
+        report.released, 2,
+        "the scope's prompt bound and this Session's answer shard are both given back"
+    );
+    assert_eq!(report.release_code, None, "both releases succeeded");
+
+    let recovering = FakeGenerator::returning(reply_citing(
+        &[&identity(0).message_id],
+        "run the focused test first",
+    ));
+    let second = run(&host, &recovering).await;
+    assert_eq!(second.code, SCAN_GENERATED_CODE);
+    assert_eq!(host.settled(SESSION).await, Some(1));
+    assert_eq!(host.frozen(SESSION).await, None);
+    assert_eq!(recovering.calls(), 1);
+    assert_eq!(
+        second.released, 0,
+        "an accepting pass leaves the clearing to the acceptance itself"
+    );
+}
+
+#[tokio::test]
+async fn a_timeout_advances_nothing() {
+    // Blocks the regression where a timeout settles the interval: the batch-level failure classes
+    // are all "no cursor moves", and the next pass has to offer the same input again.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator = FakeGenerator::refusing(RulesGeneratorError::Timeout);
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, GENERATOR_TIMEOUT_CODE);
+    assert_eq!(report.sessions_settled, 0);
+    assert_eq!(host.settled(SESSION).await, None);
+    assert!(host.candidates().await.is_empty());
+    assert_eq!(host.frozen(SESSION).await, None, "no bound outlives the timeout");
+
+    generator.answer(reply_citing(&[&identity(0).message_id], "one rule"));
+    let second = run(&host, &generator).await;
+    assert_eq!(second.code, SCAN_GENERATED_CODE, "the same input is offered again");
+    assert_eq!(host.settled(SESSION).await, Some(1));
+}
+
+#[tokio::test]
+async fn a_cancellation_advances_nothing() {
+    // Blocks the regression where a cancellation is read as a completed batch: the input it would
+    // have covered stays pending, and the store holds no settled position and no bound for it.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(1)).await;
+    let generator = FakeGenerator::refusing(RulesGeneratorError::Cancelled);
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, GENERATOR_CANCELLED_CODE);
+    assert_eq!(report.sessions_settled, 0);
+    assert_eq!(host.settled(SESSION).await, None);
+    assert!(host.candidates().await.is_empty());
+    assert_eq!(host.frozen(SESSION).await, None, "a cancellation pins nothing");
+    assert_eq!(report.released, 1, "the prompt bound is given back");
+}
+
+#[tokio::test]
+async fn an_invalid_reply_advances_nothing_and_records_no_candidate() {
+    // Blocks the regression where a chatty or malformed reply is stored as if it were a rule set,
+    // and where an unusable reply still advances the input it was generated from or leaves the
+    // bound it froze behind.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator = FakeGenerator::returning("Here is a rule: always run tests.");
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_INVALID_REPLY_CODE);
+    assert!(
+        report.store_code.is_some(),
+        "the validation refusal names its own reason"
+    );
+    assert_eq!(report.candidates, 0);
+    assert_eq!(host.settled(SESSION).await, None);
+    assert!(host.candidates().await.is_empty());
+    assert_eq!(host.frozen(SESSION).await, None, "an unusable reply pins nothing");
+}
+
+#[tokio::test]
+async fn a_valid_reply_records_pending_candidates_with_their_input_identities() {
+    // Blocks the regression where a candidate is stored without the input it came from, or without
+    // the generation facts a later approval has to check: the pending proposal carries the verified
+    // identities, the control generation, the model id and the batch revision.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let cited = identity(1);
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&cited.message_id],
+        "keep the test beside the change",
+    ));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_GENERATED_CODE);
+    let stored = host.candidates().await;
+    assert_eq!(stored.len(), 1);
+    let candidate = &stored[0];
+    assert_eq!(candidate.rule_text, "keep the test beside the change");
+    assert_eq!(
+        candidate.provenance,
+        vec![CandidateProvenance::prompt(
+            SESSION,
+            cited.turn_index,
+            cited.turn_id.clone(),
+            cited.message_id.clone(),
+            cited.revision.clone(),
+        )],
+        "the proposal carries the identity it was verified against, and no prompt text"
+    );
+    assert_eq!(candidate.source_kind, CandidateSourceKind::Prompt);
+    assert_eq!(candidate.state, CandidateState::Pending, "nothing is effective yet");
+    assert!(
+        candidate.candidate_id.starts_with("cand-"),
+        "the id is a content digest, never a counter: {}",
+        candidate.candidate_id
+    );
+    assert_eq!(
+        candidate.control_generation,
+        host.fixture
+            .control()
+            .read(&host.scope)
+            .await
+            .expect("the control record reads")
+            .expect("the control record exists")
+            .control_generation
+    );
+    assert_eq!(candidate.model_id, REFERENCE);
+    assert_eq!(candidate.source_revision.len(), 64, "the batch revision is a digest");
+    assert!(candidate.conflict_target_ids.is_empty(), "nothing is effective yet");
+    assert!(
+        host.effective().await.is_empty(),
+        "a recorded proposal is not an effective rule"
+    );
+}
+
+#[tokio::test]
+async fn zero_candidates_with_a_complete_batch_still_advances() {
+    // Blocks the regression where an empty rule set is read as a failed batch: a complete input set
+    // that yielded no rule is a legal success and settles its interval.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_NO_CANDIDATES_CODE);
+    assert_eq!(report.candidates, 0);
+    assert_eq!(host.settled(SESSION).await, Some(1), "the interval settles");
+    assert!(host.candidates().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_unresolvable_or_absent_model_ref_does_no_io() {
+    // Blocks the regression where a scope without a usable model reference still reads Sessions,
+    // freezes bounds or creates the sidecar: the reference is resolved before anything is touched.
+    // An *absent* reference is the tier owner's refusal (`scope_not_intelligent`, because an
+    // enabled switch without a reference is the baseline tier); a reference that stops resolving
+    // keeps the tier `Intelligent`, so this pass is what refuses it, before any store is opened.
+    let absent = boot(true, None, WorkspaceModelResolution::Resolved).await;
+    write_session(&absent.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator = FakeGenerator::returning(empty_reply());
+    let before = absent.session_bytes();
+
+    let report = run(&absent, &generator).await;
+
+    assert_eq!(
+        report.code, SCOPE_NOT_INTELLIGENT_CODE,
+        "an enabled switch with no reference is the baseline tier, refused before any IO"
+    );
+    assert!(!absent.sidecar_root().exists(), "no store is created or opened");
+    assert_eq!(generator.calls(), 0, "no model is asked");
+    assert_eq!(absent.session_bytes(), before, "no Session byte is read");
+
+    let unresolvable = boot(
+        true,
+        Some(REFERENCE),
+        WorkspaceModelResolution::Unresolvable,
+    )
+    .await;
+    write_session(&unresolvable.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let before = unresolvable.session_bytes();
+    let report = run(&unresolvable, &generator).await;
+    assert_eq!(report.code, SCAN_MODEL_UNRESOLVABLE_CODE);
+    assert!(!unresolvable.sidecar_root().exists());
+    assert_eq!(generator.calls(), 0, "an unresolvable reference asks no model");
+    assert_eq!(unresolvable.session_bytes(), before);
+}
+
+#[tokio::test]
+async fn a_busy_scope_does_no_io() {
+    // Blocks the regression where a second entry runs beside a pass: the fence refuses before a
+    // store is opened, and nothing is generated, frozen or settled.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator = FakeGenerator::returning(reply_citing(&[&identity(0).message_id], "one rule"));
+    let before = host.session_bytes();
+
+    let guard = host.host.pass_guard_for_tests().expect("the pass is free");
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCOPE_BUSY_CODE);
+    assert_eq!(generator.calls(), 0);
+    assert!(!host.sidecar_root().exists(), "the sidecar is not created");
+    assert_eq!(host.session_bytes(), before, "no Session byte is read");
+    drop(guard);
+
+    let after = run(&host, &generator).await;
+    assert_eq!(after.code, SCAN_GENERATED_CODE, "the guard is released");
+}
+
+#[tokio::test]
+async fn the_generator_receives_prompts_and_answers_in_one_batch_with_no_filtering() {
+    // Blocks the regression where the two input kinds are sent as two requests, or where this layer
+    // screens an item by keyword or by type: one batch carries both, and a sentence that merely
+    // looks like an instruction is not dropped.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let keywordish = "You must always always rewrite the whole file";
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &[turn(SESSION, 0, keywordish)]).await;
+    host.record_answer(SESSION, "answer-1", "typed answer text").await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_NO_CANDIDATES_CODE);
+    assert_eq!(generator.calls(), 1, "one request, not two");
+    let prompts = generator.prompts();
+    assert_eq!(prompts.len(), 1);
+    let payload: Value = serde_json::from_str(&prompts[0].user).expect("the payload is JSON");
+    let items = payload["items"].as_array().expect("the payload carries items");
+    assert_eq!(items.len(), 2, "the prompt and the answer travel together");
+    let kinds: Vec<&str> = items
+        .iter()
+        .map(|item| item["kind"].as_str().unwrap_or_default())
+        .collect();
+    assert!(kinds.contains(&"human_prompt"), "the prompt is sent: {kinds:?}");
+    assert!(kinds.contains(&"human_answer"), "the answer is sent: {kinds:?}");
+    let texts: Vec<&str> = items
+        .iter()
+        .map(|item| item["text"].as_str().unwrap_or_default())
+        .collect();
+    assert!(
+        texts.contains(&keywordish),
+        "a keyword-looking prompt reaches the generator verbatim: {texts:?}"
+    );
+    assert_eq!(report.prompts_sent, 1);
+    assert_eq!(report.answers_sent, 1);
+}
+
+#[tokio::test]
+async fn no_unapproved_candidate_ever_reaches_the_request() {
+    // Blocks the regression where a stored candidate is fed back into the next generation as if it
+    // were learning material or a conflict target: a pending proposal travels nowhere until an
+    // approval slice decides it may.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&identity(0).message_id],
+        "a rule nobody approved yet",
+    ));
+    let first = run(&host, &generator).await;
+    assert_eq!(first.code, SCAN_GENERATED_CODE);
+    let stored = host.candidates().await;
+    assert_eq!(stored.len(), 1);
+
+    // The Session grows, so the second pass has input of its own.
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(3)).await;
+    generator.answer(reply_citing(&[&identity(2).message_id], "a second rule"));
+    let second = run(&host, &generator).await;
+
+    assert_eq!(second.code, SCAN_GENERATED_CODE);
+    let prompts = generator.prompts();
+    assert_eq!(prompts.len(), 2);
+    let payload: Value = serde_json::from_str(&prompts[1].user).expect("the payload is JSON");
+    let serialized = prompts[1].user.clone();
+    assert!(
+        !serialized.contains(&stored[0].candidate_id),
+        "a pending candidate id never reaches a request"
+    );
+    assert!(
+        !serialized.contains(&stored[0].rule_text),
+        "a pending rule text never reaches a request"
+    );
+    assert_eq!(
+        payload["conflict_targets"].as_array().map(Vec::len),
+        Some(0),
+        "nothing effective exists yet, so no conflict target exists"
+    );
+    assert_eq!(
+        second.prompts_sent, 1,
+        "only the new, unsettled prompt is sent"
+    );
+}
+
+#[tokio::test]
+async fn the_pass_never_calls_a_model_twice() {
+    // Blocks the regression where a pass retries a generation, either on a refusal or after a
+    // successful one: one pass is one attempt, and the caller owns pacing.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator = FakeGenerator::returning(reply_citing(&[&identity(0).message_id], "one rule"));
+
+    let first = run(&host, &generator).await;
+    assert_eq!(first.code, SCAN_GENERATED_CODE);
+    assert_eq!(generator.calls(), 1);
+
+    // A second pass has nothing pending, so it asks nothing at all.
+    let second = run(&host, &generator).await;
+    assert_eq!(second.code, SCAN_NO_INPUT_CODE);
+    assert_eq!(generator.calls(), 1, "a settled scope asks no model again");
+
+    // A refusing pass is one attempt too.
+    let failing = FakeGenerator::refusing(RulesGeneratorError::Provider);
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(3)).await;
+    let third = run(&host, &failing).await;
+    assert_eq!(third.code, GENERATOR_PROVIDER_CODE);
+    assert_eq!(failing.calls(), 1, "a refusal is one attempt, never a retry loop");
+}
+
+#[tokio::test]
+async fn a_candidate_backed_by_an_answer_is_recorded_with_its_identity() {
+    // Replaces `a_candidate_that_cites_an_answer_refuses_the_whole_batch`. That case pinned a
+    // limitation, not a requirement: a Session's *sidecar* acceptance names only its prompt page,
+    // so an answer-backed rule had no home and the pass refused the whole batch. The candidate
+    // store has its own document, so the limitation is gone; what stays is that the cited identity
+    // must be one this batch actually carried.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(1)).await;
+    host.record_answer(SESSION, "answer-1", "a typed answer").await;
+    let generator = FakeGenerator::returning(reply_citing(&["answer-1"], "a rule from the answer"));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_GENERATED_CODE);
+    assert_eq!(report.candidates, 1);
+    let stored = host.candidates().await;
+    assert_eq!(stored.len(), 1);
+    let candidate = &stored[0];
+    assert_eq!(candidate.rule_text, "a rule from the answer");
+    assert_eq!(candidate.source_kind, CandidateSourceKind::Answer);
+    assert_eq!(candidate.provenance.len(), 1);
+    assert_eq!(
+        candidate.provenance[0],
+        CandidateProvenance::answer(SESSION, "answer-1"),
+        "the answer is filed by its own identity, never relabelled as a prompt turn"
+    );
+    assert_eq!(candidate.state, CandidateState::Pending);
+    assert!(
+        host.effective().await.is_empty(),
+        "an answer-backed proposal is not effective either"
+    );
+    assert_eq!(
+        host.settled(SESSION).await,
+        Some(0),
+        "the prompt interval settles, so the input is not offered again"
+    );
+    assert_eq!(
+        host.answer_cursors(SESSION)
+            .await
+            .and_then(|cursors| cursors.settled_seq),
+        Some(1),
+        "the answer shard settles with it"
+    );
+}
+
+#[tokio::test]
+async fn one_batch_records_candidates_that_cite_prompts_and_answers() {
+    // Blocks the regression where one generation's rules are split by the kind of input they rest
+    // on: a batch of prompts and answers records every rule, all pending, none effective.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    host.record_answer(SESSION, "answer-1", "a typed answer").await;
+    let cited_prompt = identity(0);
+    let reply = json!({
+        "schema": CANDIDATE_SCHEMA,
+        "rules": [
+            {
+                "rule": "run the focused test first",
+                "provenance_item_ids": [cited_prompt.message_id],
+                "conflict_target_ids": [],
+            },
+            {
+                "rule": "prefer the answer over the prompt",
+                "provenance_item_ids": ["answer-1"],
+                "conflict_target_ids": [],
+            },
+            {
+                "rule": "both kinds in one rule",
+                "provenance_item_ids": [cited_prompt.message_id, "answer-1"],
+                "conflict_target_ids": [],
+            },
+        ],
+    })
+    .to_string();
+    let generator = FakeGenerator::returning(reply);
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_GENERATED_CODE);
+    assert_eq!(report.candidates, 3);
+    let stored = host.candidates().await;
+    assert_eq!(stored.len(), 3, "one generation, three proposals");
+    let kinds: Vec<CandidateSourceKind> = stored.iter().map(|c| c.source_kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            CandidateSourceKind::Prompt,
+            CandidateSourceKind::Answer,
+            CandidateSourceKind::Answer,
+        ],
+        "a mixed candidate is classified by the answer it rests on"
+    );
+    assert!(stored.iter().all(|c| c.state == CandidateState::Pending));
+    assert_eq!(
+        stored[2]
+            .provenance
+            .iter()
+            .map(|identity| identity.source_kind)
+            .collect::<Vec<_>>(),
+        vec![CandidateSourceKind::Prompt, CandidateSourceKind::Answer],
+        "each cited identity keeps its own kind"
+    );
+    assert!(host.effective().await.is_empty(), "nothing is approved yet");
+}
+
+#[tokio::test]
+async fn a_reply_that_cites_input_the_batch_did_not_carry_records_nothing() {
+    // Blocks the regression where a rule citing text this pass never read is stored as if it had
+    // been verified. Such a citation is rejected before it can become a candidate: no rule is
+    // recorded, nothing becomes effective, and the input carries no provenance the store could
+    // later resolve. The rule is refused, so the reply yields no proposal at all.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(1)).await;
+    let generator = FakeGenerator::returning(reply_citing(
+        &["invented-message-id"],
+        "a rule about a sentence nobody wrote",
+    ));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_NO_CANDIDATES_CODE,
+        "the only rule cited an identity the batch never carried, so the reply proposes nothing"
+    );
+    assert_eq!(report.candidates, 0);
+    assert!(
+        host.all_candidates().await.is_empty(),
+        "no rule is filed anywhere, in any state"
+    );
+    assert!(host.effective().await.is_empty());
+    assert_eq!(host.frozen(SESSION).await, None, "no bound is left behind");
+}
+
+#[tokio::test]
+async fn a_repeated_generation_records_one_candidate() {
+    // Blocks the regression where a retried pass duplicates a rule: the candidate id is content
+    // addressed, so the identical proposal recorded twice is one candidate, and it stays pending.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let cited = identity(0);
+    let generator = FakeGenerator::returning(reply_citing(&[&cited.message_id], "one rule"));
+
+    // The first pass records the candidate, then fails its acceptance because the sidecar document
+    // is damaged while the generation is in flight. Nothing is left frozen, so the retry reads the
+    // identical interval.
+    let root = host.sidecar_root();
+    let damage_root = root.clone();
+    let backup = root.join("document.backup");
+    let backup_for_call = backup.clone();
+    generator.during(move || {
+        let document = sidecar_document(&damage_root);
+        std::fs::copy(&document, &backup_for_call).expect("the document is copied");
+        std::fs::write(&document, b"{ not json").expect("the document is damaged");
+    });
+    let first = run(&host, &generator).await;
+    assert_eq!(first.code, SCAN_STORE_REFUSED_CODE, "the acceptance refused");
+    assert_eq!(host.candidates().await.len(), 1, "the rule is recorded once");
+
+    // The retry sees the same interval and the same reply, so it records the same candidate id.
+    std::fs::copy(&backup, sidecar_document(&root)).expect("the document is restored");
+    let second = run(&host, &generator).await;
+
+    assert_eq!(second.code, SCAN_GENERATED_CODE);
+    assert_eq!(generator.calls(), 2, "two passes, two generations");
+    assert_eq!(
+        host.all_candidates().await.len(),
+        1,
+        "the identical proposal is one candidate, not two"
+    );
+    assert_eq!(host.settled(SESSION).await, Some(1), "the retry settles");
+}
+
+#[tokio::test]
+async fn only_approved_candidates_are_effective_and_none_reaches_a_request() {
+    // Blocks the regression where a stored proposal re-enters a generation, and the one where a
+    // pending rule counts as effective: an approved rule is in the effective set, a pending one is
+    // not, and neither travels in a request.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&identity(0).message_id],
+        "run the focused test first",
+    ));
+    let first = run(&host, &generator).await;
+    assert_eq!(first.code, SCAN_GENERATED_CODE);
+    let approved = host.candidates().await.remove(0);
+    host.decide(&approved.candidate_id, CandidateDecision::Approve).await;
+    assert_eq!(
+        host.effective().await,
+        vec![(approved.candidate_id.clone(), approved.rule_text.clone())],
+        "only the approval is effective"
+    );
+
+    // The Session grows, so the second pass has input of its own.
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(3)).await;
+    generator.answer(reply_citing(&[&identity(2).message_id], "a second rule"));
+    let second = run(&host, &generator).await;
+
+    assert_eq!(second.code, SCAN_GENERATED_CODE);
+    let prompts = generator.prompts();
+    assert_eq!(prompts.len(), 2);
+    for candidate in host.all_candidates().await {
+        assert!(
+            !prompts[1].user.contains(&candidate.candidate_id),
+            "a candidate id never reaches a request"
+        );
+        assert!(
+            !prompts[1].user.contains(&candidate.rule_text),
+            "a stored rule never reaches a request, approved or not"
+        );
+    }
+    assert_eq!(
+        host.effective().await.len(),
+        1,
+        "the second generation's rule is pending, so the effective set did not grow"
+    );
+    assert_eq!(
+        host.candidates().await.len(),
+        1,
+        "the new proposal is pending and the approved one is no longer pending"
+    );
+}
+
+#[tokio::test]
+async fn an_off_or_baseline_scope_is_refused_before_any_io() {
+    // Blocks the regression where a pass scans a scope the user did not enable, or one that has no
+    // model: the admission of the rescan entry answers, and nothing is read or created.
+    let off = boot(false, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&off.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator = FakeGenerator::returning(empty_reply());
+    let report = run(&off, &generator).await;
+    assert_eq!(report.code, SCOPE_NOT_INTELLIGENT_CODE);
+    assert_eq!(generator.calls(), 0);
+    assert!(!off.sidecar_root().exists());
+
+    let baseline = boot(true, None, WorkspaceModelResolution::Resolved).await;
+    write_session(&baseline.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let report = run(&baseline, &generator).await;
+    assert_eq!(report.code, SCOPE_NOT_INTELLIGENT_CODE);
+    assert_eq!(generator.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_refused_store_is_reported_with_the_store_code_and_settles_nothing() {
+    // Blocks the regression where a store refusal is read as progress: the pass answers
+    // `store_refused` with that store's own code and leaves the cursors where they are.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(1)).await;
+    let generator = FakeGenerator::returning(empty_reply());
+    // One pass first, so this scope really has a sidecar document to damage.
+    let first = run(&host, &generator).await;
+    assert_eq!(first.code, SCAN_NO_CANDIDATES_CODE);
+    let document = sidecar_document(&host.sidecar_root());
+    std::fs::write(&document, b"{ not json").expect("the corrupt document is written");
+
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    generator.answer(empty_reply());
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_STORE_REFUSED_CODE);
+    assert_eq!(report.store_code.as_deref(), Some("corrupt_record"));
+    assert_eq!(
+        std::fs::read(&document).expect("the document survives"),
+        b"{ not json",
+        "a refused read never repairs or rewrites the document"
+    );
+}
+
+#[tokio::test]
+async fn a_release_refusal_is_reported_and_leaves_the_store_as_the_store_left_it() {
+    // Blocks the regression where a release that cannot be performed is swallowed: the pass keeps
+    // reporting why it stopped, names the store condition that left a bound behind, gives back what
+    // it still can, and never rewrites, repairs or deletes the document it could not verify.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    host.record_answer(SESSION, "answer-1", "a typed answer").await;
+    let generator = FakeGenerator::refusing(RulesGeneratorError::Provider);
+    // The document is damaged while the pass is inside its one generation, which is after it froze
+    // both bounds and before it can give them back.
+    let root = host.sidecar_root();
+    let damage_root = root.clone();
+    generator.during(move || {
+        let damaged = sidecar_document(&damage_root);
+        let mut stored: Value =
+            serde_json::from_slice(&std::fs::read(&damaged).expect("the frozen document is stored"))
+                .expect("the stored document is JSON");
+        stored["checkpoint_digest"] = json!("9".repeat(64));
+        std::fs::write(&damaged, serde_json::to_vec(&stored).expect("the damage serializes"))
+            .expect("the document is damaged");
+    });
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, GENERATOR_PROVIDER_CODE,
+        "the pass still reports why it stopped"
+    );
+    assert_eq!(
+        report.release_code.as_deref(),
+        Some("checkpoint_mismatch"),
+        "the release cannot verify the document and says so"
+    );
+    assert_eq!(
+        report.released, 1,
+        "the answer shard is still given back: one refused store never stops the other"
+    );
+
+    let document = sidecar_document(&root);
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(&document).expect("the document survives"))
+            .expect("the stored document is JSON");
+    assert_eq!(
+        stored["checkpoint_digest"],
+        json!("9".repeat(64)),
+        "a refused release never repairs or rewrites the document"
+    );
+    assert!(
+        stored["sessions"][SESSION].get("frozen").is_some(),
+        "the cursor is left exactly as the store left it: still frozen, not cleared, not invented"
+    );
+    assert_eq!(
+        host.answer_cursors(SESSION)
+            .await
+            .and_then(|cursors| cursors.frozen_seq),
+        None,
+        "the answer store's own release succeeded"
+    );
+}
+
+#[tokio::test]
+async fn dedup_a_duplicate_of_an_effective_rule_never_becomes_effective() {
+    // Blocks the regression where a restated rule reaches the effective set twice: a verdict is
+    // appended by the pass and folded by the store, never applied, so the duplicate is retired and
+    // the original stays the one effective rule.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let first_generator = FakeGenerator::returning(reply_citing(
+        &[&identity(0).message_id],
+        "run the focused test first",
+    ));
+    let first = run(&host, &first_generator).await;
+    assert_eq!(first.code, SCAN_GENERATED_CODE);
+    assert_eq!(
+        first.dedup_code, None,
+        "an empty effective set classifies the proposal as unique"
+    );
+    let original = host.candidates().await.remove(0);
+    host.decide(&original.candidate_id, CandidateDecision::Approve)
+        .await;
+    assert_eq!(host.effective().await.len(), 1);
+
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(3)).await;
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&identity(2).message_id],
+        "always run the focused test",
+    ));
+    let dedup = FakeDedup::with(marking(
+        "always run the focused test",
+        "run the focused test first",
+        Restates::Duplicate,
+    ));
+    let second = run_with_dedup(&host, &generator, dedup.as_ref()).await;
+
+    assert_eq!(second.code, SCAN_GENERATED_CODE);
+    assert_eq!(second.dedup_code, None, "the verdict was recorded");
+    assert_eq!(dedup.calls(), 1, "one pass, one classification");
+    assert_eq!(
+        host.effective().await.len(),
+        1,
+        "a recorded verdict is not an approval"
+    );
+    assert_eq!(
+        host.increments().await.len(),
+        2,
+        "the first proposal is unique and the restatement repeats the original"
+    );
+
+    let restatement = host.candidates().await.remove(0);
+    assert_eq!(restatement.rule_text, "always run the focused test");
+    let set = host.effective_set().await;
+    assert_eq!(
+        set.effective.len(),
+        1,
+        "a recorded verdict is not an approval: the restatement stays out"
+    );
+    assert_eq!(
+        set.retired
+            .iter()
+            .map(|rule| (rule.candidate_id.clone(), rule.retired_to.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            restatement.candidate_id.clone(),
+            original.candidate_id.clone()
+        )],
+        "the duplicate proposal is retired and reported, never silently dropped"
+    );
+    assert_eq!(
+        host.effective().await,
+        vec![(original.candidate_id.clone(), original.rule_text.clone())],
+        "a retired proposal is not in the published set"
+    );
+
+    // Approving it is the human's call, and it is not overridden afterwards: both rules are in
+    // force, because a verdict never removes an approval.
+    host.decide(&restatement.candidate_id, CandidateDecision::Approve)
+        .await;
+    let set = host.effective_set().await;
+    assert_eq!(
+        set.effective
+            .iter()
+            .map(|rule| rule.candidate_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            original.candidate_id.as_str(),
+            restatement.candidate_id.as_str()
+        ],
+        "an approved rule stays effective whatever a classifier said about it"
+    );
+    assert!(
+        set.retired.is_empty(),
+        "nothing is retired once the proposal it named is decided"
+    );
+    assert_eq!(
+        host.effective().await.len(),
+        2,
+        "the published set agrees with the fold"
+    );
+
+    // Only the human withdraws it.
+    host.decide(&restatement.candidate_id, CandidateDecision::Revoke)
+        .await;
+    assert_eq!(
+        host.effective().await,
+        vec![(original.candidate_id.clone(), original.rule_text.clone())],
+        "a manual revoke is what takes an approved rule out"
+    );
+}
+
+#[tokio::test]
+async fn dedup_a_conflict_leaves_the_new_rule_pending_and_the_old_effective() {
+    // Blocks the regression where a conflict is resolved automatically: the verdict retires the
+    // newcomer from the automatic merge, the old rule stays effective, and a human approval is what
+    // puts the second rule in the set.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let first_generator =
+        FakeGenerator::returning(reply_citing(&[&identity(0).message_id], "prefer unit tests"));
+    let first = run(&host, &first_generator).await;
+    assert_eq!(first.code, SCAN_GENERATED_CODE);
+    let original = host.candidates().await.remove(0);
+    host.decide(&original.candidate_id, CandidateDecision::Approve)
+        .await;
+
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(3)).await;
+    let generator =
+        FakeGenerator::returning(reply_citing(&[&identity(2).message_id], "prefer e2e tests"));
+    let dedup = FakeDedup::with(marking(
+        "prefer e2e tests",
+        "prefer unit tests",
+        Restates::Conflict,
+    ));
+    let second = run_with_dedup(&host, &generator, dedup.as_ref()).await;
+
+    assert_eq!(second.code, SCAN_GENERATED_CODE);
+    assert_eq!(second.dedup_code, None);
+    assert_eq!(
+        host.increments().await.len(),
+        2,
+        "the conflict is recorded as a verdict, not resolved"
+    );
+    assert_eq!(
+        host.effective().await,
+        vec![(original.candidate_id.clone(), original.rule_text.clone())],
+        "a conflict never retires the effective rule"
+    );
+    let conflicting = host.candidates().await.remove(0);
+
+    host.decide(&conflicting.candidate_id, CandidateDecision::Approve)
+        .await;
+    let set = host.effective_set().await;
+    assert_eq!(
+        set.effective.len(),
+        2,
+        "the human decision is what makes the conflicting rule effective"
+    );
+    assert!(
+        set.retired.is_empty(),
+        "a conflict approves nothing by itself and retires nothing"
+    );
+}
+
+#[tokio::test]
+async fn dedup_a_failure_leaves_everything_pending_and_writes_no_increment() {
+    // Blocks the regression where a failed classification either fails the pass or drops the verdict
+    // silently: the code is reported, the candidate stays pending, no increment is written and the
+    // covered input still settles because a verdict is not a precondition for progress.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator =
+        FakeGenerator::returning(reply_citing(&[&identity(0).message_id], "one rule"));
+    let dedup = FakeDedup::refusing(RulesDedupError::Provider);
+    let report = run_with_dedup(&host, &generator, dedup.as_ref()).await;
+
+    assert_eq!(
+        report.code, SCAN_GENERATED_CODE,
+        "a classification failure never fails the pass"
+    );
+    assert_eq!(report.candidates, 1);
+    assert_eq!(
+        report.dedup_code.as_deref(),
+        Some("provider_failed"),
+        "the failure is reported with its own code"
+    );
+    assert!(host.increments().await.is_empty(), "no verdict is invented");
+    assert_eq!(
+        host.candidates().await.len(),
+        1,
+        "the proposal stays pending, unjudged"
+    );
+    assert_eq!(host.settled(SESSION).await, Some(1), "the input settles");
+}
+
+#[tokio::test]
+async fn dedup_only_effective_rules_are_sent_as_context() {
+    // Blocks the regression where a pending proposal travels into a classification or a generation:
+    // the context is the approved set only, so a human has not decided anything about the text the
+    // model sees.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator =
+        FakeGenerator::returning(reply_citing(&[&identity(0).message_id], "one rule"));
+    let first = run(&host, &generator).await;
+    assert_eq!(first.code, SCAN_GENERATED_CODE);
+    let pending = host.candidates().await.remove(0);
+
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(3)).await;
+    generator.answer(reply_citing(&[&identity(2).message_id], "a second rule"));
+    let dedup = FakeDedup::all_unique();
+    let second = run_with_dedup(&host, &generator, dedup.as_ref()).await;
+    assert_eq!(second.code, SCAN_GENERATED_CODE);
+
+    let first_request = dedup.requests().remove(0);
+    assert!(
+        first_request.effective.is_empty(),
+        "a pending candidate is not context, so the request carries no existing rule"
+    );
+    assert_eq!(
+        first_request
+            .candidates
+            .iter()
+            .map(|rule| rule.rule_text.clone())
+            .collect::<Vec<_>>(),
+        vec!["a second rule".to_owned()],
+        "only the new proposal is under review"
+    );
+    assert!(
+        first_request
+            .candidates
+            .iter()
+            .all(|rule| rule.candidate_id != pending.candidate_id),
+        "the pending candidate is never reclassified"
+    );
+
+    host.decide(&pending.candidate_id, CandidateDecision::Approve)
+        .await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(4)).await;
+    generator.answer(reply_citing(&[&identity(3).message_id], "a third rule"));
+    let third = run_with_dedup(&host, &generator, dedup.as_ref()).await;
+    assert_eq!(third.code, SCAN_GENERATED_CODE);
+
+    let second_request = dedup.requests().remove(1);
+    assert_eq!(
+        second_request
+            .effective
+            .iter()
+            .map(|rule| rule.rule_text.clone())
+            .collect::<Vec<_>>(),
+        vec!["one rule".to_owned()],
+        "the approved rule is the only context, and only after approval"
+    );
+}
+
+#[tokio::test]
+async fn dedup_a_verdict_about_an_unproposed_candidate_is_refused() {
+    // Blocks the regression where a reply about a rule nobody proposed is partly applied: the whole
+    // classification is refused, no increment is written, the proposal stays pending and the input
+    // still settles.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator =
+        FakeGenerator::returning(reply_citing(&[&identity(0).message_id], "one rule"));
+    let dedup = FakeDedup::with(|_| {
+        Ok(DedupVerdicts {
+            increments: vec![DedupIncrement {
+                candidate_id: "cand-not-proposed".to_owned(),
+                verdict: DedupVerdict::Unique,
+            }],
+        })
+    });
+    let report = run_with_dedup(&host, &generator, dedup.as_ref()).await;
+
+    assert_eq!(report.code, SCAN_GENERATED_CODE);
+    assert_eq!(
+        report.dedup_code.as_deref(),
+        Some("unusable_reply"),
+        "a verdict about an unproposed rule is an unusable reply"
+    );
+    assert!(host.increments().await.is_empty(), "nothing is written");
+    assert_eq!(host.candidates().await.len(), 1);
+    assert_eq!(host.settled(SESSION).await, Some(1));
+}
+
+#[tokio::test]
+async fn a_projection_refused_answer_is_not_marked_accepted() {
+    // Blocks the regression where an answer the projection refuses is settled anyway: the store
+    // hands it over, the projection will not turn it into an item, and the acceptance used to mark
+    // every id the shard carried as accepted - so the answer was settled for good, never learned
+    // and never reported. The Session stays pending instead, the bound the pass froze is given
+    // back, no model is asked for a batch that can never settle, and the next pass reads the same
+    // shard again. An answer the *store* classifies as unsendable is not this case: that one is
+    // excluded whole and its Session still settles.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    // Blank after projection: the store accepts the record, and there is nothing in it to learn.
+    host.record_answer(SESSION, "answer-1", "   ").await;
+    let generator = FakeGenerator::returning(reply_citing(&[&identity(0).message_id], "one rule"));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, "answer_not_projectable");
+    assert_eq!(report.sessions_pending, 1, "the Session is counted as pending");
+    assert_eq!(report.sessions_settled, 0, "nothing is settled");
+    assert_eq!(
+        generator.calls(),
+        0,
+        "a batch whose Session can never settle is not sent at all"
+    );
+    assert!(host.candidates().await.is_empty(), "no candidate is recorded");
+    assert_eq!(
+        host.settled(SESSION).await,
+        None,
+        "the prompt interval of that Session stays pending"
+    );
+    assert_eq!(
+        host.frozen(SESSION).await,
+        None,
+        "the prompt bound the pass froze is given back"
+    );
+    assert_eq!(
+        host.answer_cursors(SESSION)
+            .await
+            .and_then(|cursors| cursors.settled_seq),
+        None,
+        "the unprojectable answer is never marked accepted"
+    );
+    assert_eq!(
+        host.answer_cursors(SESSION)
+            .await
+            .and_then(|cursors| cursors.frozen_seq),
+        None,
+        "the shard is given back instead of being left pinned"
+    );
+    assert_eq!(report.released, 2, "both frozen bounds are given back");
+
+    // Nothing was lost: the same shard is offered again, and it is still not settled.
+    let second = run(&host, &generator).await;
+    assert_eq!(
+        second.code, "answer_not_projectable",
+        "the second pass sees the same answer again"
+    );
+    assert_eq!(generator.calls(), 0, "and still sends nothing");
+    assert_eq!(host.settled(SESSION).await, None);
+    assert_eq!(
+        host.answer_cursors(SESSION)
+            .await
+            .and_then(|cursors| cursors.settled_seq),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_bad_answer_does_not_starve_the_scope() {
+    // Blocks one Session's unlearnable answer stopping the whole scope: the pass used to abort on
+    // the first Session whose answer page carried a record the projection refuses, so every Session
+    // behind it in the catalogue waited forever. Now that Session stays pending, its frozen bounds
+    // go back through the ledger, and the pass generates from the Sessions that can contribute and
+    // settles them.
+    const HEALTHY_A: &str = "session-healthy-a";
+    const HEALTHY_B: &str = "session-healthy-b";
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    // Blank after projection: the store accepts the record, and there is nothing in it to learn.
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(1)).await;
+    host.record_answer(SESSION, "answer-1", "   ").await;
+    write_session(
+        &host.sessions_root,
+        HEALTHY_A,
+        WORKSPACE,
+        &session_turns(HEALTHY_A, 2),
+    )
+    .await;
+    write_session(
+        &host.sessions_root,
+        HEALTHY_B,
+        WORKSPACE,
+        &session_turns(HEALTHY_B, 2),
+    )
+    .await;
+    let cited = turn_identity(&turn(HEALTHY_A, 0, "prompt 0")).message_id;
+    let generator = FakeGenerator::returning(reply_citing(&[&cited], "prefer unit tests"));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_GENERATED_CODE,
+        "the pass answers its normal code: one unlearnable answer is not a scope-wide refusal"
+    );
+    assert_eq!(report.sessions_pending, 1, "the unlearnable Session is counted");
+    assert_eq!(report.sessions_settled, 2, "both healthy Sessions settle");
+    assert_eq!(report.candidates, 1);
+    assert_eq!(report.prompts_sent, 4, "the healthy material is what was sent");
+    assert_eq!(generator.calls(), 1, "and it was really generated from");
+    assert_eq!(host.settled(HEALTHY_A).await, Some(1));
+    assert_eq!(host.settled(HEALTHY_B).await, Some(1));
+    assert_eq!(
+        host.settled(SESSION).await,
+        None,
+        "the bad Session's interval stays pending"
+    );
+    assert_eq!(host.frozen(SESSION).await, None, "its prompt bound is given back");
+    assert_eq!(
+        host.answer_cursors(SESSION)
+            .await
+            .and_then(|cursors| cursors.frozen_seq),
+        None,
+        "and its answer shard is given back instead of staying pinned"
+    );
+    assert_eq!(
+        host.answer_cursors(SESSION)
+            .await
+            .and_then(|cursors| cursors.settled_seq),
+        None,
+        "the unprojectable answer is never marked accepted"
+    );
+
+    // Nothing was lost either: the next pass still sees that shard, reports it, and the two settled
+    // Sessions behind it simply have nothing new - so the scope is not starved, it is drained.
+    let second = run(&host, &generator).await;
+    assert_eq!(
+        second.code, SCAN_ANSWER_UNPROJECTABLE_CODE,
+        "with no new material at all, the unlearnable answer is the reason worth naming"
+    );
+    assert_eq!(
+        second.sessions_pending, 3,
+        "the bad Session is pending again and the two settled Sessions have nothing new"
+    );
+    assert_eq!(host.settled(SESSION).await, None);
+}
+
+#[tokio::test]
+async fn every_session_unprojectable_reports_answer_not_projectable() {
+    // Blocks the scope-wide refusal disappearing: when nothing in the pass can be learned because
+    // every Session's answer page carries a record the projection refuses, the report says so
+    // instead of claiming there was no input.
+    const OTHER: &str = "session-also-bad";
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(1)).await;
+    host.record_answer(SESSION, "answer-1", "   ").await;
+    write_session(&host.sessions_root, OTHER, WORKSPACE, &session_turns(OTHER, 1)).await;
+    host.record_answer(OTHER, "answer-other", "   ").await;
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&turn_identity(&turn(SESSION, 0, "prompt 0")).message_id],
+        "one rule",
+    ));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_ANSWER_UNPROJECTABLE_CODE);
+    assert_eq!(report.sessions_pending, 2, "both Sessions are counted");
+    assert_eq!(report.sessions_settled, 0, "nothing is settled");
+    assert_eq!(generator.calls(), 0, "nothing is generated from");
+    assert!(host.candidates().await.is_empty(), "no candidate is recorded");
+    for session_id in [SESSION, OTHER] {
+        assert_eq!(host.settled(session_id).await, None);
+        assert_eq!(host.frozen(session_id).await, None);
+        assert_eq!(
+            host.answer_cursors(session_id)
+                .await
+                .and_then(|cursors| cursors.frozen_seq),
+            None,
+            "every shard a Session froze is given back"
+        );
+    }
+    assert_eq!(report.release_code, None, "every release succeeded");
+}
+
+#[tokio::test]
+async fn a_control_change_during_generation_settles_nothing() {
+    // Blocks the regression where the control record is trusted across the model call: the pass
+    // reads it before it freezes and never again, so a scope that was disabled or moved to a new
+    // control generation while the model was working would still have its interval settled and its
+    // candidates stored against a scope that no longer exists. Every difference is refused with its
+    // own code, both frozen bounds are given back and nothing is stored or settled.
+    for change in [ControlChange::Generation, ControlChange::Disabled] {
+        let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+        write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+        host.record_answer(SESSION, "answer-1", "a typed answer").await;
+        let generator =
+            FakeGenerator::returning(reply_citing(&[&identity(0).message_id], "one rule"));
+        // The record is rewritten while the pass is inside its one generation: after it froze both
+        // bounds and before the reply can be stored or a cursor can move.
+        let control_root = host.fixture.paths.workspace_intelligence_control_dir();
+        generator.during(move || {
+            let document = single_document(&control_root);
+            let mut stored: Value = serde_json::from_slice(
+                &std::fs::read(&document).expect("the control record is stored"),
+            )
+            .expect("the control record is JSON");
+            match change {
+                ControlChange::Generation => {
+                    let next = stored["control_generation"]
+                        .as_u64()
+                        .expect("the generation is a number")
+                        + 1;
+                    stored["control_generation"] = json!(next);
+                }
+                ControlChange::Disabled => stored["enabled"] = json!(false),
+            }
+            std::fs::write(
+                &document,
+                serde_json::to_vec(&stored).expect("the changed record serializes"),
+            )
+            .expect("the control record is changed");
+        });
+
+        let report = run(&host, &generator).await;
+
+        assert_eq!(report.code, "control_changed", "{change:?}");
+        assert_eq!(generator.calls(), 1, "{change:?}: the check costs no extra call");
+        assert!(
+            host.candidates().await.is_empty(),
+            "{change:?}: no candidate is stored for a scope that changed"
+        );
+        assert_eq!(
+            host.settled(SESSION).await,
+            None,
+            "{change:?}: the interval stays pending"
+        );
+        assert_eq!(
+            host.frozen(SESSION).await,
+            None,
+            "{change:?}: the prompt bound is given back"
+        );
+        assert_eq!(
+            host.answer_cursors(SESSION)
+                .await
+                .and_then(|cursors| cursors.settled_seq),
+            None,
+            "{change:?}: the answer shard settles nothing"
+        );
+        assert_eq!(
+            host.answer_cursors(SESSION)
+                .await
+                .and_then(|cursors| cursors.frozen_seq),
+            None,
+            "{change:?}: the answer shard is given back"
+        );
+        assert_eq!(report.released, 2, "{change:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_over_128_kib_is_excluded_with_a_reason_and_does_not_block() {
+    // Blocks an unsendable answer stalling its Session: the answer store already classifies a record
+    // above its own send bound, so the pass leaves it out of the batch, reports the exclusion, and
+    // settles the rest of the interval. Nothing is lost - the record stays in the store - and the
+    // prompts of the same Session are learned as usual.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let over = "x".repeat(129 * 1024);
+    host.record_answer(SESSION, "answer-over", &over).await;
+    let generator = FakeGenerator::returning(reply_citing(&[&identity(0).message_id], "one rule"));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_GENERATED_CODE);
+    assert_eq!(
+        report.answers_excluded, 1,
+        "the answer is counted under its own exclusion class"
+    );
+    assert_eq!(
+        report.answers_sent, 0,
+        "an answer the store will never send is not in the batch"
+    );
+    assert_eq!(report.prompts_sent, 2, "the prompts of the same Session still travel");
+    assert_eq!(generator.calls(), 1, "the pass still generates");
+    assert_eq!(report.sessions_settled, 1, "the Session still settles");
+    assert_eq!(host.settled(SESSION).await, Some(1));
+    let cursors = host
+        .answer_cursors(SESSION)
+        .await
+        .expect("the answer cursor exists");
+    assert_eq!(
+        cursors.settled_seq,
+        Some(1),
+        "the shard settles: its span is covered, with the oversize record excluded"
+    );
+    assert_eq!(cursors.frozen_seq, None, "the shard's freeze is consumed");
+    assert_eq!(
+        host.frozen(SESSION).await,
+        None,
+        "the prompt bound is consumed, not released"
+    );
+    assert_eq!(report.released, 0, "a settling pass releases nothing");
+}
+
+#[tokio::test]
+async fn the_pass_request_bound_refuses_an_oversized_batch_with_its_own_code() {
+    // Blocks one request assembling more payload than the pass may send. The oversized part is the
+    // **ids**, never the text: the batch's item text here is a few hundred bytes, far inside the
+    // text budget, while every item carries a workspace id of its own, and 32 of them cross the 1
+    // MiB request ceiling on their own. That is the shape the two bounds leave room for - a
+    // text-saturating batch is what the text budget exists to prevent - so this case proves the
+    // request guard itself, independently of the text budget.
+    //
+    // An id is not a path component of any store this pass opens (control, sidecar, answers and
+    // candidates are all filed under a digest), and the record's root is the short name beside it.
+    let workspace_id = "w".repeat(34 * 1024);
+    let fixture = Fixture::new().await;
+    fixture
+        .publish(vec![local_record(&fixture, &workspace_id, WORKSPACE)])
+        .await;
+    let host_id = fixture.anchor().await;
+    let scope = fixture.scope(&host_id, &workspace_id);
+    let binding = fixture.binding(&host_id, &workspace_id).await;
+    fixture
+        .seed_control(&scope, true, Some(Fixture::bound_policy(&binding)))
+        .await;
+    seed_model_ref(&fixture, &scope, REFERENCE).await;
+    let _resolution = install_rules_model_resolution_for_tests(
+        &fixture.paths,
+        WorkspaceModelResolution::Resolved,
+    );
+    let _first_pass = super::super::pauses::defer_first_pass(fixture.paths.user_root_dir());
+    let host = WorkspaceIntelligenceHost::bootstrap_with_options(
+        Arc::clone(&fixture.paths),
+        source(),
+        WorkspaceIntelligenceHostSurface::Desktop,
+        RuntimeDeployment::Embedded,
+        options(sleeping()),
+    )
+    .await;
+    let sessions_root = fixture
+        .paths
+        .project_sessions_dir(&fixture.dir.path().join(WORKSPACE));
+    let wide = turns(MAX_PASS_ITEMS);
+    write_session(&sessions_root, SESSION, &workspace_id, &wide).await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = scan_rules_once(
+        &fixture.paths,
+        &host,
+        &workspace_id,
+        generator.as_ref(),
+        &AllUniqueDedup,
+    )
+    .await;
+
+    assert_eq!(report.code, SCAN_REQUEST_TOO_LARGE_CODE);
+    assert_eq!(
+        report.prompts_sent, MAX_PASS_ITEMS,
+        "the batch was full and legal: only the assembled request crossed its ceiling"
+    );
+    assert_eq!(
+        generator.calls(),
+        0,
+        "no request is assembled and sent over the ceiling"
+    );
+    let sidecar = RulesSidecarStore::new(
+        fixture.paths.workspace_intelligence_rules_sidecar_dir(),
+        vec![RULES_SIDECAR_SCHEMA_VERSION],
+    );
+    let cursors = sidecar
+        .read(&scope)
+        .await
+        .expect("the sidecar reads")
+        .and_then(|snapshot| snapshot.sessions.get(SESSION).cloned());
+    assert!(
+        cursors.as_ref().and_then(|cursors| cursors.settled.as_ref()).is_none(),
+        "nothing advances"
+    );
+    assert!(
+        cursors.as_ref().and_then(|cursors| cursors.frozen.as_ref()).is_none(),
+        "no prompt bound is left frozen"
+    );
+    assert_eq!(
+        report.released, 1,
+        "the one bound the pass froze is given back, none stays pinned"
+    );
+    assert_eq!(report.release_code, None, "the release succeeded");
+    let stored = read_candidates(
+        &fixture.paths.workspace_intelligence_rules_candidates_dir(),
+        &scope,
+        &workspace_id,
+    )
+    .await
+    .expect("the candidate document reads");
+    assert!(stored.is_none(), "no candidate document is created");
+}
+
+#[tokio::test]
+async fn a_full_budget_batch_still_assembles_under_the_request_bound() {
+    // Blocks the permanent stall the two equal bounds used to cause: a batch that fills the text
+    // budget exactly is assembled, sent, and settles. The item count comes from the budget itself,
+    // so this case fails the moment the text budget is raised back up to the request bound.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    assert_eq!(
+        MAX_PASS_TOTAL_BYTES % MAX_PASS_ITEM_BYTES,
+        0,
+        "the fixture fills the text budget with whole items"
+    );
+    let count = MAX_PASS_TOTAL_BYTES / MAX_PASS_ITEM_BYTES;
+    let text = "x".repeat(MAX_PASS_ITEM_BYTES);
+    let wide: Vec<DialogTurnData> = (0..count).map(|index| turn(SESSION, index, &text)).collect();
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &wide).await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_ne!(
+        report.code, SCAN_REQUEST_TOO_LARGE_CODE,
+        "a batch inside the text budget must never be refused for its request size"
+    );
+    assert_eq!(report.code, SCAN_NO_CANDIDATES_CODE);
+    assert_eq!(report.prompts_sent, count, "the whole budget was sent");
+    let prompts = generator.prompts();
+    assert_eq!(prompts.len(), 1, "one request, one generation");
+    let prompt = &prompts[0];
+    assert!(
+        prompt.user.len() >= MAX_PASS_TOTAL_BYTES,
+        "the batch really carried the whole text budget"
+    );
+    assert!(
+        prompt.user.len() + prompt.system.len() <= MAX_PASS_REQUEST_BYTES,
+        "and the assembled request still fits the request bound"
+    );
+    assert_eq!(
+        host.settled(SESSION).await,
+        Some(count - 1),
+        "the input settles, so the same batch is never sent twice"
+    );
+}
+
+#[test]
+fn the_two_bounds_cannot_drift() {
+    // The learning item bound is the store's own send bound: an item this pass could admit but the
+    // store could never hand over, or the reverse, would be two policies disagreeing about one
+    // record.
+    assert_eq!(
+        MAX_PASS_ITEM_BYTES, MAX_ITEM_SEND_BYTES,
+        "the item bound is the store's send bound"
+    );
+    assert_eq!(
+        MAX_PASS_REQUEST_BYTES,
+        1024 * 1024,
+        "one request carries at most 1 MiB of payload"
+    );
+    // The text budget must leave the request real headroom: the system message, the JSON framing
+    // and every item id are part of the request but not of the text budget, and a budget equal to
+    // the request bound would make a text-saturating batch permanently unsendable.
+    assert_eq!(
+        MAX_PASS_TOTAL_BYTES,
+        768 * 1024,
+        "the text budget is 768 KiB"
+    );
+    assert!(
+        MAX_PASS_TOTAL_BYTES < MAX_PASS_REQUEST_BYTES,
+        "a text-saturating batch can never reach the request bound"
+    );
+    assert_eq!(
+        MAX_PASS_REQUEST_BYTES - MAX_PASS_TOTAL_BYTES,
+        256 * 1024,
+        "the headroom the framing and ids of one full batch are paid from"
+    );
+}
+
+#[tokio::test]
+async fn a_hung_classifier_does_not_hold_the_pass() {
+    // Blocks a classifier pinning the pass - and with it the host-wide fence, and with that every
+    // other scope's scan and rescan - for as long as the process lives. The deadline is a parameter
+    // of the pass, so this case states a short one; the outer timeout is what turns a regression
+    // into a failing case instead of a hung suite.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&identity(0).message_id],
+        "prefer unit tests",
+    ));
+
+    let report = tokio::time::timeout(
+        Duration::from_secs(10),
+        scan_rules_once_with_deadline(
+            &host.fixture.paths,
+            &host.host,
+            WORKSPACE,
+            generator.as_ref(),
+            &HungDedup,
+            Duration::from_millis(500),
+        ),
+    )
+    .await
+    .expect("the pass returns instead of waiting for a hung classifier");
+
+    assert_eq!(
+        report.dedup_code.as_deref(),
+        Some(GENERATOR_TIMEOUT_CODE),
+        "the classifier's own timeout is what the pass reports"
+    );
+    assert_eq!(
+        report.code, SCAN_GENERATED_CODE,
+        "a classification never gates progress: the pass still succeeded"
+    );
+    assert_eq!(report.candidates, 1);
+    assert_eq!(
+        host.candidates().await.len(),
+        1,
+        "the proposal stays pending, recorded but unclassified"
+    );
+    assert!(
+        host.increments().await.is_empty(),
+        "no verdict is written for a classification that never answered"
+    );
+    assert_eq!(
+        host.settled(SESSION).await,
+        Some(1),
+        "the input settles anyway: nothing is re-sent because a classifier hung"
+    );
+}
+
+#[tokio::test]
+async fn a_generation_that_exceeds_the_deadline_releases_and_advances_nothing() {
+    // Blocks a generation holding the pass, its fence and its frozen bounds forever. The deadline
+    // is a parameter of the pass - the production entry states the 120 s default - so this case
+    // states milliseconds and drives a double that answers after it.
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    host.record_answer(SESSION, "answer-1", "a typed answer").await;
+    let slow = SlowGenerator::sleeping(Duration::from_millis(50));
+
+    let report = scan_rules_once_with_deadline(
+        &host.fixture.paths,
+        &host.host,
+        WORKSPACE,
+        &slow,
+        &AllUniqueDedup,
+        Duration::from_millis(5),
+    )
+    .await;
+
+    assert_eq!(report.code, GENERATOR_TIMEOUT_CODE);
+    assert_eq!(slow.calls(), 1, "one attempt, never a retry");
+    assert!(host.candidates().await.is_empty(), "no candidate is stored");
+    assert_eq!(host.settled(SESSION).await, None, "nothing settles");
+    assert_eq!(
+        host.frozen(SESSION).await,
+        None,
+        "the prompt bound is given back, not pinned"
+    );
+    assert_eq!(
+        host.answer_cursors(SESSION)
+            .await
+            .and_then(|cursors| cursors.frozen_seq),
+        None,
+        "the answer shard is given back too"
+    );
+    assert_eq!(report.released, 2);
+    assert_eq!(report.release_code, None);
+}

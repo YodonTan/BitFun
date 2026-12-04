@@ -263,6 +263,67 @@ pub async fn seed_local_workspace(
     }
 }
 
+/// Adds one **remote** workspace record through the persistence owner's own key.
+///
+/// The record differs from a local one in exactly the fact the catalogue classifies on - the
+/// workspace kind - and its root is a POSIX path this host does not hold, so a scope built from it
+/// can only be the unsupported remote class. No directory is created, no anchor, no control record:
+/// the caller is asserting a refusal, and a refusal that created something would not be one.
+pub async fn seed_remote_workspace(paths: &PathManager, workspace_id: &str) {
+    let store = PersistenceService::from_base_dir(paths.user_data_dir());
+    let mut data = match store.load_json(catalog_readonly::WORKSPACE_CATALOG_KEY).await {
+        Ok(Some(data)) => data,
+        _ => WorkspacePersistenceData {
+            format_version: WORKSPACE_PERSISTENCE_FORMAT_VERSION,
+            product_id: catalog_readonly::expected_product_identity().to_owned(),
+            workspaces: HashMap::new(),
+            opened_workspace_ids: Vec::new(),
+            current_workspace_id: None,
+            recent_workspaces: Vec::new(),
+            recent_assistant_workspaces: Vec::new(),
+            primary_assistant_key: None,
+            assistant_name_sequence: 0,
+            saved_at: Utc::now(),
+        },
+    };
+    let now = Utc::now();
+    data.workspaces.insert(
+        workspace_id.to_owned(),
+        WorkspaceInfo {
+            id: workspace_id.to_owned(),
+            name: workspace_id.to_owned(),
+            root_path: PathBuf::from("/srv/apps/remote"),
+            workspace_type: WorkspaceType::Other,
+            workspace_kind: WorkspaceKind::Remote,
+            assistant_id: None,
+            status: WorkspaceStatus::Active,
+            languages: Vec::new(),
+            opened_at: now,
+            last_accessed: now,
+            description: None,
+            tags: Vec::new(),
+            statistics: None,
+            identity: None,
+            worktree: None,
+            related_paths: Vec::new(),
+            metadata: HashMap::new(),
+        },
+    );
+    data.saved_at = Utc::now();
+    store
+        .save_json(
+            catalog_readonly::WORKSPACE_CATALOG_KEY,
+            &data,
+            StorageOptions {
+                create_backup: false,
+                backup_count: 0,
+                compress: false,
+            },
+        )
+        .await
+        .expect("the remote record is published");
+}
+
 /// Explicitly enables one already-seeded local workspace: mints the anchor only
 /// if absent (outside `#[cfg(test)]` fixtures, the only mint site in this tree),
 /// writes the observed execution binding into the stored policy with unknown

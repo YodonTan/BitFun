@@ -1,7 +1,7 @@
 import { api } from './ApiClient';
 
 /**
- * Typed boundary for the nine workspace-intelligence Desktop commands.
+ * Typed boundary for the fifteen workspace-intelligence Desktop commands.
  *
  * Every shape below mirrors one `openbitfun_core` DTO that serializes in
  * camelCase, so a surface reads exactly what the facade projected. The codes in
@@ -10,12 +10,15 @@ import { api } from './ApiClient';
  * `(string & {})` arm keeps the type open, and a surface localizes only the
  * values it knows instead of narrowing what a newer host may answer.
  *
- * Seven of the nine belong to the scope lifecycle and its legacy preview; the other two
- * are the human-entry pair, `workspace_intelligence_list_entries` (a read) and
- * `workspace_intelligence_delete_entry` (a withdrawal that leaves the row listed).
- * All nine are `Unsupported` / `OperatorOnly` in the Product Operation Registry, so
- * a Peer or remote host refuses every one of them and no surface may treat a remote
- * answer as local state.
+ * Seven of the fifteen belong to the scope lifecycle and its legacy preview, two more are
+ * the human-entry pair (`workspace_intelligence_list_entries` and
+ * `workspace_intelligence_delete_entry`), four are the rules group, which keeps the
+ * unprefixed names it landed under (`scan_rules`, `rescan_rules`,
+ * `list_rule_candidates`, `decide_rule_candidate`), and the last two are the explicit
+ * offline merge and its rollback (`merge_rule_candidates`, `rollback_rule_merge`). All
+ * fifteen are `Unsupported` / `OperatorOnly` in the Product Operation Registry, so a Peer
+ * or remote host refuses every one of them and no surface may treat a remote answer as
+ * local state.
  *
  * Each method performs one `api.invoke`. No method retries, caches, deduplicates
  * or decides policy: the caller owns the surface fence and the retry entry.
@@ -311,6 +314,239 @@ export interface WorkspaceIntelligenceEntryReport {
 }
 
 /**
+ * One rule candidate as the host projected it.
+ *
+ * It carries the statement a human decides about plus the facts that say where the statement
+ * came from and what has happened to it since: the model that produced it, the control generation
+ * it was recorded under, the file revision a decision settled it at, the last merge that named it
+ * and, for a proposal a verdict retired, the verdict's own code. It carries no prompt text, no
+ * answer text, no question text, no session id and no path, so a surface that renders it echoes no
+ * conversation content.
+ */
+export interface WorkspaceIntelligenceRuleCandidate {
+  /** Content-addressed identity of the candidate, as `decideRuleCandidate` names it. */
+  candidateId: string;
+  /** The rule statement, exactly as it was recorded. */
+  ruleText: string;
+  /** `prompt` when the candidate rests on prompts, `answer` when it rests on an answer. */
+  sourceKind: string;
+  /** The model that produced the statement; stored, never resolved here. */
+  modelId: string;
+  /** The control generation the candidate was recorded under. */
+  controlGeneration: number;
+  /**
+   * The file revision the settling decision wrote, and nothing while the candidate is pending.
+   *
+   * Optional because a host built before this projection sends no field at all; `null` and a
+   * missing value mean the same thing to a surface, which is "no revision reported" rather than
+   * a revision of zero.
+   */
+  decidedAtRevision?: number | null;
+  /**
+   * The last offline merge that named this candidate, or nothing when no merge did.
+   *
+   * It is the newest merge whose plan applied or proposed the candidate, so a proposal a merge
+   * kept names the merge that kept it. A rollback is an undo and is not counted, which is why a
+   * rule that was merged and then rolled back still names the merge that applied it.
+   */
+  lastMergeId?: string | null;
+  /**
+   * The verdict that made this proposal retired, and nothing for every other row.
+   *
+   * Only a `retired` row carries one, and it is the classifier's own code (`duplicate_of`,
+   * `equivalent_to`), so a surface can say why a proposal is not in force instead of only
+   * counting it.
+   */
+  reasonCode?: string | null;
+}
+
+/**
+ * One workspace's rule candidates, split by what a surface can do with them.
+ *
+ * `pending` is what a human decides about, `effective` is what a projection would carry right
+ * now, `retired` is a *proposal* a later duplicate or equivalent verdict retired - those stay
+ * pending in the store and are listed with their decision still open, so a surface can say "this
+ * restates a rule that is already in force" instead of showing nothing - and `revoked` is a rule
+ * a human withdrew. An approved rule is never in `retired`: a verdict cannot take one out of
+ * force, and only a manual revoke removes it. A withdrawn rule is terminal and appears nowhere
+ * else: it is not offered as a proposal again, and it is not in force.
+ */
+export interface WorkspaceIntelligenceRuleCandidates {
+  /** Candidates awaiting a decision, in recording order. */
+  pending: WorkspaceIntelligenceRuleCandidate[];
+  /** Approved candidates the duplicate fold keeps effective, in recording order. */
+  effective: WorkspaceIntelligenceRuleCandidate[];
+  /** Proposals a verdict retired, in recording order. They stay proposals, never rules. */
+  retired: WorkspaceIntelligenceRuleCandidate[];
+  /**
+   * Rules a human withdrew, in recording order.
+   *
+   * Optional for the same reason the per-row facts above are: a host built before this group
+   * existed sends no field, and a missing list means "this host did not report withdrawals",
+   * which a surface renders as an empty group rather than inventing one.
+   */
+  revoked?: WorkspaceIntelligenceRuleCandidate[];
+}
+
+/**
+ * What one explicit rules scan did: codes and counters only.
+ *
+ * No prompt, no answer, no rule text and no path travels here. `candidates` is what the
+ * reply yielded as pending proposals, so a `candidates: 0` beside `no_candidates` is the
+ * pass's own answer rather than a surface's reading of it.
+ */
+export interface WorkspaceIntelligenceScanReport {
+  /**
+   * Overall code: `generated`, `no_candidates`, `no_input`, `model_unresolvable`,
+   * `scope_busy`, `scope_not_intelligent`, `invalid_reply`, `store_refused`, or a
+   * generator or resolver code this build does not spell.
+   */
+  code: string;
+  /** The explicit model reference the pass ran under, when it got that far. */
+  modelId: string | null;
+  /** Sessions the pass listed. */
+  sessionsListed: number;
+  /** Sessions the pass read. */
+  sessionsScanned: number;
+  /** Prompt items the pages admitted. */
+  promptsExamined: number;
+  /** Answer items the shards admitted. */
+  answersExamined: number;
+  /** Prompt items the batch sent. */
+  promptsSent: number;
+  /** Answer items the batch sent. */
+  answersSent: number;
+  /** Prompt items excluded whole for their own length. */
+  promptsExcluded: number;
+  /** Candidates the reply yielded, held as pending proposals. */
+  candidates: number;
+  /** Sessions whose cursors advanced. */
+  sessionsSettled: number;
+  /** Sessions left pending because a bound deferred them. */
+  sessionsPending: number;
+  /** Frozen bounds the pass gave back because it ended without an accepted batch. */
+  released: number;
+  /** The store's own code when a release could not be performed. */
+  releaseCode: string | null;
+  /** The classification's own code when it could not be performed. */
+  dedupCode: string | null;
+  /** The refusing store's own code, when a store refused. */
+  storeCode: string | null;
+}
+
+/** What one learning store answered a rescan. */
+export interface WorkspaceIntelligenceRescanStore {
+  /** `reset`, `already_reset`, `refused` or `not_attempted`. */
+  state: string;
+  /** The store's own code: `reset`, `already_reset`, or the refusal it answered. */
+  code: string;
+  /** The revision the store ended at, when it reported one that names a document. */
+  revision: number | null;
+}
+
+/**
+ * What one learning-progress rescan settled.
+ *
+ * It is codes and revisions only: no path, no scope string, no stored answer, no rule
+ * text and no candidate id. A rescan discards progress alone — the approved rules and the
+ * pending candidates survive it — so a surface must never read this as "the workspace was
+ * cleared".
+ */
+export interface WorkspaceIntelligenceRescanReport {
+  /** Overall code: `reset`, `already_reset`, `partial_reset(<store code>)`, or a refusal. */
+  code: string;
+  /** What the rules sidecar answered. */
+  sidecar: WorkspaceIntelligenceRescanStore;
+  /** What the answer store answered. */
+  answers: WorkspaceIntelligenceRescanStore;
+}
+
+/**
+ * The three decisions a surface may ask for on one rule candidate.
+ *
+ * They are not interchangeable: `approve` makes a proposal effective, `reject` keeps a proposal
+ * out for good, and `revoke` is the one way an approval that already made a rule effective stops
+ * being effective. The command takes this value, not a boolean, because a boolean cannot say
+ * "withdraw the approval this rule already has".
+ */
+export type WorkspaceIntelligenceCandidateDecisionKind = 'approve' | 'reject' | 'revoke';
+
+/**
+ * What one candidate decision did.
+ *
+ * `effective` is the host's own statement about the effective set after this call, and it is the
+ * only fact a surface may render as "in force". A refused decision is an answer, not an error:
+ * `code` carries the store's refusal (`candidate_not_found`, `decision_conflict`,
+ * `duplicate_candidate_conflict`), `state` reads `unchanged` and `revision` is null, because
+ * nothing was written.
+ */
+export interface WorkspaceIntelligenceCandidateDecision {
+  /** The candidate the decision is about. */
+  candidateId: string;
+  /**
+   * The decision's own code: `approved`, `rejected`, `revoked`, `already_decided`, or the
+   * store's refusal code for a call that was refused.
+   */
+  code: string;
+  /**
+   * The state the candidate holds after this call: `pending`, `approved`, `rejected` or
+   * `revoked`, or `unchanged` for a decision that settled nothing.
+   */
+  state: string;
+  /** The file revision the decision was taken at, when this call settled one. */
+  revision: number | null;
+  /** Whether the candidate is in the effective set after this call. */
+  effective: boolean;
+}
+
+/**
+ * One candidate an offline merge left as a proposal, and the reason code it stated.
+ *
+ * It carries the candidate id and the reason code only: no rule text, no question text and no
+ * answer text, so a surface that renders it repeats nothing the user wrote.
+ */
+export interface WorkspaceIntelligenceMergeProposal {
+  /** The candidate that stayed a proposal. */
+  candidateId: string;
+  /**
+   * The reason the merge stated: a verdict code (`duplicate_of`, `equivalent_to`,
+   * `conflicts_with`), `unclassified`, or the classification's own failure code.
+   */
+  reasonCode: string;
+}
+
+/**
+ * What one offline merge or one rollback did.
+ *
+ * `code` is the merge's own answer, carried verbatim: `merged`, `nothing_applied`,
+ * `already_merged`, `no_pending_candidates`, `rolled_back`, `already_rolled_back`, a
+ * classification failure (`generation_timeout`, `provider_failed`, `unusable_reply`), or a store
+ * refusal (`merge_not_found`, `rollback_not_allowed`). Those are answers, not errors, which is
+ * why the two commands answer them in this value. A merger that never ran because this host does
+ * not govern the workspace answers an error instead, exactly like the other rule commands.
+ *
+ * `mergeId` names the recorded merge, and `rolledBack` says whether it has been rolled back.
+ *
+ * It is empty for a call that changed nothing — `nothing_applied` and `no_pending_candidates` —
+ * so a surface must guard on the id being empty, not on the code alone, before offering an
+ * undo: a `nothing_applied` merge still has an audit entry, it just hands out no id.
+ * `applied` and `proposals` are candidate ids and reason codes only, so a surface resolves the
+ * texts it can name from the listing it already holds.
+ */
+export interface WorkspaceIntelligenceOfflineMerge {
+  /** Overall code of this call. */
+  code: string;
+  /** Content-addressed id of the merge this call was about. */
+  mergeId: string;
+  /** Candidates this merge made effective, in the order it stated them. */
+  applied: string[];
+  /** Candidates it left as proposals, each with its own reason code. */
+  proposals: WorkspaceIntelligenceMergeProposal[];
+  /** Whether the merge this call names has been rolled back. */
+  rolledBack: boolean;
+}
+
+/**
  * The three stored states a withdrawal may leave (`retire_human_entry` in Core
  * refuses every other state as `already_terminal`).
  *
@@ -541,6 +777,90 @@ export class WorkspaceIntelligenceAPI {
   deleteEntry(workspaceId: string, entryId: string, expectedRevision: number): Promise<void> {
     return api.invoke<void>('workspace_intelligence_delete_entry', {
       request: { workspaceId, entryId, expectedRevision },
+    });
+  }
+
+  /**
+   * Runs one explicit rules scan of one workspace.
+   *
+   * The answer is codes and counters only: no prompt, no answer, no rule text and no path.
+   * A workspace this host does not govern answers a refusal (`remote_workspace_unsupported`
+   * above all), an off or baseline workspace answers `scope_not_intelligent` without
+   * reading anything, and a busy host answers `scope_busy`. A scan records candidates as
+   * pending proposals: it approves, publishes and applies nothing by itself.
+   */
+  scanRules(workspaceId: string): Promise<WorkspaceIntelligenceScanReport> {
+    return api.invoke<WorkspaceIntelligenceScanReport>('scan_rules', { request: { workspaceId } });
+  }
+
+  /**
+   * Discards one workspace's learning progress, so its next scan starts from its first
+   * input.
+   *
+   * Approved rules and pending candidates are kept: only the progress the stores remember
+   * is dropped, which is why this is the "start over" entry rather than "clear".
+   */
+  rescanRules(workspaceId: string): Promise<WorkspaceIntelligenceRescanReport> {
+    return api.invoke<WorkspaceIntelligenceRescanReport>('rescan_rules', { request: { workspaceId } });
+  }
+
+  /**
+   * Lists one workspace's rule candidates, split into pending, effective and retired.
+   *
+   * A workspace with no candidate document answers three empty arrays rather than an error,
+   * so an empty `pending` means "nothing waits for a decision", never "the read failed".
+   */
+  listRuleCandidates(workspaceId: string): Promise<WorkspaceIntelligenceRuleCandidates> {
+    return api.invoke<WorkspaceIntelligenceRuleCandidates>('list_rule_candidates', {
+      request: { workspaceId },
+    });
+  }
+
+  /**
+   * Approves, rejects or revokes one rule candidate: the one gate between a proposal and a rule.
+   *
+   * The host answers what this call did and whether the candidate is in the effective set after
+   * it. A caller renders "in force" only from `effective`, never from a decision it sent itself,
+   * and reads the list again afterwards instead of moving the row itself. An unknown decision
+   * value is refused before any store is opened (`unknown_candidate_decision`), so this method
+   * never sends a value outside {@link WorkspaceIntelligenceCandidateDecisionKind}.
+   */
+  decideRuleCandidate(
+    workspaceId: string,
+    candidateId: string,
+    decision: WorkspaceIntelligenceCandidateDecisionKind,
+  ): Promise<WorkspaceIntelligenceCandidateDecision> {
+    return api.invoke<WorkspaceIntelligenceCandidateDecision>('decide_rule_candidate', {
+      request: { workspaceId, candidateId, decision },
+    });
+  }
+
+  /**
+   * Merges this workspace's pending rule proposals, right now.
+   *
+   * The user action is the only trigger: nothing calls this in the background, and no scan, timer
+   * or turn starts it. It applies only what the semantic check proved certainly unique; a
+   * duplicate, an equivalent or a conflicting proposal stays a proposal with its reason code, and
+   * a check that fails or elapses applies nothing. The answer is codes and candidate ids only, so
+   * a caller names the applied texts from the listing it already holds.
+   */
+  mergeRuleCandidates(workspaceId: string): Promise<WorkspaceIntelligenceOfflineMerge> {
+    return api.invoke<WorkspaceIntelligenceOfflineMerge>('merge_rule_candidates', {
+      request: { workspaceId },
+    });
+  }
+
+  /**
+   * Rolls one recorded merge back, returning every rule it applied to pending.
+   *
+   * The merge id comes from a merge answer or from a rollback answer of the same call; there is no
+   * way to name a merge this surface never saw an id for. A second rollback answers
+   * `already_rolled_back` and writes nothing, and an id this scope never recorded answers
+   * `merge_not_found`.
+   */
+  rollbackRuleMerge(workspaceId: string, mergeId: string): Promise<WorkspaceIntelligenceOfflineMerge> {
+    return api.invoke<WorkspaceIntelligenceOfflineMerge>('rollback_rule_merge', {
+      request: { workspaceId, mergeId },
     });
   }
 }

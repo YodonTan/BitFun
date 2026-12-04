@@ -204,8 +204,11 @@ pub(crate) async fn observe_local_tier(
 /// This is the single anchor-to-scope resolution of the read side: every caller that
 /// must name this host's control record for a workspace goes through it, so no two
 /// callers can compose a different host key, a different execution domain or a
-/// different scope encoding. Read-only; mints no anchor and creates nothing.
-async fn resolve_scope_handle(
+/// different scope encoding. Read-only; mints no anchor and creates nothing. It is
+/// crate-visible because the accepted-answer writer names the same scope: a writer that
+/// composed its own host key or scope encoding could file an answer under a scope no
+/// read ever observes.
+pub(crate) async fn resolve_scope_handle(
     paths: &PathManager,
     workspace_id: &str,
 ) -> Result<(WorkspaceIntelligenceControl, WorkspaceControlScope), ScopedTierRefusal> {

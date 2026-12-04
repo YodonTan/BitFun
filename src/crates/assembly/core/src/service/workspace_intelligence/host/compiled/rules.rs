@@ -51,11 +51,15 @@
 //! What remains is the admission chain and one honest refusal. A scope is admitted only when
 //! its persisted control record is on, the derived tier is
 //! [`WorkspaceIntelligenceTier::Intelligent`], and the configured reference resolves to
-//! exactly one enabled model right now. Every other state answers its own typed code, and so
-//! does an eligible scope: it answers [`RulesStageOutcome::TriggerUnwired`] before a single byte
-//! of user text is read, before the sidecar is opened and before the existing Session cursor
-//! column is touched. No Session is read, no model is asked, no sidecar file is written, no
-//! cursor moves and no candidate is produced.
+//! exactly one enabled model right now. Every other state answers its own typed code and reads
+//! nothing at all - no Session, no answer, no sidecar. An eligible scope answers
+//! [`RulesStageOutcome::TriggerUnwired`], and the only input work behind that answer is one
+//! bounded read of the scope's own answer half, on an outcome transition: the first pass of the
+//! scope and any pass whose outcome differs from the one recorded before it. A pass that repeats
+//! the recorded outcome reads nothing and reports no count, so the standby loop never reads user
+//! text at its own rate. That read lists the scope's Sessions and reads their stored answers up to
+//! the read budget; it writes no cursor, freezes no upper bound and accepts no batch. No model is
+//! asked, the rule sidecar is never opened, no cursor moves and no candidate is produced.
 //!
 //! # An eligible item stays pending
 //!
@@ -92,8 +96,11 @@
 //! request path, together with the durable record that path depends on.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use log::warn;
+use openbitfun_core_types::SessionKind;
 use openbitfun_services_core::workspace_intelligence_claim::GovernedClaim;
 
 use crate::service::config::types::AIConfig;
@@ -103,9 +110,38 @@ use crate::service::workspace_intelligence::mode::{
     WorkspaceModelResolution, WorkspaceModelState,
 };
 use crate::service::workspace_intelligence::rules_model::resolve_explicit_rules_model;
+use crate::service::workspace_intelligence::scoped_read_io::resolve_scope_handle;
+use crate::service::workspace_intelligence::session_source;
+use crate::service::workspace_intelligence::trusted_answers::{
+    read_scope_answers, AnswerReadBudget, AnswerReadReport, MAX_ANSWER_ITEMS_PER_SESSION,
+    MAX_ANSWER_ITEM_BYTES, MAX_ANSWER_READ_BYTES, MAX_ANSWER_SESSIONS,
+};
 
 use super::support::control_error_code;
 use super::tenure::HostCore;
+
+/// The bounds one answer read of one scope runs under.
+///
+/// They are a read policy, not a learning policy: a pass may look at a bounded slice of what the
+/// scope has stored, and nothing here decides what is scanned. 64 Sessions keeps one pass bounded
+/// on a large workspace while covering an ordinary one; 32 answers per Session is one batch's
+/// worth, so a Session is never read end to end; 256 KiB is above the store's own per-item send
+/// bound, so an ordinary answer always fits, and far below its 16 MiB batch ceiling, so one read
+/// stays cheap. The per-item bound is that same send bound, so the reader and the store cannot
+/// disagree about what could ever be sent.
+const ANSWER_READ_BUDGET: AnswerReadBudget = AnswerReadBudget {
+    max_sessions: MAX_ANSWER_SESSIONS,
+    max_items_per_session: MAX_ANSWER_ITEMS_PER_SESSION,
+    max_total_bytes: MAX_ANSWER_READ_BYTES,
+    max_item_bytes: MAX_ANSWER_ITEM_BYTES,
+};
+
+/// This scope's own scope handle could not be composed from the persisted anchor.
+const ANSWER_SCOPE_UNAVAILABLE: &str = "rules_answer_scope_unavailable";
+/// This scope's Session storage root could not be resolved.
+const ANSWER_SESSION_ROOT_FAILED: &str = "rules_answer_session_root_failed";
+/// This scope's Session storage could not be listed.
+const ANSWER_SESSION_LIST_FAILED: &str = "rules_answer_session_list_failed";
 
 /// What the rules stage decided for one scope in one pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +192,14 @@ pub(crate) struct RulesStageReport {
     /// is made from, which is why a fixture can pin "reported once" through the report instead
     /// of a log sink.
     repeated: bool,
+    /// Answers this scope could send now, counted by the last read that ran.
+    answers_available: usize,
+    /// Answers the last read will never send: oversize, refused by the projection or overlong.
+    answers_excluded: usize,
+    /// Answers the last read left pending for a later one.
+    answers_deferred: usize,
+    /// Stable code of the last answer read's first failure, or `none`.
+    answer_read_code: &'static str,
 }
 
 // The accessors below are read by the host test suite and by a future status projection. They
@@ -191,6 +235,35 @@ impl RulesStageReport {
     fn repeating(mut self, repeated: bool) -> Self {
         self.repeated = repeated;
         self
+    }
+
+    /// The same report, carrying what the answer read of this run observed.
+    fn with_answers(mut self, read: AnswerReadReport) -> Self {
+        self.answers_available = read.available();
+        self.answers_excluded = read.excluded();
+        self.answers_deferred = read.deferred();
+        self.answer_read_code = read.code();
+        self
+    }
+
+    /// Answers this scope could send now, from the last read that ran.
+    pub(crate) fn answers_available(&self) -> usize {
+        self.answers_available
+    }
+
+    /// Answers the last read will never send: oversize, refused by the projection or overlong.
+    pub(crate) fn answers_excluded(&self) -> usize {
+        self.answers_excluded
+    }
+
+    /// Answers the last read left pending for a later one.
+    pub(crate) fn answers_deferred(&self) -> usize {
+        self.answers_deferred
+    }
+
+    /// Stable code of the last answer read's first failure, or `none`.
+    pub(crate) fn answer_read_code(&self) -> &'static str {
+        self.answer_read_code
     }
 }
 
@@ -336,13 +409,47 @@ impl HostCore {
         // to read. Reading nothing keeps every item pending and every later trigger able to
         // offer it.
         //
+        // The outcome this pass answers, and whether it repeats the one recorded before it.
+        //
         // The refusal is the steady state of this build, so it is reported once per outcome
         // transition of the scope. The report this scope recorded on its previous pass is the
         // whole of that memory: nothing here is persisted and nothing leaves the process.
         let outcome = RulesStageOutcome::TriggerUnwired;
-        let previous = stage_reports::report(scope_id).and_then(|prior| prior.outcome());
-        let repeated = previous == Some(outcome);
-        let report = report.finished(outcome).repeating(repeated);
+        let prior = stage_reports::report(scope_id);
+        let repeated = prior.and_then(|prior| prior.outcome()) == Some(outcome);
+
+        // The answer half of the input, up to but not including generation.
+        //
+        // It runs on a transition only - the first observation of the scope, and any pass whose
+        // outcome differs from the one recorded before it - because this build refuses every
+        // eligible scope anyway: reading the whole answer half of every eligible scope on every
+        // pass of the standby loop would read user text at the standby rate for a report nothing
+        // acts on. A pass that repeats the recorded outcome therefore reads nothing and reports no
+        // count. A read that does run writes no cursor, freezes no upper bound and accepts no
+        // batch, so every answer it sees stays pending for the trigger that will hand it to a
+        // generation. It also still runs only after the three gates above, so a scope that is off,
+        // on the baseline tier or whose reference does not resolve never opens the answer store.
+        let answers = if repeated {
+            AnswerReadReport::default()
+        } else {
+            self.read_scope_answers_for(label, binding).await
+        };
+        // A read that keeps failing is reported once too: a line on every pass would run at the
+        // standby rate. A read that starts failing, or fails differently, is a transition.
+        if answers.failure_code.is_some()
+            && prior.map(|prior| prior.answer_read_code()) != Some(answers.code())
+        {
+            warn!(
+                "Workspace intelligence rules stage could not read the scope's answers: \
+                 workspace={} code={}",
+                label,
+                answers.code()
+            );
+        }
+        let report = report
+            .with_answers(answers)
+            .finished(outcome)
+            .repeating(repeated);
         if !repeated {
             warn!(
                 "Workspace intelligence rules stage refused an eligible scope: no scan wakeup \
@@ -361,6 +468,78 @@ impl HostCore {
     #[cfg(test)]
     fn injected_model_resolution(&self) -> Option<WorkspaceModelResolution> {
         super::test_hooks::rules_model_resolution_for(&self.paths)
+    }
+
+    /// Reads this scope's own answers, after every gate above has admitted the scope.
+    ///
+    /// Only the Sessions this host attributes to this workspace, and only top-level standard ones:
+    /// a delegated Session's answers belong to the input of the Session that delegated it, and a
+    /// Session of another workspace belongs to another scope. Neither list nor read decides what
+    /// is scanned.
+    async fn read_scope_answers_for(
+        &self,
+        label: &str,
+        binding: &ExecutionBinding,
+    ) -> AnswerReadReport {
+        let scope = match resolve_scope_handle(&self.paths, label).await {
+            Ok((_, scope)) => scope,
+            Err(_) => {
+                return AnswerReadReport {
+                    failure_code: Some(ANSWER_SCOPE_UNAVAILABLE),
+                    ..Default::default()
+                }
+            }
+        };
+        let paths = Arc::clone(&self.paths);
+        let workspace_root = PathBuf::from(binding.workspace_root());
+        let sessions_root = match tokio::task::spawn_blocking(move || {
+            paths.project_sessions_dir(&workspace_root)
+        })
+        .await
+        {
+            Ok(root) => root,
+            Err(_) => {
+                return AnswerReadReport {
+                    failure_code: Some(ANSWER_SESSION_ROOT_FAILED),
+                    ..Default::default()
+                }
+            }
+        };
+        let listed = sessions_root.clone();
+        let facts = match tokio::task::spawn_blocking(move || {
+            session_source::read_session_scope_facts(&listed)
+        })
+        .await
+        {
+            Ok(Ok(facts)) => facts,
+            Ok(Err(error)) => {
+                return AnswerReadReport {
+                    failure_code: Some(error.as_str()),
+                    ..Default::default()
+                }
+            }
+            Err(_) => {
+                return AnswerReadReport {
+                    failure_code: Some(ANSWER_SESSION_LIST_FAILED),
+                    ..Default::default()
+                }
+            }
+        };
+        let sessions: Vec<String> = facts
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.workspace_id.as_deref() == Some(label)
+                    && session.session_kind == SessionKind::Standard
+                    && !session.has_parent_relationship
+            })
+            .map(|session| session.session_id.clone())
+            .collect();
+        if sessions.is_empty() {
+            // No Session of this scope may be read, so the answer store is not opened at all.
+            return AnswerReadReport::default();
+        }
+        read_scope_answers(&self.paths, &scope, label, &sessions, ANSWER_READ_BUDGET).await
     }
 
     #[cfg(not(test))]

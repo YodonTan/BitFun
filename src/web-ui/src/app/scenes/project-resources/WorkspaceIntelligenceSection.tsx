@@ -10,6 +10,7 @@ import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntell
 import type { WorkspaceInfo } from '@/shared/types';
 import { ProjectResourceSectionHeader } from './ProjectResourceSectionHeader';
 import { WorkspaceIntelligenceEntries } from './WorkspaceIntelligenceEntries';
+import { WorkspaceIntelligenceRules } from './WorkspaceIntelligenceRules';
 import './WorkspaceIntelligenceSection.scss';
 
 /**
@@ -31,10 +32,12 @@ import './WorkspaceIntelligenceSection.scss';
  * the availability column keeps reporting only what the host projected. Every other tier,
  * and every state that is still loading, refused or hidden, paints neither line.
  *
- * The entries block below it is the section's only mutation: it lists the human entries
- * this workspace stores and withdraws one under a confirmed, revision-checked delete.
- * It renders only once the state block has a host to speak for, so a missing capability
- * hides both and neither block writes when the host cannot answer.
+ * The entries block below it lists the human entries this workspace stores and withdraws one
+ * under a confirmed, revision-checked delete, and the rules block after it is the learning entry
+ * point: one explicit scan, one progress reset, the decision gate of every proposal, the explicit
+ * merge with its rollback, and the read-only history of what a human withdrew. Both render only
+ * once the state block has a host to speak for, so a missing capability hides the whole card and
+ * neither block writes when the host cannot answer.
  *
  * Between the two columns and the status lines the card also states two read-only facts:
  * whether this exact workspace holds a persisted cognition cursor — the state only, never
@@ -532,6 +535,7 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
         </dl>
       </details>
       <WorkspaceIntelligenceEntries workspaceId={workspaceId} scope={scope} isActive={isActive} />
+      <WorkspaceIntelligenceRules workspaceId={workspaceId} scope={scope} isActive={isActive} />
     </Card>}
   </section>;
 }

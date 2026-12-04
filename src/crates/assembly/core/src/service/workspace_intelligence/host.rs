@@ -971,6 +971,74 @@ mod compiled {
         pub async fn shutdown(&self) -> WorkspaceIntelligenceHostShutdown {
             self.core.shutdown().await
         }
+
+        /// Takes this host's exclusive pass, or reports that one is already running.
+        ///
+        /// A caller that must not overlap a pass - the user-initiated rescan is the one such
+        /// caller - holds the guard for the whole operation. The call never waits: `None` means a
+        /// pass is running now, and the caller answers without touching anything. Gated exactly
+        /// like that entry: a build without the runtime the entry needs has no caller at all.
+        #[cfg(feature = "agent-runtime")]
+        pub(crate) fn try_begin_exclusive_pass(
+            &self,
+        ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+            self.core.try_begin_exclusive_pass()
+        }
+
+        /// This host's own storage paths.
+        ///
+        /// The app facade needs them for the one operation that writes a store the host does not
+        /// own itself - the learning-progress rescan - and this is the only route to them: the
+        /// handle keeps exactly one `PathManager`, so no caller can point two authorities at two
+        /// roots. It is crate-visible only; no surface ever sees a path.
+        #[cfg(feature = "agent-runtime")]
+        pub(crate) fn paths(&self) -> &PathManager {
+            self.core.paths.as_ref()
+        }
+
+        /// Whether this host's own catalogue admits `workspace_id` as a scope it governs.
+        ///
+        /// The decision is the admission's own classification, so a remote/SSH scope, an assistant
+        /// workspace, a worktree this build cannot bind and a workspace that is not in the persisted
+        /// catalogue are each refused with the reason they already carry - before any anchor, store
+        /// or control record is touched. A caller that must not fall back to local storage for a
+        /// workspace that lives elsewhere asks this first.
+        #[cfg(feature = "agent-runtime")]
+        pub(crate) async fn governs_workspace(
+            &self,
+            workspace_id: &str,
+        ) -> Result<(), InitialEnableRefusal> {
+            let facts = self.core.scope_facts().await?;
+            self.core
+                .resolve_scope(&facts, workspace_id)
+                .await
+                .map(|_scope| ())
+        }
+    }
+
+    /// Test-only forwarding of the pass fence and bootstrap, so a fixture can hold the real guard
+    /// and observe the refusal without reaching into the compiled body.
+    #[cfg(all(test, feature = "test-support", feature = "agent-runtime"))]
+    impl WorkspaceIntelligenceHost {
+        /// A host over the given paths with no catalog revision hint.
+        ///
+        /// The catalogue is read from `paths`, exactly as bootstrap reads it, so a fixture root
+        /// with no published registry row is the empty catalogue.
+        pub(crate) async fn bootstrap_for_tests(paths: Arc<PathManager>) -> Self {
+            Self::bootstrap_with_options(
+                paths,
+                WorkspaceCatalogSource::from_hint(None),
+                WorkspaceIntelligenceHostSurface::Desktop,
+                openbitfun_services_core::runtime_ownership::RuntimeDeployment::Embedded,
+                WorkspaceIntelligenceHostOptions::default(),
+            )
+            .await
+        }
+
+        /// The real exclusive-pass guard, held by the caller for as long as it lives.
+        pub(crate) fn pass_guard_for_tests(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+            self.core.try_begin_exclusive_pass()
+        }
     }
 
     /// Test-only forwarding of the read counters the crate-root app tests use.

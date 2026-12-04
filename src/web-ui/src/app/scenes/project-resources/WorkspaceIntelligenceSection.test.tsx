@@ -10,7 +10,8 @@ import type { WorkspaceIntelligenceEntryReport,
 import { WorkspaceIntelligenceSection } from './WorkspaceIntelligenceSection';
 
 const mocks = vi.hoisted(() => ({ status: vi.fn(), scopeStatus: vi.fn(), listEntries: vi.fn(), deleteEntry: vi.fn(),
-  disable: vi.fn(), confirm: vi.fn() }));
+  disable: vi.fn(), confirm: vi.fn(), scanRules: vi.fn(), rescanRules: vi.fn(), listRuleCandidates: vi.fn(),
+  decideRuleCandidate: vi.fn() }));
 vi.mock('@/infrastructure/i18n', () => ({
   useI18n: () => ({
     t: (key: string, options?: Record<string, unknown>) => options ? `${key}(${Object.values(options).join('|')})` : key,
@@ -22,7 +23,9 @@ vi.mock('@/infrastructure/confirm-dialog', () => ({ confirmDialog: mocks.confirm
 vi.mock('@/infrastructure/api/service-api/WorkspaceIntelligenceAPI', async importOriginal => {
   const actual = await importOriginal<typeof import('@/infrastructure/api/service-api/WorkspaceIntelligenceAPI')>();
   return { ...actual, workspaceIntelligenceAPI: { getStatus: mocks.status, getScopeStatus: mocks.scopeStatus,
-    listEntries: mocks.listEntries, deleteEntry: mocks.deleteEntry, disable: mocks.disable } };
+    listEntries: mocks.listEntries, deleteEntry: mocks.deleteEntry, disable: mocks.disable,
+    scanRules: mocks.scanRules, rescanRules: mocks.rescanRules,
+    listRuleCandidates: mocks.listRuleCandidates, decideRuleCandidate: mocks.decideRuleCandidate } };
 });
 
 const workspace: WorkspaceInfo = { id: 'project-a', name: 'Project A', rootPath: '/a', workspaceKind: WorkspaceKind.Normal,
@@ -69,6 +72,7 @@ beforeEach(() => {
   mocks.status.mockResolvedValue(status());
   mocks.scopeStatus.mockResolvedValue(row);
   mocks.listEntries.mockResolvedValue([]);
+  mocks.listRuleCandidates.mockResolvedValue({ pending: [], effective: [], retired: [] });
   mocks.deleteEntry.mockResolvedValue(undefined);
   mocks.disable.mockResolvedValue({ generation: 6, changed: true });
   mocks.confirm.mockResolvedValue(true);

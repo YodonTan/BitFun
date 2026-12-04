@@ -317,6 +317,17 @@ pub(super) fn rules_model_resolution_for(
     rules_model_resolution::get(paths.user_root_dir())
 }
 
+#[cfg(all(test, feature = "ai-adapter-runtime"))]
+impl WorkspaceIntelligenceHost {
+    /// The model resolution a fixture stated for this host's own user-data root.
+    ///
+    /// A caller outside this module (the explicit rules pass) reads the same per-root fact the
+    /// stage reads, so one fixture states it once and both layers agree.
+    pub(crate) fn rules_model_resolution_for_tests(&self) -> Option<WorkspaceModelResolution> {
+        rules_model_resolution_for(&self.core.paths)
+    }
+}
+
 /// States the model resolution of one user-data root and returns the guard that keeps it.
 #[cfg(all(test, feature = "ai-adapter-runtime"))]
 pub(crate) fn install_rules_model_resolution_for_tests(

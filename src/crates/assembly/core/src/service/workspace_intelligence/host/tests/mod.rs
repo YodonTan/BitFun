@@ -31,6 +31,13 @@ mod rules_stage;
 // skips a gap, re-reads settled input or books a failure as progress fails here.
 #[cfg(feature = "ai-adapter-runtime")]
 mod rules_dual_cursor;
+#[cfg(feature = "ai-adapter-runtime")]
+mod rules_pass;
+// The one caller of the rules projection: what a turn's system prompt carries, against the real
+// control record and the real candidate store. It needs the `agent-runtime` half of the injection
+// module and nothing from the model seam.
+#[cfg(feature = "agent-runtime")]
+mod rules_injection;
 mod unsupported_records;
 
 use super::compiled::{

@@ -1,0 +1,1732 @@
+//! One explicit rules-generation pass: the generator port, one generation, and the two cursors.
+//!
+//! # What one pass is, and is not
+//!
+//! A pass is *one* bounded unit of work that a human or a product command starts. It is not a
+//! schedule, a timer, a background wake or a side effect of another pass: nothing in this tree
+//! calls [`scan_rules_once`] on its own. A caller that runs it twice runs two passes with two
+//! generations.
+//!
+//! # The order is the contract
+//!
+//! 1. The admission of the rescan entry, unchanged: this host's scope is resolved, the tier must be
+//!    `Intelligent`, and the control generation the stores are fenced with is read from the
+//!    authoritative control record.
+//! 2. The host's exclusive pass. A busy host answers [`SCOPE_BUSY_CODE`] without waiting and
+//!    without touching a store, and the guard is released on every exit path.
+//! 3. The workspace's own model reference is resolved *before* anything is frozen, so an absent or
+//!    unresolvable reference answers [`SCAN_MODEL_UNRESOLVABLE_CODE`] with nothing read, nothing
+//!    frozen and nothing advanced. Only the reference the control record names is used: no default
+//!    slot, no fallback model and no second attempt.
+//! 4. Per Session the upper bound of the batch is frozen **before** a byte is generated from it,
+//!    the bounded interval is read, and the page is checked against the read it came from.
+//! 5. Prompt items and attested answer items are ordered, deduplicated and bounded by **one**
+//!    [`select_batch`] call, so the generator receives one batch of both kinds and this layer
+//!    screens nothing by keyword or by type.
+//! 6. Exactly one generation. A provider failure, a timeout, a cancellation, an unusable reply and
+//!    an invalid document all leave every cursor untouched and record no candidate.
+//! 7. Only a valid reply advances, and only the input the batch actually covered: the prompt
+//!    intervals that reached their frozen bound and the answer shards frozen with them.
+//! 8. The proposals are recorded and classified **before** any cursor moves, and the classification
+//!    never decides whether the input advances.
+//!
+//! # Freezing is how a failure stays harmless
+//!
+//! The upper bound of a batch is frozen before the batch is read, so the interval cannot grow while
+//! the generator works on it. A pass that ends without a validated reply gives every bound it froze
+//! back again - the scope's prompt bounds first, then each Session's answer shard - so a failure
+//! pins nothing and the next pass freezes the interval anew from the same cursor. A bound freed
+//! that way is a claim on an interval, not progress: no settled position moves, no candidate is
+//! stored, and the freed interval is offered again exactly as it was. A pass that *does* accept
+//! clears its own bounds through the acceptance itself, so nothing is released twice. Releasing is
+//! reported, never silent: [`ScanReport::released`] counts the bounds given back and
+//! [`ScanReport::release_code`] names the store's own code when a release could not be performed.
+//!
+//! Only a pass that died with its process leaves a bound behind, and both stores answer an
+//! identical freeze as an idempotent no-op, so the next pass reclaims exactly that interval instead
+//! of computing a second one. A visible failure never reaches that state.
+//!
+//! # What is stored, and what is not
+//!
+//! A candidate is stored as a pending proposal by the scope's own candidate store, together with the
+//! input identities it cites, the control generation, the model id and the batch's source revision.
+//! Nothing becomes effective here: no rule is injected into a prompt, no `AGENTS.md` is written, no
+//! cognition entry is published and no projection is produced.
+//!
+//! # A classification is a verdict, never an approval
+//!
+//! Once the proposals are recorded and before any cursor moves, the pass classifies them once,
+//! through [`RulesSemanticDedup`], against the rules that are effective at that moment - and only
+//! those: a proposal nobody has decided is not context. The verdicts are *appended* to the candidate
+//! store's increment log, and the store's fold reports a proposal that restates or conflicts with an
+//! effective rule. A human approval is the only thing that puts a rule in the effective set and a
+//! human revoke is the only thing that takes one out: a verdict never does either, and a retired
+//! proposal is reported rather than dropped.
+//!
+//! A classification that cannot be performed - a provider failure, a timeout, a cancellation, an
+//! unusable reply, a store refusal - is reported in [`ScanReport::dedup_code`], appends no increment
+//! and fails nothing: every proposal stays pending and unjudged, and the input the batch covered
+//! still settles, because a verdict refines a recorded proposal rather than gating the progress it
+//! came from.
+//!
+//! # A candidate sits in its own store, and may rest on a prompt or on an answer
+//!
+//! The candidates one generation produces are recorded in the scope's own candidate document, not
+//! in the scan-cursor sidecar and not in a Session's acceptance: the acceptance advances a cursor
+//! and names the input it covered, and it carries no rule. That is what lets a rule rest on the
+//! human's own answer as readily as on a prompt - an answer identity has a home of its own - while
+//! the input a rule cites is still verified against exactly the batch this pass read. A citation
+//! the batch never carried is refused before it can become a candidate.
+//!
+//! Every recorded candidate is pending: nothing becomes effective here, no rule is injected into a
+//! prompt, no `AGENTS.md` is written, no cognition entry is published and no projection is
+//! produced. [`pending_candidates`] is the read-only accessor the approval surface reads them
+//! through.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use openbitfun_core_types::SessionKind;
+use openbitfun_services_core::workspace_intelligence_rules_answers::{
+    accept_answer_batch, freeze_answer_upper, read_answer_shard, release_answer_upper, AnswerShard,
+    AnswersOutcome, MAX_ITEM_SEND_BYTES,
+};
+use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+    read_effective_set, record_dedup_increments, record_pending_candidates, CandidateProvenance,
+    CandidatesError, CandidatesOutcome, PendingCandidate, StoredCandidate,
+};
+use openbitfun_services_core::workspace_intelligence_rules_sidecar::{
+    RulesBatchAcceptance, RulesCursorPoint, RulesFrozenBound, RulesItemIdentity,
+    RulesReleaseOutcome, RulesSessionCursors, RulesSidecarExpectation, RulesSidecarOutcome,
+    RulesSidecarStore,
+    RULES_SIDECAR_SCHEMA_VERSION,
+};
+use openbitfun_services_core::workspace_intelligence_store::WorkspaceIntelligenceStore;
+use sha2::{Digest, Sha256};
+
+use crate::infrastructure::PathManager;
+
+use super::catalog_readonly::read_persisted_catalog;
+use super::host::WorkspaceIntelligenceHost;
+use super::mode::{WorkspaceIntelligenceTier, WorkspaceModelRef};
+#[cfg(test)]
+use super::mode::WorkspaceModelResolution;
+use super::policy::CONTROL_SCHEMA_VERSION;
+use super::rescan::{SCOPE_BUSY_CODE, SCOPE_NOT_INTELLIGENT_CODE};
+use super::rules_batch::select_batch;
+use super::rules_candidates::{
+    validate_rules_output, RulesCandidateBounds, RulesGenerationRaw, ValidatedRule,
+};
+use super::rules_contract::{
+    RulesInputItem, RulesInputItemKind, RulesLearningBounds, RulesPromptBatch,
+    RulesSessionProvenance,
+};
+use super::rules_dedup::{DedupError, DedupRequest, DedupRule, RulesSemanticDedup};
+use super::rules_cursor::{
+    accept_scan_batch, freeze_upper_bound, interval_failure, paged_interval, record_bad_input,
+    should_skip_bad_input, RulesAcceptOutcome, RulesCursorBounds, RulesPagedBatch, RulesScanFailure,
+};
+use super::rules_model::{
+    resolve_rules_model_reference, ExplicitWorkspaceModelGenerator, RulesCandidateGenerator,
+    RulesModelRefusal,
+};
+use super::rules_request::{build_rules_prompt, RulesPrompt};
+use super::scoped_read_io::{observe_local_tier, resolve_scope_handle};
+use super::session_source::{
+    read_session_interval, read_session_scope_facts, SessionIntervalBounds, SessionIntervalRead,
+    SessionScopeFacts,
+};
+use super::trusted_answers::project_answer_page;
+
+/// Sessions one pass lists and walks at most.
+pub(crate) const MAX_PASS_SESSIONS: usize = 16;
+/// Items one pass's batch may carry, prompt and answer items together.
+pub(crate) const MAX_PASS_ITEMS: usize = 32;
+/// Sum of the batch's item text bytes.
+///
+/// It is 768 KiB, and it is deliberately **smaller** than [`MAX_PASS_REQUEST_BYTES`]: the request
+/// that carries a batch is the system message plus the JSON framing plus one identity per item plus
+/// the item text, and only the text is counted here. The 256 KiB between the two bounds is the
+/// headroom that framing, ids and the system message are paid from, so a batch that fills this
+/// budget exactly still assembles into a request inside the request bound - which a budget equal to
+/// that bound could never do: such a batch would be refused `request_too_large` on every pass and
+/// the interval it covers could never settle.
+pub(crate) const MAX_PASS_TOTAL_BYTES: usize = 768 * 1024;
+/// Longest single item this pass admits as learning material.
+///
+/// It is the answer store's own per-item send bound, referenced rather than repeated: an item this
+/// pass could admit and the store could never hand over - or the reverse - would be two policies
+/// disagreeing about one record. A record above it is excluded whole by the store, never silently
+/// dropped and never a reason to stall the Session it belongs to.
+pub(crate) const MAX_PASS_ITEM_BYTES: usize = MAX_ITEM_SEND_BYTES;
+/// Stored turn records one Session read decodes, admitted or not.
+pub(crate) const MAX_PASS_RAW_TURNS: usize = 256;
+/// Rules one reply may contribute, matching the system prompt's own ceiling.
+pub(crate) const MAX_PASS_RULES: usize = 8;
+/// Longest single rule statement this pass accepts.
+pub(crate) const MAX_PASS_RULE_BYTES: usize = 8 * 1024;
+/// Most one assembled request may carry: the whole payload, framing and system message included.
+pub(crate) const MAX_PASS_REQUEST_BYTES: usize = 1024 * 1024;
+/// Attempts a confirmed unreadable turn is recorded under before this pass stops counting it.
+pub(crate) const MAX_PASS_BAD_INPUT_ATTEMPTS: u32 = 3;
+
+/// One pass generated and its inputs advanced.
+pub(crate) const SCAN_GENERATED_CODE: &str = "generated";
+/// One pass generated and the reply held no rule: a legal success that still advances.
+pub(crate) const SCAN_NO_CANDIDATES_CODE: &str = "no_candidates";
+/// Nothing in this scope was pending, so no model was asked and no cursor moved.
+pub(crate) const SCAN_NO_INPUT_CODE: &str = "no_input";
+/// The control record names no model reference, or the one it names no longer resolves.
+pub(crate) const SCAN_MODEL_UNRESOLVABLE_CODE: &str = "model_unresolvable";
+/// The reply was not the documented document.
+pub(crate) const SCAN_INVALID_REPLY_CODE: &str = "invalid_reply";
+/// A candidate cited input the Session page it would be stored under does not carry.
+pub(crate) const SCAN_PROVENANCE_OUTSIDE_PAGE_CODE: &str = "candidate_provenance_outside_page";
+/// An answer the store handed over and the learning projection will not turn into an item.
+///
+/// The projection refuses an empty answer and one longer than this pass's item bound, so such an
+/// answer can never be learned by this build. Accepting the shard would settle it for good, so the
+/// Session stays pending instead: the pass reports this code, counts the Session as pending and
+/// gives the bounds it froze back, and the next pass reads the same shard. Excluding the record is
+/// the answer store's exclusion side, which this pass does not own yet.
+pub(crate) const SCAN_ANSWER_UNPROJECTABLE_CODE: &str = "answer_not_projectable";
+/// The control record changed while the model was working.
+///
+/// The generation, the model reference or the derived tier moved under the pass: the input it
+/// covers was admitted against a scope that no longer exists, so nothing is stored and nothing is
+/// settled.
+pub(crate) const SCAN_CONTROL_CHANGED_CODE: &str = "control_changed";
+/// A read stopped at a record this build could not prove.
+pub(crate) const SCAN_SOURCE_UNREADABLE_CODE: &str = "source_unreadable";
+/// A bound deferred input: nothing was sent, so nothing is settled.
+pub(crate) const SCAN_BUDGET_DEFERRED_CODE: &str = "budget_deferred";
+/// The merged batch would defer admitted input, which this pass never sends partially.
+pub(crate) const SCAN_BATCH_DEFERRED_CODE: &str = "batch_deferred";
+/// The assembled request would carry more payload than one request may.
+pub(crate) const SCAN_REQUEST_TOO_LARGE_CODE: &str = "request_too_large";
+/// The Session listing could not be read.
+pub(crate) const SCAN_SESSION_LIST_FAILED_CODE: &str = "session_list_failed";
+/// The scope is not an eligible local workspace of this host's persisted catalogue.
+pub(crate) const SCAN_WORKSPACE_UNRESOLVABLE_CODE: &str = "workspace_unresolvable";
+/// The control record could not be read, so the pass has no generation to be fenced with.
+pub(crate) const SCAN_CONTROL_UNAVAILABLE_CODE: &str = "control_unavailable";
+/// A store refused; [`ScanReport::store_code`] carries that store's own code.
+pub(crate) const SCAN_STORE_REFUSED_CODE: &str = "store_refused";
+/// The generator failed at the provider itself.
+pub(crate) const GENERATOR_PROVIDER_CODE: &str = "provider_failed";
+/// The generation exceeded its own deadline.
+pub(crate) const GENERATOR_TIMEOUT_CODE: &str = "generation_timeout";
+/// The generation was cancelled before a reply arrived.
+pub(crate) const GENERATOR_CANCELLED_CODE: &str = "generation_cancelled";
+/// The reply carried no assistant text at all.
+pub(crate) const GENERATOR_UNUSABLE_CODE: &str = "unusable_reply";
+
+/// Why no usable reply was produced.
+///
+/// The four classes are the answers a caller has to treat differently, and none of them is a retry:
+/// this pass makes one attempt per pass and owns no backoff, no second model and no fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RulesGeneratorError {
+    /// The workspace has no model reference, or the one it names does not resolve right now.
+    ModelUnresolvable,
+    /// The provider call failed.
+    Provider,
+    /// The call exceeded its own deadline.
+    Timeout,
+    /// The run was cancelled before a reply arrived.
+    Cancelled,
+    /// The reply carried nothing usable at all.
+    UnusableReply,
+}
+
+impl RulesGeneratorError {
+    /// Stable machine-readable code, safe for logs and diagnostics.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::ModelUnresolvable => SCAN_MODEL_UNRESOLVABLE_CODE,
+            Self::Provider => GENERATOR_PROVIDER_CODE,
+            Self::Timeout => GENERATOR_TIMEOUT_CODE,
+            Self::Cancelled => GENERATOR_CANCELLED_CODE,
+            Self::UnusableReply => GENERATOR_UNUSABLE_CODE,
+        }
+    }
+}
+
+/// The model seam's own refusal, projected onto the pass's four classes.
+///
+/// A reference that stopped resolving mid-flight is [`RulesGeneratorError::ModelUnresolvable`], not
+/// a provider failure: it is never replaced by another model here.
+impl From<RulesModelRefusal> for RulesGeneratorError {
+    fn from(refusal: RulesModelRefusal) -> Self {
+        match refusal {
+            RulesModelRefusal::ReferenceMissing
+            | RulesModelRefusal::ReferenceUnresolvable
+            | RulesModelRefusal::ClientUnavailable => Self::ModelUnresolvable,
+            RulesModelRefusal::RequestFailed => Self::Provider,
+        }
+    }
+}
+
+/// One way to obtain candidate text for one prompt.
+///
+/// The port exists so a pass can be driven by a deterministic double while the production generator
+/// keeps the one-attempt, one-explicit-model policy of [`super::rules_model::send_rules_request`].
+#[async_trait::async_trait]
+pub(crate) trait RulesGenerator: Send + Sync {
+    /// Produces the raw candidate text for one prompt, or refuses.
+    async fn generate(
+        &self,
+        prompt: RulesPrompt,
+    ) -> Result<RulesGenerationRaw, RulesGeneratorError>;
+}
+
+/// The production generator: the workspace's own configured model, one attempt.
+#[async_trait::async_trait]
+impl RulesGenerator for ExplicitWorkspaceModelGenerator {
+    async fn generate(
+        &self,
+        prompt: RulesPrompt,
+    ) -> Result<RulesGenerationRaw, RulesGeneratorError> {
+        RulesCandidateGenerator::generate(self, &prompt)
+            .await
+            .map_err(RulesGeneratorError::from)
+    }
+}
+
+/// What one pass settled, in codes and counts only.
+///
+/// It carries no user text, no rule text, no path and no scope string: a surface renders the code
+/// and the counters, and nothing here can leak the material the pass read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScanReport {
+    /// Overall code; see the `SCAN_*` constants of this module.
+    pub(crate) code: String,
+    /// The model reference this pass generated with, when it got that far.
+    pub(crate) model_id: Option<String>,
+    /// Sessions the scope's listing attributed to this workspace.
+    pub(crate) sessions_listed: usize,
+    /// Sessions whose prompt page covered its frozen bound this pass.
+    pub(crate) sessions_scanned: usize,
+    /// Prompt items the pages admitted.
+    pub(crate) prompts_examined: usize,
+    /// Answer items the shards admitted.
+    pub(crate) answers_examined: usize,
+    /// Prompt items the batch sent.
+    pub(crate) prompts_sent: usize,
+    /// Answer items the batch sent.
+    pub(crate) answers_sent: usize,
+    /// Prompt items excluded whole for their own length.
+    pub(crate) prompts_excluded: usize,
+    /// Answer items the store classified as unsendable at any bound, excluded whole.
+    pub(crate) answers_excluded: usize,
+    /// Candidates the reply yielded and the candidate store holds as pending.
+    pub(crate) candidates: usize,
+    /// Sessions whose cursors advanced.
+    pub(crate) sessions_settled: usize,
+    /// Sessions left pending because a bound deferred them or a read stopped.
+    pub(crate) sessions_pending: usize,
+    /// Frozen bounds this pass gave back.
+    ///
+    /// A bound is one store's claim on one interval: the scope's prompt bounds are released
+    /// together and each Session's answer shard separately, so this counts what was actually given
+    /// back - including the bound of a Session this pass left pending while it settled the rest.
+    pub(crate) released: usize,
+    /// The store's own code when a release could not be performed.
+    ///
+    /// A release failure never changes the overall code: the pass still reports why it stopped, and
+    /// this names the store condition that left a bound behind, verbatim.
+    pub(crate) release_code: Option<String>,
+    /// The dedup classification's own code, when it could not be performed.
+    ///
+    /// A dedup failure is not fatal: the candidates stay pending with no verdict, and the pass still
+    /// settles the interval it generated from. `None` means every proposal was classified.
+    pub(crate) dedup_code: Option<String>,
+    /// The refusing party's own code, when the pass stopped on one.
+    pub(crate) store_code: Option<String>,
+}
+
+impl ScanReport {
+    /// A report for a pass that stopped before it read anything.
+    pub(crate) fn refused(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            model_id: None,
+            sessions_listed: 0,
+            sessions_scanned: 0,
+            prompts_examined: 0,
+            answers_examined: 0,
+            prompts_sent: 0,
+            answers_sent: 0,
+            prompts_excluded: 0,
+            answers_excluded: 0,
+            candidates: 0,
+            sessions_settled: 0,
+            sessions_pending: 0,
+            released: 0,
+            release_code: None,
+            dedup_code: None,
+            store_code: None,
+        }
+    }
+}
+
+/// The candidates this scope holds as pending proposals, in recording order.
+///
+/// Read-only and side-effect free: it neither approves, injects nor rewrites anything. It reads the
+/// scope's own candidate document, so a proposal backed by an answer is as visible here as one
+/// backed by a prompt. A scope with no document answers an empty list.
+///
+/// Nothing in this tree calls it: the approval surface builds its list from the candidate store
+/// directly (`app::list_rule_candidates`), which is why the module keeps a `dead_code` allowance
+/// that names it. It stays as the pass-side reader of the same document.
+pub(crate) async fn pending_candidates(
+    candidates_root: &Path,
+    scope_id: &str,
+    workspace_id: &str,
+) -> Result<Vec<StoredCandidate>, CandidatesError> {
+    use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+        read_candidates, CandidateState,
+    };
+    let snapshot = read_candidates(candidates_root, scope_id, workspace_id).await?;
+    Ok(snapshot
+        .map(|snapshot| {
+            snapshot
+                .candidates
+                .into_iter()
+                .filter(|candidate| candidate.state == CandidateState::Pending)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// One Session's contribution to this pass.
+struct SessionInput {
+    /// The prompt page of this Session.
+    page: RulesPagedBatch,
+    /// The frozen answer shard of the same Session, when it had one.
+    answers: Option<AnswerShard>,
+    /// Prompt items plus answer items.
+    items: Vec<RulesInputItem>,
+    /// Answer items this Session contributed.
+    answer_items: usize,
+    /// Answer records this Session's shard excluded whole because the store will never send them.
+    answer_excluded: usize,
+}
+
+/// What one Session could not contribute.
+struct SessionRefusal {
+    code: String,
+    store_code: Option<String>,
+    /// Sessions this refusal leaves pending, which the report counts.
+    pending_sessions: usize,
+}
+
+impl SessionRefusal {
+    /// A refusal this pass decided.
+    fn pass(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            store_code: None,
+            pending_sessions: 0,
+        }
+    }
+
+    /// A refusal a store answered, carried verbatim.
+    fn stored(store_code: &str) -> Self {
+        Self {
+            code: SCAN_STORE_REFUSED_CODE.to_owned(),
+            store_code: Some(store_code.to_owned()),
+            pending_sessions: 0,
+        }
+    }
+
+    /// An answer the store handed over and the projection refused, which leaves the Session pending.
+    ///
+    /// The count of refused answers itself is not carried: no surface renders it, and the one fact
+    /// a caller acts on is that this Session is still pending and why.
+    fn unprojectable_answer() -> Self {
+        Self {
+            code: SCAN_ANSWER_UNPROJECTABLE_CODE.to_owned(),
+            store_code: None,
+            pending_sessions: 1,
+        }
+    }
+
+    /// Whether this refusal leaves its Session pending instead of ending the pass.
+    ///
+    /// A deferral is a fact about one Session - an answer this build can never learn - and the
+    /// Sessions behind it in the catalogue are unaffected by it. A store or read refusal is not a
+    /// deferral: it says nothing about the next Session, so the pass stops instead of guessing.
+    fn leaves_the_session_pending(&self) -> bool {
+        self.pending_sessions > 0
+    }
+
+    /// The report this refusal turns one pass into, keeping the counters it had reached.
+    fn into_report(self, mut report: ScanReport) -> ScanReport {
+        report.code = self.code;
+        report.store_code = self.store_code;
+        report.sessions_pending += self.pending_sessions;
+        report
+    }
+}
+
+/// The bounds one pass froze and still owns, so a failed pass can give them back.
+///
+/// A Session that an acceptance settles leaves this list: its bound is cleared by the acceptance
+/// itself, and releasing it again would be a second write for a state that is already gone.
+#[derive(Default)]
+struct FreezeLedger {
+    /// Whether any Session of this scope holds a prompt bound this pass froze or reclaimed.
+    ///
+    /// The prompt cursors of a scope are released together, so one boolean covers every Session; a
+    /// scope whose accepted Sessions already cleared theirs answers "nothing frozen" and writes
+    /// nothing.
+    prompts: bool,
+    /// Sessions whose answer shard this pass froze and did not accept yet.
+    answers: Vec<String>,
+}
+
+impl FreezeLedger {
+    /// Records a prompt bound this pass froze, or reclaimed from a crashed pass.
+    fn froze_prompts(&mut self) {
+        self.prompts = true;
+    }
+
+    /// Records an answer shard this pass froze.
+    fn froze_answers(&mut self, session_id: &str) {
+        self.answers.push(session_id.to_owned());
+    }
+
+    /// Forgets one Session, whose bound its own acceptance just cleared.
+    fn accepted(&mut self, session_id: &str) {
+        self.answers.retain(|stored| stored != session_id);
+    }
+
+    /// Gives every bound this pass still owns back, in a stated order, and reports the outcome.
+    ///
+    /// The prompt bounds of the scope go first, because they are one call and cover the Sessions a
+    /// later generation would otherwise find pinned; then each frozen answer shard, one Session at
+    /// a time. Nothing here changes an overall code: the pass already decided why it stopped, so a
+    /// release that refuses is reported beside that reason instead of replacing it.
+    async fn release(
+        self,
+        sidecar: &RulesSidecarStore,
+        answers_root: &Path,
+        scope_id: &str,
+        workspace_id: &str,
+        control_generation: u64,
+        mut report: ScanReport,
+    ) -> ScanReport {
+        if self.prompts {
+            match current_revision(sidecar, scope_id).await {
+                Ok(revision) => {
+                    let expectation = expectation(revision, control_generation);
+                    match sidecar.release_upper_bound(scope_id, &expectation).await {
+                        Ok(RulesReleaseOutcome::Released { .. }) => report.released += 1,
+                        Ok(RulesReleaseOutcome::NotFrozen { .. }) => {}
+                        Ok(RulesReleaseOutcome::Conflict { .. }) => {
+                            report.release_code.get_or_insert_with(|| "conflict".to_owned());
+                        }
+                        Ok(RulesReleaseOutcome::Rejected(refusal)) => {
+                            report
+                                .release_code
+                                .get_or_insert_with(|| refusal.code().to_owned());
+                        }
+                        Err(error) => {
+                            report
+                                .release_code
+                                .get_or_insert_with(|| error.code().to_owned());
+                        }
+                    }
+                }
+                Err(refusal) => {
+                    let code = refusal.store_code.unwrap_or(refusal.code);
+                    report.release_code.get_or_insert(code);
+                }
+            }
+        }
+        for session_id in &self.answers {
+            match release_answer_upper(answers_root, scope_id, workspace_id, session_id).await {
+                Ok(AnswersOutcome::Applied { .. }) => report.released += 1,
+                Ok(AnswersOutcome::Replayed { .. }) => {}
+                Ok(AnswersOutcome::Rejected(refusal)) => {
+                    report
+                        .release_code
+                        .get_or_insert_with(|| refusal.code().to_owned());
+                }
+                Ok(AnswersOutcome::Recorded { .. }) => {
+                    report
+                        .release_code
+                        .get_or_insert_with(|| "unexpected_store_outcome".to_owned());
+                }
+                Err(error) => {
+                    report
+                        .release_code
+                        .get_or_insert_with(|| error.code().to_owned());
+                }
+            }
+        }
+        report
+    }
+}
+
+/// The control facts one pass is fenced with.
+#[derive(Clone, PartialEq, Eq)]
+struct ControlFacts {
+    /// The generation the stores are fenced with, read from the authoritative record.
+    generation: u64,
+    /// The model reference the record names, when it names one.
+    model_reference: Option<WorkspaceModelRef>,
+}
+
+/// The deadline one generation is given when the production entry runs the pass.
+pub(crate) const GENERATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs one explicit pass over one already-admitted scope.
+///
+/// See this module's documentation for the order. Every step is a refusal instead of a guess, and a
+/// refusal leaves both stores exactly as it found them.
+pub(crate) async fn scan_rules_once(
+    paths: &PathManager,
+    host: &WorkspaceIntelligenceHost,
+    workspace_id: &str,
+    generator: &dyn RulesGenerator,
+    dedup: &dyn RulesSemanticDedup,
+) -> ScanReport {
+    scan_rules_once_with_deadline(
+        paths,
+        host,
+        workspace_id,
+        generator,
+        dedup,
+        GENERATION_DEADLINE,
+    )
+    .await
+}
+
+/// The same pass with an explicit model deadline.
+///
+/// The deadline bounds both model calls the pass makes - the one generation and the one semantic
+/// classification - and the two are **sequential**, so a worst-case pass waits about twice the
+/// deadline while it holds the host-wide exclusive fence. It is a parameter so a caller can state
+/// the one value the pass otherwise owns, and so a test can bound it in milliseconds; the
+/// production entry above states [`GENERATION_DEADLINE`].
+pub(crate) async fn scan_rules_once_with_deadline(
+    paths: &PathManager,
+    host: &WorkspaceIntelligenceHost,
+    workspace_id: &str,
+    generator: &dyn RulesGenerator,
+    dedup: &dyn RulesSemanticDedup,
+    deadline: std::time::Duration,
+) -> ScanReport {
+    let scope = match resolve_scope_handle(paths, workspace_id).await {
+        Ok((_control, scope)) => scope,
+        Err(refusal) => return ScanReport::refused(refusal.as_str()),
+    };
+    match observe_local_tier(paths, workspace_id).await {
+        Ok(WorkspaceIntelligenceTier::Intelligent) => {}
+        Ok(_) => return ScanReport::refused(SCOPE_NOT_INTELLIGENT_CODE),
+        Err(refusal) => return ScanReport::refused(refusal.as_str()),
+    }
+    let scope_id = scope.as_str();
+    let Some(control) = control_facts(paths, &scope_id).await else {
+        return ScanReport::refused(SCAN_CONTROL_UNAVAILABLE_CODE);
+    };
+    // The fence is taken before a store is opened, so a busy scope reads nothing, freezes nothing
+    // and asks no model. The guard is held across the whole pass and dropped on every exit path.
+    let Some(_pass) = host.try_begin_exclusive_pass() else {
+        return ScanReport::refused(SCOPE_BUSY_CODE);
+    };
+    // The model is resolved before anything is frozen: an absent or unresolvable reference is a
+    // refusal with nothing read and nothing pinned.
+    let Some(reference) = control.model_reference.clone() else {
+        return ScanReport::refused(SCAN_MODEL_UNRESOLVABLE_CODE);
+    };
+    if resolve_model(paths, host, &reference).await.is_err() {
+        return ScanReport::refused(SCAN_MODEL_UNRESOLVABLE_CODE);
+    }
+    let model_id = reference.as_str().to_owned();
+
+    let Some(workspace_root) = workspace_root_of(paths, workspace_id).await else {
+        return ScanReport::refused(SCAN_WORKSPACE_UNRESOLVABLE_CODE);
+    };
+    let sessions_root = paths.project_sessions_dir(&workspace_root);
+    let facts = match list_sessions(sessions_root.clone()).await {
+        Ok(facts) => facts,
+        Err(()) => return ScanReport::refused(SCAN_SESSION_LIST_FAILED_CODE),
+    };
+    let sessions: Vec<String> = facts
+        .sessions
+        .iter()
+        .filter(|session| {
+            session.workspace_id.as_deref() == Some(workspace_id)
+                && session.session_kind == SessionKind::Standard
+                && !session.has_parent_relationship
+        })
+        .map(|session| session.session_id.clone())
+        .take(MAX_PASS_SESSIONS)
+        .collect();
+
+    let sidecar_root = paths.workspace_intelligence_rules_sidecar_dir();
+    let sidecar = RulesSidecarStore::new(sidecar_root, vec![RULES_SIDECAR_SCHEMA_VERSION]);
+    let answers_root = paths.workspace_intelligence_dir();
+    let candidates_root = paths.workspace_intelligence_rules_candidates_dir();
+    let learning = learning_bounds();
+
+    let mut report = ScanReport::refused(SCAN_NO_INPUT_CODE);
+    report.model_id = Some(model_id.clone());
+    report.sessions_listed = sessions.len();
+
+    let mut collected: Vec<SessionInput> = Vec::new();
+    let mut frozen = FreezeLedger::default();
+    let mut remaining_items = MAX_PASS_ITEMS;
+    let mut remaining_bytes = MAX_PASS_TOTAL_BYTES;
+    // The code of the last deferral that leaves a Session pending, so a pass with no material at all
+    // can name the reason instead of reporting a blanket absence of input.
+    let mut unprojectable: Option<String> = None;
+    for session_id in &sessions {
+        if remaining_items == 0 || remaining_bytes == 0 {
+            report.sessions_pending += 1;
+            continue;
+        }
+        let bounds = cursor_bounds(remaining_items, remaining_bytes);
+        let collected_session = collect_session(
+            &sessions_root,
+            &sidecar,
+            &answers_root,
+            &scope_id,
+            workspace_id,
+            session_id,
+            &bounds,
+            &learning,
+            control.generation,
+            remaining_bytes,
+            &mut frozen,
+        )
+        .await;
+        match collected_session {
+            Ok(Some(input)) => {
+                report.prompts_examined += input.page.items.len();
+                report.prompts_excluded += input.page.excluded_overlong.len();
+                report.answers_examined += input.answer_items;
+                report.answers_excluded += input.answer_excluded;
+                remaining_items = remaining_items.saturating_sub(input.items.len());
+                remaining_bytes = remaining_bytes
+                    .saturating_sub(input.items.iter().map(|item| item.raw_bytes).sum());
+                collected.push(input);
+            }
+            Ok(None) => report.sessions_pending += 1,
+            // One Session's unlearnable answer must not starve the scope: it is counted as pending,
+            // its frozen bounds stay in the ledger for the release below, and the pass carries on
+            // with the Sessions behind it in the catalogue's own order.
+            Err(refusal) if refusal.leaves_the_session_pending() => {
+                report.sessions_pending += refusal.pending_sessions;
+                unprojectable.get_or_insert(refusal.code);
+            }
+            Err(refusal) => {
+                let report = refusal.into_report(report);
+                return frozen
+                    .release(
+                        &sidecar,
+                        &answers_root,
+                        &scope_id,
+                        workspace_id,
+                        control.generation,
+                        report,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    let mut items: Vec<RulesInputItem> = Vec::new();
+    for input in &collected {
+        items.extend(input.items.iter().cloned());
+    }
+    if items.is_empty() {
+        // Nothing this scope's Sessions hold is pending and learnable: no model is asked and no
+        // cursor moves. An interval whose every turn the projection refused is reported the same
+        // way, because there is no material to generate from - unless a Session was deferred
+        // because an answer of it can never be learned, which is the reason worth naming: a surface
+        // that saw only `no_input` could not tell an idle scope from one whose answer will never be
+        // learned by this build.
+        report.code = unprojectable
+            .clone()
+            .unwrap_or_else(|| SCAN_NO_INPUT_CODE.to_owned());
+        return frozen
+            .release(
+                &sidecar,
+                &answers_root,
+                &scope_id,
+                workspace_id,
+                control.generation,
+                report,
+            )
+            .await;
+    }
+    let selection = select_batch(items, &learning);
+    if !selection.deferred.is_empty() {
+        // Every page was bounded by the remaining budget, so a deferral here means the pages and
+        // the batch disagree. This pass never sends a partial batch.
+        report.code = SCAN_BATCH_DEFERRED_CODE.to_owned();
+        report.sessions_pending = report.sessions_listed;
+        return frozen
+            .release(
+                &sidecar,
+                &answers_root,
+                &scope_id,
+                workspace_id,
+                control.generation,
+                report,
+            )
+            .await;
+    }
+    let batch: RulesPromptBatch = selection.batch;
+    report.prompts_sent = batch
+        .items
+        .iter()
+        .filter(|item| item.kind == RulesInputItemKind::HumanPrompt)
+        .count();
+    report.answers_sent = batch.items.len() - report.prompts_sent;
+
+    // The request is assembled here and bounded here: the batch is legal item by item and inside the
+    // text budget, and the payload it turns into - framing, ids and the system message included - is
+    // what one request may carry. Crossing that ceiling refuses the pass with its own code instead
+    // of sending a request no provider would take whole.
+    let request = build_rules_prompt(&batch, &[]);
+    if request.user.len() + request.system.len() > MAX_PASS_REQUEST_BYTES {
+        report.code = SCAN_REQUEST_TOO_LARGE_CODE.to_owned();
+        return frozen
+            .release(
+                &sidecar,
+                &answers_root,
+                &scope_id,
+                workspace_id,
+                control.generation,
+                report,
+            )
+            .await;
+    }
+    // One attempt, under one deadline. The generation is the only step that can take unbounded
+    // time, so it is the only step that is bounded by a clock: on elapse the attempt is abandoned,
+    // no candidate is stored, no cursor moves and the ledger gives both frozen bounds back.
+    let generated = match tokio::time::timeout(deadline, generator.generate(request)).await {
+        Ok(result) => result,
+        Err(_) => Err(RulesGeneratorError::Timeout),
+    };
+    let reply = match generated {
+        Ok(raw) => raw,
+        Err(error) => {
+            report.code = error.code().to_owned();
+            return frozen
+                .release(
+                    &sidecar,
+                    &answers_root,
+                    &scope_id,
+                    workspace_id,
+                    control.generation,
+                    report,
+                )
+                .await;
+        }
+    };
+    // The control record and the tier are re-read now that the model has answered and before a
+    // single candidate is stored or a cursor moves. The record the pass was admitted under was read
+    // before it froze anything, and a generation takes real time: a scope that was switched off,
+    // re-pointed at another model or moved to a new control generation meanwhile must not have the
+    // input it admitted settled against a control that no longer exists. Any difference - and a
+    // record or tier that can no longer be read at all - refuses the whole pass.
+    if control_moved(paths, workspace_id, &scope_id, &control).await {
+        report.code = SCAN_CONTROL_CHANGED_CODE.to_owned();
+        return frozen
+            .release(
+                &sidecar,
+                &answers_root,
+                &scope_id,
+                workspace_id,
+                control.generation,
+                report,
+            )
+            .await;
+    }
+    let validated = match validate_rules_output(
+        &reply,
+        &batch,
+        &[],
+        &RulesCandidateBounds {
+            max_rules: MAX_PASS_RULES,
+            max_rule_bytes: MAX_PASS_RULE_BYTES,
+        },
+    ) {
+        Ok(validated) => validated,
+        Err(refusal) => {
+            report.code = SCAN_INVALID_REPLY_CODE.to_owned();
+            report.store_code = Some(refusal.code().to_owned());
+            return frozen
+                .release(
+                    &sidecar,
+                    &answers_root,
+                    &scope_id,
+                    workspace_id,
+                    control.generation,
+                    report,
+                )
+                .await;
+        }
+    };
+    // One identity map for the whole batch. A prompt identity is the admitted page's own, an answer
+    // identity comes from the attested answer the shard carried, and a candidate may cite either:
+    // a rule resting on the human's own answer is storable, so the kind of input it rests on no
+    // longer refuses the batch. What still refuses it is a citation this batch never carried.
+    let mut identities: BTreeMap<String, CandidateProvenance> = BTreeMap::new();
+    for input in &collected {
+        for identity in &input.page.admitted {
+            identities
+                .entry(identity.message_id.clone())
+                .or_insert_with(|| {
+                    CandidateProvenance::prompt(
+                        identity.session_id.clone(),
+                        identity.turn_index,
+                        identity.turn_id.clone(),
+                        identity.message_id.clone(),
+                        identity.revision.clone(),
+                    )
+                });
+        }
+        for item in input
+            .items
+            .iter()
+            .filter(|item| item.kind == RulesInputItemKind::HumanAnswer)
+        {
+            identities
+                .entry(item.item_id.clone())
+                .or_insert_with(|| {
+                    CandidateProvenance::answer(item.session_id.clone(), item.item_id.clone())
+                });
+        }
+    }
+    let mut candidates: Vec<PendingCandidate> = Vec::new();
+    for rule in &validated.rules {
+        let cited: Option<Vec<CandidateProvenance>> = rule
+            .provenance_item_ids
+            .iter()
+            .map(|id| identities.get(id).cloned())
+            .collect();
+        let Some(cited) = cited else {
+            // The model cited input this batch never carried. Nothing is dropped silently and
+            // nothing is accepted or recorded.
+            report.code = SCAN_PROVENANCE_OUTSIDE_PAGE_CODE.to_owned();
+            report.sessions_pending = report.sessions_listed;
+            return frozen
+                .release(
+                    &sidecar,
+                    &answers_root,
+                    &scope_id,
+                    workspace_id,
+                    control.generation,
+                    report,
+                )
+                .await;
+        };
+        candidates.push(pending_candidate(rule, cited));
+    }
+    let source_revision = batch_source_revision(&batch);
+
+    // The candidates are recorded as pending proposals before any cursor moves: the rule the model
+    // wrote is the durable artifact, and recording the same content again is an idempotent no-op,
+    // so a failure after this point repeats the record instead of losing the rule.
+    if let Err(refusal) = record_candidates(
+        &candidates_root,
+        &scope_id,
+        workspace_id,
+        control.generation,
+        &model_id,
+        &source_revision,
+        &candidates,
+    )
+    .await
+    {
+        let report = refusal.into_report(report);
+        return frozen
+            .release(
+                &sidecar,
+                &answers_root,
+                &scope_id,
+                workspace_id,
+                control.generation,
+                report,
+            )
+            .await;
+    }
+    report.candidates = candidates.len();
+
+    // Semantic dedup of the proposals just recorded against the rules that are effective right now.
+    // It runs once, after the record and before any cursor moves, and it never approves anything: the
+    // verdicts are appended to the candidate log and folded there. A failure is reported and changes
+    // no cursor - the proposals stay pending with no verdict.
+    report.dedup_code = classify_candidates(
+        &candidates_root,
+        &scope_id,
+        workspace_id,
+        &model_id,
+        &source_revision,
+        &candidates,
+        dedup,
+        deadline,
+    )
+    .await;
+
+    for input in &collected {
+        if let Err(refusal) = advance_prompts(
+            &sidecar,
+            &scope_id,
+            &input.page,
+            control.generation,
+            &model_id,
+            &source_revision,
+        )
+        .await
+        {
+            let report = refusal.into_report(report);
+            return frozen
+                .release(
+                    &sidecar,
+                    &answers_root,
+                    &scope_id,
+                    workspace_id,
+                    control.generation,
+                    report,
+                )
+                .await;
+        }
+        report.sessions_scanned += 1;
+        if let Some(shard) = &input.answers {
+            if let Err(refusal) = advance_answers(
+                &answers_root,
+                &scope_id,
+                workspace_id,
+                &input.page.session_id,
+                shard,
+            )
+            .await
+            {
+                let report = refusal.into_report(report);
+                return frozen
+                    .release(
+                        &sidecar,
+                        &answers_root,
+                        &scope_id,
+                        workspace_id,
+                        control.generation,
+                        report,
+                    )
+                    .await;
+            }
+        }
+        report.sessions_settled += 1;
+        // The acceptance cleared this Session's bounds itself, so a later failure in this loop has
+        // nothing to give back for it - and must not write a second time for a state already gone.
+        frozen.accepted(&input.page.session_id);
+    }
+
+    report.code = if report.candidates == 0 {
+        SCAN_NO_CANDIDATES_CODE.to_owned()
+    } else {
+        SCAN_GENERATED_CODE.to_owned()
+    };
+    // A pass can now answer while leaving a Session pending, and that Session may still hold a bound
+    // it froze: give it back before the pass answers, so the next pass reads the same shard instead
+    // of finding it pinned. For a pass whose every frozen Session settled this releases nothing -
+    // each acceptance already cleared its own bound, and the store answers `NotFrozen` for the
+    // scope's prompt cursors - so it costs one read and writes nothing.
+    frozen
+        .release(
+            &sidecar,
+            &answers_root,
+            &scope_id,
+            workspace_id,
+            control.generation,
+            report,
+        )
+        .await
+}
+
+/// Reads the control record of one already-admitted scope.
+async fn control_facts(paths: &PathManager, scope_id: &str) -> Option<ControlFacts> {
+    let record = WorkspaceIntelligenceStore::new(
+        paths.workspace_intelligence_control_dir(),
+        vec![CONTROL_SCHEMA_VERSION],
+    )
+    .read(scope_id)
+    .await
+    .ok()
+    .flatten()?;
+    Some(ControlFacts {
+        generation: record.control_generation,
+        model_reference: record.model_ref.as_deref().and_then(WorkspaceModelRef::parse),
+    })
+}
+
+/// Whether the control the pass was admitted under moved while the model was working.
+///
+/// It compares the two facts the pass froze against - the control generation and the model
+/// reference - and re-derives the tier, which is the one place the enable switch and the policy are
+/// projected into the state this pass is allowed to learn for. A record that can no longer be read
+/// or a tier that can no longer be observed counts as a change: this pass never settles input
+/// against a control it cannot re-verify.
+async fn control_moved(
+    paths: &PathManager,
+    workspace_id: &str,
+    scope_id: &str,
+    admitted: &ControlFacts,
+) -> bool {
+    let current = control_facts(paths, scope_id).await;
+    if current.as_ref() != Some(admitted) {
+        return true;
+    }
+    !matches!(
+        observe_local_tier(paths, workspace_id).await,
+        Ok(WorkspaceIntelligenceTier::Intelligent)
+    )
+}
+
+/// Resolves one explicit reference, or refuses.
+///
+/// A unit-test binary has no configuration service, so a test build may state the resolution per
+/// user-data root - the same seam the host's rules stage reads. Nothing else is injected: the
+/// production path reads the library and refuses when the reference no longer names exactly one
+/// enabled model.
+async fn resolve_model(
+    paths: &PathManager,
+    host: &WorkspaceIntelligenceHost,
+    reference: &WorkspaceModelRef,
+) -> Result<(), RulesModelRefusal> {
+    let _ = paths;
+    let _ = host;
+    #[cfg(test)]
+    {
+        if let Some(hint) = host.rules_model_resolution_for_tests() {
+            return match hint {
+                WorkspaceModelResolution::Resolved => Ok(()),
+                WorkspaceModelResolution::Unresolvable => {
+                    Err(RulesModelRefusal::ReferenceUnresolvable)
+                }
+            };
+        }
+    }
+    resolve_rules_model_reference(reference).await
+}
+
+/// The workspace root this host's persisted catalogue records for one eligible local workspace.
+async fn workspace_root_of(paths: &PathManager, workspace_id: &str) -> Option<PathBuf> {
+    let catalog = read_persisted_catalog(paths).await.ok()?;
+    catalog
+        .workspace(workspace_id)
+        .map(|workspace| PathBuf::from(workspace.root()))
+}
+
+/// Lists one Session root's attributable Sessions, off the async worker.
+async fn list_sessions(sessions_root: PathBuf) -> Result<SessionScopeFacts, ()> {
+    match tokio::task::spawn_blocking(move || read_session_scope_facts(&sessions_root)).await {
+        Ok(Ok(facts)) => Ok(facts),
+        Ok(Err(_)) => Err(()),
+        Err(_) => Err(()),
+    }
+}
+
+/// The learning bounds this pass admits items under.
+fn learning_bounds() -> RulesLearningBounds {
+    RulesLearningBounds {
+        max_items: MAX_PASS_ITEMS,
+        max_total_bytes: MAX_PASS_TOTAL_BYTES,
+        max_item_bytes: MAX_PASS_ITEM_BYTES,
+    }
+}
+
+/// The pager bounds one Session's interval is frozen and read under.
+fn cursor_bounds(max_items: usize, max_total_bytes: usize) -> RulesCursorBounds {
+    RulesCursorBounds {
+        max_sessions: MAX_PASS_SESSIONS,
+        max_items,
+        max_total_bytes,
+        max_item_bytes: MAX_PASS_ITEM_BYTES,
+    }
+}
+
+/// The read bounds one Session's interval is read under: the page's own plus the IO ceiling.
+fn interval_bounds(bounds: &RulesCursorBounds) -> SessionIntervalBounds {
+    SessionIntervalBounds {
+        max_items: bounds.max_items,
+        max_total_bytes: bounds.max_total_bytes,
+        max_item_bytes: bounds.max_item_bytes,
+        max_raw_turns: MAX_PASS_RAW_TURNS,
+    }
+}
+
+/// A bound far enough ahead that the walk stops on its own budget, a gap or its IO ceiling.
+///
+/// It is a probe, not a claim: the freeze over the turns it returned is what names a bound, and no
+/// caller states a bound that is taken from here.
+fn probe_upper() -> RulesCursorPoint {
+    RulesCursorPoint {
+        turn_index: usize::MAX,
+        turn_id: String::new(),
+        message_id: String::new(),
+        revision: String::new(),
+    }
+}
+
+/// The immutable identity of one Session this pass reads under.
+fn provenance_of(workspace_id: &str, session_id: &str) -> RulesSessionProvenance {
+    RulesSessionProvenance {
+        workspace_id: workspace_id.to_owned(),
+        session_id: session_id.to_owned(),
+        // The listing attributed this Session to this workspace before it was named here, and the
+        // records read under it are re-verified by the projection.
+        session_scope_matches: true,
+        session_kind: SessionKind::Standard,
+        has_parent_relationship: false,
+    }
+}
+
+/// Collects one Session: freeze the bound, read the interval, freeze the answer shard.
+///
+/// `Ok(None)` means this Session has nothing pending that this pass may take; `Err` means the pass
+/// must stop, because a store or a read refused in a way that is not a deferral.
+#[allow(clippy::too_many_arguments)]
+async fn collect_session(
+    sessions_root: &Path,
+    sidecar: &RulesSidecarStore,
+    answers_root: &Path,
+    scope_id: &str,
+    workspace_id: &str,
+    session_id: &str,
+    bounds: &RulesCursorBounds,
+    learning: &RulesLearningBounds,
+    control_generation: u64,
+    remaining_bytes: usize,
+    frozen: &mut FreezeLedger,
+) -> Result<Option<SessionInput>, SessionRefusal> {
+    let session = provenance_of(workspace_id, session_id);
+    let snapshot = sidecar
+        .read(scope_id)
+        .await
+        .map_err(|error| SessionRefusal::stored(error.code()))?;
+    let cursors: Option<RulesSessionCursors> = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.sessions.get(session_id))
+        .cloned();
+    if cursors.as_ref().is_some_and(|cursors| cursors.unverifiable.is_some()) {
+        // A Session this host recorded as unverifiable is never continued by a pass; rebasing it is
+        // the cursor owner's operation, not a generation's.
+        return Ok(None);
+    }
+    let settled = cursors.as_ref().and_then(|cursors| cursors.settled.clone());
+
+    // Freeze first. A bound an earlier pass left behind is reclaimed verbatim, so a failed pass can
+    // never shift the interval under a retry; a bound this pass freezes, or reclaims, is its own to
+    // give back if the pass ends without accepting anything.
+    let upper = match cursors.as_ref().and_then(|cursors| cursors.frozen.clone()) {
+        Some(frozen_bound) => {
+            frozen.froze_prompts();
+            frozen_bound
+        }
+        None => {
+            let probe = read_interval(
+                sessions_root,
+                session_id,
+                &session,
+                settled.as_ref(),
+                &probe_upper(),
+                &interval_bounds(bounds),
+            )
+            .await?;
+            if let Some(identity) = probe.unreadable.first() {
+                record_unreadable(
+                    sidecar,
+                    scope_id,
+                    control_generation,
+                    session_id,
+                    identity,
+                )
+                .await;
+                return Err(SessionRefusal::pass(SCAN_SOURCE_UNREADABLE_CODE));
+            }
+            let Some(upper) = freeze_upper_bound(&probe.turns, settled.as_ref(), bounds) else {
+                // Nothing is left for this Session, or its very next turn is a gap.
+                return Ok(None);
+            };
+            freeze_store(
+                sidecar,
+                scope_id,
+                control_generation,
+                session_id,
+                settled.as_ref(),
+                &upper,
+            )
+            .await?;
+            frozen.froze_prompts();
+            upper
+        }
+    };
+
+    let read = read_interval(
+        sessions_root,
+        session_id,
+        &session,
+        settled.as_ref(),
+        &upper,
+        &interval_bounds(bounds),
+    )
+    .await?;
+    let page = paged_interval(&read, &session, settled.as_ref(), &upper, bounds)
+        .map_err(|refusal| SessionRefusal::pass(refusal.code()))?;
+    if let Some(failure) = interval_failure(&read, &page) {
+        return match failure {
+            RulesScanFailure::SourceUnreadable { identity } => {
+                record_unreadable(
+                    sidecar,
+                    scope_id,
+                    control_generation,
+                    session_id,
+                    &identity,
+                )
+                .await;
+                Err(SessionRefusal::pass(SCAN_SOURCE_UNREADABLE_CODE))
+            }
+            // A bound deferred this interval: it stays pending for a later pass and nothing is
+            // settled for it.
+            RulesScanFailure::BudgetDeferred => Ok(None),
+            RulesScanFailure::Timeout => Err(SessionRefusal::pass(GENERATOR_TIMEOUT_CODE)),
+            RulesScanFailure::Cancelled => Err(SessionRefusal::pass(GENERATOR_CANCELLED_CODE)),
+            RulesScanFailure::ServiceFailure | RulesScanFailure::ValidationFailed => {
+                Err(SessionRefusal::pass(GENERATOR_PROVIDER_CODE))
+            }
+            RulesScanFailure::SourceSnapshotStale => {
+                Err(SessionRefusal::pass(SCAN_BUDGET_DEFERRED_CODE))
+            }
+            RulesScanFailure::SingleBadInput { .. } => {
+                Err(SessionRefusal::pass(SCAN_SOURCE_UNREADABLE_CODE))
+            }
+        };
+    }
+    if !page.reached_upper {
+        return Ok(None);
+    }
+
+    // The answer half of the same Session, frozen before anything is generated from it. The store
+    // reports the bound a frozen shard was read under, so a reclaimed pass sees the identical page.
+    let mut answers = None;
+    let mut answer_items = Vec::new();
+    let mut answer_count = 0usize;
+    let mut answer_excluded = 0usize;
+    let answer_slots = bounds.max_items.saturating_sub(page.items.len());
+    if answer_slots > 0 && remaining_bytes >= MAX_ITEM_SEND_BYTES {
+        let shard = read_answer_shard(
+            answers_root,
+            scope_id,
+            workspace_id,
+            session_id,
+            None,
+            answer_slots,
+            remaining_bytes,
+        )
+        .await
+        .map_err(|error| SessionRefusal::stored(error.code()))?;
+        if !shard.answers.is_empty() || !shard.oversize.is_empty() {
+            freeze_answers(answers_root, scope_id, workspace_id, session_id, &shard).await?;
+            frozen.froze_answers(session_id);
+            let projected = project_answer_page(workspace_id, session_id, &shard, learning);
+            if projected.refused > 0 {
+                // The store handed an answer over that the projection will not turn into an item,
+                // so this Session's interval can never be learned by this build. Accepting the
+                // shard would mark that answer accepted and settle it for good - never learned and
+                // never reported - so this Session stays pending instead: the pass counts it and
+                // carries on with the rest, and the ledger gives the bound it just froze back when
+                // the pass ends, so nothing is settled and the next pass reads the same shard.
+                return Err(SessionRefusal::unprojectable_answer());
+            }
+            answer_count = projected.items.len();
+            answer_items = projected.items;
+            // Records the store classifies as unsendable at any bound are excluded whole: they stay
+            // in the store, they never enter the batch, and they do not stall their Session. The
+            // acceptance below settles the shard with exactly these ids on its exclusion side.
+            answer_excluded = shard.oversize.len();
+            answers = Some(shard);
+        }
+    }
+
+    let mut items: Vec<RulesInputItem> = page.items.clone();
+    items.extend(answer_items);
+    Ok(Some(SessionInput {
+        page,
+        answers,
+        items,
+        answer_items: answer_count,
+        answer_excluded,
+    }))
+}
+
+/// Reads one bounded interval of one Session, off the async worker.
+async fn read_interval(
+    sessions_root: &Path,
+    session_id: &str,
+    session: &RulesSessionProvenance,
+    settled: Option<&RulesCursorPoint>,
+    upper: &RulesCursorPoint,
+    bounds: &SessionIntervalBounds,
+) -> Result<SessionIntervalRead, SessionRefusal> {
+    let root = sessions_root.to_path_buf();
+    let session_id = session_id.to_owned();
+    let session = session.clone();
+    let settled = settled.cloned();
+    let upper = upper.clone();
+    let bounds = *bounds;
+    match tokio::task::spawn_blocking(move || {
+        read_session_interval(
+            &root,
+            &session_id,
+            &session,
+            settled.as_ref(),
+            &upper,
+            &bounds,
+        )
+    })
+    .await
+    {
+        Ok(Ok(read)) => Ok(read),
+        Ok(Err(error)) => Err(SessionRefusal::pass(error.as_str())),
+        Err(_) => Err(SessionRefusal::pass(SCAN_SESSION_LIST_FAILED_CODE)),
+    }
+}
+
+/// Freezes one Session's prompt bound through the sidecar store.
+async fn freeze_store(
+    sidecar: &RulesSidecarStore,
+    scope_id: &str,
+    control_generation: u64,
+    session_id: &str,
+    settled: Option<&RulesCursorPoint>,
+    upper: &RulesCursorPoint,
+) -> Result<(), SessionRefusal> {
+    let revision = current_revision(sidecar, scope_id).await?;
+    let bound = RulesFrozenBound {
+        session_id: session_id.to_owned(),
+        settled: settled.cloned(),
+        upper: upper.clone(),
+    };
+    match sidecar
+        .freeze_upper_bound(scope_id, &expectation(revision, control_generation), &bound)
+        .await
+    {
+        Ok(RulesSidecarOutcome::Applied { .. })
+        | Ok(RulesSidecarOutcome::Replayed { .. }) => Ok(()),
+        Ok(RulesSidecarOutcome::Rejected(refusal)) => {
+            Err(SessionRefusal::stored(refusal.code()))
+        }
+        Ok(RulesSidecarOutcome::Conflict { .. }) => Err(SessionRefusal::stored("conflict")),
+        Ok(RulesSidecarOutcome::Unverifiable { .. }) => {
+            Err(SessionRefusal::stored("session_unverifiable"))
+        }
+        Err(error) => Err(SessionRefusal::stored(error.code())),
+    }
+}
+
+/// Freezes one Session's answer shard through the answer store.
+async fn freeze_answers(
+    answers_root: &Path,
+    scope_id: &str,
+    workspace_id: &str,
+    session_id: &str,
+    shard: &AnswerShard,
+) -> Result<(), SessionRefusal> {
+    match freeze_answer_upper(answers_root, scope_id, workspace_id, session_id, None, shard).await {
+        Ok(AnswersOutcome::Applied { .. }) | Ok(AnswersOutcome::Replayed { .. }) => Ok(()),
+        Ok(AnswersOutcome::Rejected(refusal)) => Err(SessionRefusal::stored(refusal.code())),
+        Ok(AnswersOutcome::Recorded { .. }) => {
+            Err(SessionRefusal::stored("unexpected_store_outcome"))
+        }
+        Err(error) => Err(SessionRefusal::stored(error.code())),
+    }
+}
+
+/// The sidecar revision one write is fenced with.
+async fn current_revision(
+    sidecar: &RulesSidecarStore,
+    scope_id: &str,
+) -> Result<Option<u64>, SessionRefusal> {
+    match sidecar.read(scope_id).await {
+        Ok(snapshot) => Ok(snapshot.map(|snapshot| snapshot.file_revision)),
+        Err(error) => Err(SessionRefusal::stored(error.code())),
+    }
+}
+
+/// The compare-and-set token one write is fenced with.
+fn expectation(file_revision: Option<u64>, control_generation: u64) -> RulesSidecarExpectation {
+    RulesSidecarExpectation {
+        file_revision,
+        control_generation,
+    }
+}
+
+/// Records one attempt on an input the source could not prove, up to the pass's own ceiling.
+///
+/// It is the only skip bookkeeping this pass performs: a record this build could not read is not a
+/// confirmed bad input, so the interval stays pending and nothing is ever jumped over. The ceiling
+/// bounds how many times this pass adds to that count for one identity.
+async fn record_unreadable(
+    sidecar: &RulesSidecarStore,
+    scope_id: &str,
+    control_generation: u64,
+    session_id: &str,
+    identity: &RulesItemIdentity,
+) {
+    let Ok(snapshot) = sidecar.read(scope_id).await else {
+        return;
+    };
+    let recorded = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.bad_inputs.get(identity));
+    if should_skip_bad_input(recorded, MAX_PASS_BAD_INPUT_ATTEMPTS) {
+        return;
+    }
+    let revision = snapshot.map(|snapshot| snapshot.file_revision);
+    let _ = record_bad_input(
+        sidecar,
+        scope_id,
+        &expectation(revision, control_generation),
+        session_id,
+        identity,
+        SCAN_SOURCE_UNREADABLE_CODE,
+    )
+    .await;
+}
+
+/// Accepts one prompt page: its span, its admitted identities and its own exclusions.
+///
+/// The candidates travel nowhere near this acceptance any more: they live in the scope's own
+/// candidate document, so this call names no rule and only advances the cursor the page covered.
+async fn advance_prompts(
+    sidecar: &RulesSidecarStore,
+    scope_id: &str,
+    page: &RulesPagedBatch,
+    control_generation: u64,
+    model_id: &str,
+    source_revision: &str,
+) -> Result<(), SessionRefusal> {
+    let revision = current_revision(sidecar, scope_id).await?;
+    let acceptance = RulesBatchAcceptance {
+        session_id: page.session_id.clone(),
+        settled: page.settled.clone(),
+        upper: page.upper.clone(),
+        items: page.admitted.clone(),
+        candidates: Vec::new(),
+        excluded_overlong: page.excluded_overlong.clone(),
+        // This pass skips no input: a skip would have to jump a position the page could not read.
+        skipped_bad_inputs: Vec::new(),
+        control_generation,
+        model_id: model_id.to_owned(),
+        source_revision: source_revision.to_owned(),
+    };
+    match accept_scan_batch(
+        sidecar,
+        scope_id,
+        &expectation(revision, control_generation),
+        page,
+        &acceptance,
+    )
+    .await
+    {
+        RulesAcceptOutcome::Applied { .. } | RulesAcceptOutcome::Replayed { .. } => Ok(()),
+        RulesAcceptOutcome::Conflict { .. } => Err(SessionRefusal::stored("conflict")),
+        RulesAcceptOutcome::Unverifiable { .. } => {
+            Err(SessionRefusal::stored("session_unverifiable"))
+        }
+        RulesAcceptOutcome::Refused(code) => Err(SessionRefusal::stored(code)),
+    }
+}
+
+/// Accepts one frozen answer shard: the span it covers, with its own split.
+async fn advance_answers(
+    answers_root: &Path,
+    scope_id: &str,
+    workspace_id: &str,
+    session_id: &str,
+    shard: &AnswerShard,
+) -> Result<(), SessionRefusal> {
+    let accepted: Vec<String> = shard
+        .answers
+        .iter()
+        .map(|answer| answer.record.answer_id.clone())
+        .collect();
+    let excluded: Vec<String> = shard
+        .oversize
+        .iter()
+        .map(|answer| answer.record.answer_id.clone())
+        .collect();
+    match accept_answer_batch(
+        answers_root,
+        scope_id,
+        workspace_id,
+        session_id,
+        shard,
+        &accepted,
+        &excluded,
+    )
+    .await
+    {
+        Ok(AnswersOutcome::Applied { .. }) | Ok(AnswersOutcome::Replayed { .. }) => Ok(()),
+        Ok(AnswersOutcome::Rejected(refusal)) => Err(SessionRefusal::stored(refusal.code())),
+        Ok(AnswersOutcome::Recorded { .. }) => {
+            Err(SessionRefusal::stored("unexpected_store_outcome"))
+        }
+        Err(error) => Err(SessionRefusal::stored(error.code())),
+    }
+}
+
+/// One validated rule as the pending proposal the candidate store holds.
+///
+/// The candidate id is a content digest of the statement and the identities it cites, so
+/// re-delivering one generation is one candidate rather than two, and a changed statement is a
+/// different candidate rather than a silent replacement.
+fn pending_candidate(
+    rule: &ValidatedRule,
+    provenance: Vec<CandidateProvenance>,
+) -> PendingCandidate {
+    PendingCandidate::content_addressed(
+        rule.rule.clone(),
+        provenance,
+        rule.conflict_target_ids.clone(),
+    )
+}
+
+/// Records one generation's candidates as pending proposals of this scope.
+///
+/// The write is one call for the whole batch, so a partially recorded batch cannot exist. A store
+/// that refuses is reported with its own code and settles nothing: no rule is stored and no cursor
+/// moves.
+async fn record_candidates(
+    candidates_root: &Path,
+    scope_id: &str,
+    workspace_id: &str,
+    control_generation: u64,
+    model_id: &str,
+    source_revision: &str,
+    candidates: &[PendingCandidate],
+) -> Result<(), SessionRefusal> {
+    match record_pending_candidates(
+        candidates_root,
+        scope_id,
+        workspace_id,
+        control_generation,
+        model_id,
+        source_revision,
+        candidates,
+    )
+    .await
+    {
+        Ok(CandidatesOutcome::Applied { .. }) | Ok(CandidatesOutcome::Replayed { .. }) => Ok(()),
+        Ok(CandidatesOutcome::Rejected(refusal)) => Err(SessionRefusal::stored(refusal.code())),
+        Err(error) => Err(SessionRefusal::stored(error.code())),
+    }
+}
+
+/// Classifies the proposals just recorded against the rules that are effective right now.
+///
+/// One classification, one model, one verdict per proposal: the request carries the proposals' own
+/// ids and statements and the effective rules' ids and statements, and nothing else - a pending
+/// proposal a human has not decided is not context. The verdicts are appended to the candidate log
+/// and change no candidate's state: a proposal that restates an effective rule is reported as retired
+/// by the fold, and an approved rule is never removed by a verdict at all.
+///
+/// `None` means every proposal was classified. `Some(code)` names why the classification could not
+/// be performed: nothing is appended, every proposal stays pending, and no cursor moves because of
+/// it. A classification is a refinement of a recorded proposal, never a precondition for settling
+/// the input it came from.
+///
+/// The one model call is bounded by `deadline`; a classifier that never answers is reported as its
+/// own timeout and left behind rather than waited for, so one hung provider cannot hold the pass,
+/// its fence or any other scope's scan.
+async fn classify_candidates(
+    candidates_root: &Path,
+    scope_id: &str,
+    workspace_id: &str,
+    model_id: &str,
+    source_revision: &str,
+    candidates: &[PendingCandidate],
+    dedup: &dyn RulesSemanticDedup,
+    deadline: std::time::Duration,
+) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let effective = match read_effective_set(candidates_root, scope_id, workspace_id).await {
+        Ok(set) => set.effective,
+        Err(error) => return Some(error.code().to_owned()),
+    };
+    let request = DedupRequest {
+        model_id: model_id.to_owned(),
+        candidates: candidates
+            .iter()
+            .map(|candidate| DedupRule {
+                candidate_id: candidate.candidate_id.clone(),
+                rule_text: candidate.rule_text.clone(),
+            })
+            .collect(),
+        effective: effective
+            .into_iter()
+            .map(|rule| DedupRule {
+                candidate_id: rule.candidate_id,
+                rule_text: rule.rule_text,
+            })
+            .collect(),
+    };
+    // The classification is a bounded step like the generation, and for the same reason: it is a
+    // model call, this pass holds the host-wide exclusive fence while it runs, and a classifier that
+    // never answers would pin every other scope's scan and rescan at `scope_busy` for the life of
+    // the process. On elapse the verdicts are abandoned and reported; the proposals stay pending
+    // with no verdict and the pass settles the input it generated from, because a classification is
+    // a refinement of a recorded proposal, never a precondition for settling it.
+    let verdicts = match tokio::time::timeout(deadline, dedup.classify(request)).await {
+        Ok(Ok(verdicts)) => verdicts,
+        Ok(Err(error)) => return Some(error.code().to_owned()),
+        Err(_) => return Some(DedupError::Timeout.code().to_owned()),
+    };
+    // A verdict about a proposal this pass did not record is a claim about a rule nobody proposed
+    // here, so the whole classification is refused rather than partly applied.
+    let proposed: Vec<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.candidate_id.as_str())
+        .collect();
+    if verdicts
+        .increments
+        .iter()
+        .any(|increment| !proposed.contains(&increment.candidate_id.as_str()))
+    {
+        return Some(GENERATOR_UNUSABLE_CODE.to_owned());
+    }
+    match record_dedup_increments(
+        candidates_root,
+        scope_id,
+        workspace_id,
+        model_id,
+        source_revision,
+        &verdicts.increments,
+    )
+    .await
+    {
+        Ok(CandidatesOutcome::Applied { .. }) | Ok(CandidatesOutcome::Replayed { .. }) => None,
+        Ok(CandidatesOutcome::Rejected(refusal)) => Some(refusal.code().to_owned()),
+        Err(error) => Some(error.code().to_owned()),
+    }
+}
+
+/// The batch's own fingerprint: a digest over the ordered item identities, never their text.
+fn batch_source_revision(batch: &RulesPromptBatch) -> String {
+    let mut hasher = Sha256::new();
+    for item in &batch.items {
+        hasher.update(item.item_id.as_bytes());
+        hasher.update([0u8]);
+    }
+    hex::encode(hasher.finalize())
+}

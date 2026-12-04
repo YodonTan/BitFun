@@ -7,7 +7,7 @@
 //! a lease directly, and no payload carries a scope, a path, a token or an error text.
 //!
 //! The module is compiled unconditionally so `tauri::generate_handler!` and the Product
-//! Operation Registry see the same nine names in every build of this crate. A build without
+//! Operation Registry see the same names in every build of this crate. A build without
 //! the `workspace-intelligence-host` feature installs no host, so `get_status` answers the
 //! status that says so (`surfaceAvailable = false`, `unavailability = host_not_compiled`) and
 //! every other command body answers that same code as a failure, before it reads a slot, a
@@ -35,8 +35,10 @@ use openbitfun_core::service::workspace_intelligence::WorkspaceIntelligenceHostS
 #[cfg(feature = "workspace-intelligence-host")]
 use openbitfun_core::service::workspace_intelligence::p3_profile_declarations;
 use openbitfun_core::service::workspace_intelligence::{
-    ConfirmReport, DisableReport, EntryReport, LegacyPreviewReport, MigrationDecisionInput,
-    WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceScopeStatus,
+    CandidateDecisionRequest, CandidateDecisionView, CandidateListView, ConfirmReport,
+    DisableReport, EntryReport, LegacyPreviewReport, MigrationDecisionInput, OfflineMergeView,
+    RescanReport, ScanReport, WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceScopeStatus,
+    CANDIDATE_UNKNOWN_DECISION_CODE,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -171,6 +173,81 @@ pub struct DeleteEntryRequest {
     pub expected_revision: i64,
 }
 
+/// One learning-progress rescan request.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RescanRulesRequest {
+    /// Catalogue id of the workspace whose learning progress is discarded.
+    pub workspace_id: String,
+}
+
+/// One explicit rules-scan request.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanRulesRequest {
+    /// Catalogue id of the workspace to scan.
+    pub workspace_id: String,
+}
+
+/// One rule-candidate listing request.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListRuleCandidatesRequest {
+    /// Catalogue id of the workspace whose rule candidates are listed.
+    pub workspace_id: String,
+}
+
+/// One rule-candidate decision request.
+///
+/// `decision` is the wire value of the decision, not a flag: `approve`, `reject` or `revoke`. A
+/// boolean could not say "withdraw the approval this rule already has", which is the only way an
+/// effective rule stops being effective, so the value is spelled out and an unknown one is refused
+/// before any store is opened.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecideRuleCandidateRequest {
+    /// Catalogue id of the workspace the candidate belongs to.
+    pub workspace_id: String,
+    /// Identity of the candidate this decision is about.
+    pub candidate_id: String,
+    /// `approve`, `reject` or `revoke`.
+    pub decision: String,
+}
+
+impl DecideRuleCandidateRequest {
+    /// The decision this request asks for, or the stable refusal of a value this tree lacks.
+    fn decision_of(&self) -> Result<CandidateDecisionRequest, WorkspaceIntelligenceCommandError> {
+        CandidateDecisionRequest::parse(&self.decision).ok_or_else(|| {
+            WorkspaceIntelligenceCommandError {
+                code: CANDIDATE_UNKNOWN_DECISION_CODE.to_owned(),
+                detail: None,
+            }
+        })
+    }
+}
+
+/// One offline merge request: merge this workspace's pending proposals, now.
+///
+/// It names a workspace and nothing else. What is merged is what the store holds as pending, which
+/// the surface lists before the user asks, and the classification's model is the workspace's own
+/// explicit reference - never a choice this request can make.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeRuleCandidatesRequest {
+    /// Catalogue id of the workspace whose pending proposals are merged.
+    pub workspace_id: String,
+}
+
+/// One rollback request: undo this workspace's named offline merge.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackRuleMergeRequest {
+    /// Catalogue id of the workspace the merge belongs to.
+    pub workspace_id: String,
+    /// The merge id the listing or the merge answer reported.
+    pub merge_id: String,
+}
+
 /// Whether the queued preparation was really revoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -272,6 +349,114 @@ pub async fn workspace_intelligence_delete_entry(
     request: DeleteEntryRequest,
 ) -> Result<(), WorkspaceIntelligenceCommandError> {
     resolve_delete_entry(request).await
+}
+
+/// Discards one workspace's learning progress, so its next scan starts from its first input.
+///
+/// The answer is codes and revisions only: the overall code (`reset`, `already_reset`,
+/// `partial_reset(<store code>)`), or the refusal that stopped the call before a store was touched.
+/// It never carries a path, a scope string, a stored answer, a rule text or a candidate id.
+///
+/// Rule management is local-only in this build: the Product Operation Registry marks this
+/// command `Unsupported` for a remote workspace and `OperatorOnly` for a Peer host, so a remote
+/// workspace is refused before any work starts and a Peer request is refused rather than
+/// forwarded.
+#[tauri::command]
+pub async fn rescan_rules(
+    _state: State<'_, AppState>,
+    request: RescanRulesRequest,
+) -> Result<RescanReport, WorkspaceIntelligenceCommandError> {
+    resolve_rescan_rules(request).await
+}
+
+/// Runs one explicit rules scan of one workspace.
+///
+/// The answer is codes and counters only: no prompt, no answer, no rule text and no path. A workspace
+/// this host does not govern answers its own code (`remote_workspace_unsupported` above all), an off
+/// or baseline workspace answers `scope_not_intelligent` without reading anything, a missing or
+/// unresolvable model reference answers `model_unresolvable`, and a busy host answers `scope_busy`.
+///
+/// Rule management is local-only in this build: the Product Operation Registry marks this
+/// command `Unsupported` for a remote workspace and `OperatorOnly` for a Peer host, so a remote
+/// workspace is refused before any work starts and a Peer request is refused rather than
+/// forwarded.
+#[tauri::command]
+pub async fn scan_rules(
+    _state: State<'_, AppState>,
+    request: ScanRulesRequest,
+) -> Result<ScanReport, WorkspaceIntelligenceCommandError> {
+    resolve_scan_rules(request).await
+}
+
+/// Lists one workspace's rule candidates: what a human decides about, and what is in effect.
+///
+/// Rule management is local-only in this build: the Product Operation Registry marks this
+/// command `Unsupported` for a remote workspace and `OperatorOnly` for a Peer host, so a remote
+/// workspace is refused before any work starts and a Peer request is refused rather than
+/// forwarded.
+#[tauri::command]
+pub async fn list_rule_candidates(
+    _state: State<'_, AppState>,
+    request: ListRuleCandidatesRequest,
+) -> Result<CandidateListView, WorkspaceIntelligenceCommandError> {
+    resolve_list_rule_candidates(request).await
+}
+
+/// Decides one rule candidate: approve it, reject it, or withdraw an approval - the
+/// approval/publish gate.
+///
+/// Rule management is local-only in this build: the Product Operation Registry marks this
+/// command `Unsupported` for a remote workspace and `OperatorOnly` for a Peer host, so a remote
+/// workspace is refused before any work starts and a Peer request is refused rather than
+/// forwarded.
+#[tauri::command]
+pub async fn decide_rule_candidate(
+    _state: State<'_, AppState>,
+    request: DecideRuleCandidateRequest,
+) -> Result<CandidateDecisionView, WorkspaceIntelligenceCommandError> {
+    resolve_decide_rule_candidate(request).await
+}
+
+/// Merges one workspace's pending rule proposals, right now.
+///
+/// The answer is codes and candidate ids only: no rule text, no user text and no path. A merge
+/// applies only what the classification proved certainly unique; a duplicate, an equivalent or a
+/// conflicting proposal stays a proposal with its reason code, and a classifier that fails or
+/// elapses applies nothing. A workspace this host does not govern answers its own code
+/// (`remote_workspace_unsupported` above all), an off or baseline workspace answers
+/// `scope_not_intelligent` without reading anything, and a record naming no model answers
+/// `model_unresolvable`.
+///
+/// Rule management is local-only in this build: the Product Operation Registry marks this
+/// command `Unsupported` for a remote workspace and `OperatorOnly` for a Peer host, so a remote
+/// workspace is refused before any work starts and a Peer request is refused rather than
+/// forwarded.
+#[tauri::command]
+pub async fn merge_rule_candidates(
+    _state: State<'_, AppState>,
+    request: MergeRuleCandidatesRequest,
+) -> Result<OfflineMergeView, WorkspaceIntelligenceCommandError> {
+    resolve_merge_rule_candidates(request).await
+}
+
+/// Rolls one recorded offline merge back, returning every rule it applied to pending.
+///
+/// This is a maintenance action: it deliberately does not require the workspace to be in the
+/// `Intelligent` tier and does not read its model reference, because it makes no model call and
+/// performs no learning IO - it only undoes a merge that was already authorised and recorded. It
+/// still requires a scope this host governs, so an unknown workspace answers its own code and a
+/// remote workspace answers `remote_workspace_unsupported`.
+///
+/// Rule management is local-only in this build: the Product Operation Registry marks this
+/// command `Unsupported` for a remote workspace and `OperatorOnly` for a Peer host, so a remote
+/// workspace is refused before any work starts and a Peer request is refused rather than
+/// forwarded.
+#[tauri::command]
+pub async fn rollback_rule_merge(
+    _state: State<'_, AppState>,
+    request: RollbackRuleMergeRequest,
+) -> Result<OfflineMergeView, WorkspaceIntelligenceCommandError> {
+    resolve_rollback_rule_merge(request).await
 }
 
 /// The status of the host this process holds, or the status that says it holds none.
@@ -478,9 +663,128 @@ async fn resolve_delete_entry(
     answer
 }
 
+async fn resolve_rescan_rules(
+    request: RescanRulesRequest,
+) -> Result<RescanReport, WorkspaceIntelligenceCommandError> {
+    #[cfg(not(feature = "workspace-intelligence-host"))]
+    let answer = {
+        // This build compiles no host body, so there is no learning progress to discard and the
+        // command answers the same `host_not_compiled` code every other command answers.
+        let _ = &request;
+        Err(WorkspaceIntelligenceCommandError::not_compiled())
+    };
+    #[cfg(feature = "workspace-intelligence-host")]
+    let answer = {
+        let app = installed().await?;
+        app.rescan_rules(&request.workspace_id)
+            .await
+            .map_err(WorkspaceIntelligenceCommandError::from_refusal)
+    };
+    answer
+}
+
+async fn resolve_scan_rules(
+    request: ScanRulesRequest,
+) -> Result<ScanReport, WorkspaceIntelligenceCommandError> {
+    #[cfg(not(feature = "workspace-intelligence-host"))]
+    let answer = {
+        // No host body means no pass can run, and no model is resolved for one.
+        let _ = &request;
+        Err(WorkspaceIntelligenceCommandError::not_compiled())
+    };
+    #[cfg(feature = "workspace-intelligence-host")]
+    let answer = {
+        let app = installed().await?;
+        app.scan_rules(&request.workspace_id)
+            .await
+            .map_err(WorkspaceIntelligenceCommandError::from_refusal)
+    };
+    answer
+}
+
+async fn resolve_list_rule_candidates(
+    request: ListRuleCandidatesRequest,
+) -> Result<CandidateListView, WorkspaceIntelligenceCommandError> {
+    #[cfg(not(feature = "workspace-intelligence-host"))]
+    let answer = {
+        // No host body means no candidate document is reachable, so nothing is listed.
+        let _ = &request;
+        Err(WorkspaceIntelligenceCommandError::not_compiled())
+    };
+    #[cfg(feature = "workspace-intelligence-host")]
+    let answer = {
+        let app = installed().await?;
+        app.list_rule_candidates(&request.workspace_id)
+            .await
+            .map_err(WorkspaceIntelligenceCommandError::from_refusal)
+    };
+    answer
+}
+
+async fn resolve_decide_rule_candidate(
+    request: DecideRuleCandidateRequest,
+) -> Result<CandidateDecisionView, WorkspaceIntelligenceCommandError> {
+    #[cfg(not(feature = "workspace-intelligence-host"))]
+    let answer = {
+        // No host body means no candidate document to settle: the decision is not even attempted.
+        let _ = &request;
+        Err(WorkspaceIntelligenceCommandError::not_compiled())
+    };
+    #[cfg(feature = "workspace-intelligence-host")]
+    let answer = {
+        // An unknown decision value is refused here, before the slot is read or a store is opened,
+        // so a typo can never be settled as an approval.
+        let decision = request.decision_of()?;
+        let app = installed().await?;
+        app.decide_rule_candidate(&request.workspace_id, &request.candidate_id, decision)
+            .await
+            .map_err(WorkspaceIntelligenceCommandError::from_refusal)
+    };
+    answer
+}
+
+async fn resolve_merge_rule_candidates(
+    request: MergeRuleCandidatesRequest,
+) -> Result<OfflineMergeView, WorkspaceIntelligenceCommandError> {
+    #[cfg(not(feature = "workspace-intelligence-host"))]
+    let answer = {
+        // No host body means no classifier and no candidate document: the merge is not attempted.
+        let _ = &request;
+        Err(WorkspaceIntelligenceCommandError::not_compiled())
+    };
+    #[cfg(feature = "workspace-intelligence-host")]
+    let answer = {
+        let app = installed().await?;
+        app.merge_pending_rules(&request.workspace_id)
+            .await
+            .map_err(WorkspaceIntelligenceCommandError::from_refusal)
+    };
+    answer
+}
+
+async fn resolve_rollback_rule_merge(
+    request: RollbackRuleMergeRequest,
+) -> Result<OfflineMergeView, WorkspaceIntelligenceCommandError> {
+    #[cfg(not(feature = "workspace-intelligence-host"))]
+    let answer = {
+        // No host body means no merge log to undo.
+        let _ = &request;
+        Err(WorkspaceIntelligenceCommandError::not_compiled())
+    };
+    #[cfg(feature = "workspace-intelligence-host")]
+    let answer = {
+        let app = installed().await?;
+        app.rollback_rule_merge(&request.workspace_id, &request.merge_id)
+            .await
+            .map_err(WorkspaceIntelligenceCommandError::from_refusal)
+    };
+    answer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openbitfun_core::service::workspace_intelligence::CandidateView;
     use serde_json::json;
 
     #[test]
@@ -516,10 +820,50 @@ mod tests {
         );
     }
 
+    /// Blocks the regression where the two new commands stop carrying the documented request
+    /// fields, or where the merge answer stops being codes and candidate ids.
+    #[test]
+    fn the_merge_requests_carry_their_fields_and_the_answer_carries_only_codes() {
+        use openbitfun_core::service::workspace_intelligence::OfflineMergeProposalView;
+
+        let merged: MergeRuleCandidatesRequest =
+            serde_json::from_value(json!({ "workspaceId": "workspace-1" }))
+                .expect("a merge request is one workspace id");
+        assert_eq!(merged.workspace_id, "workspace-1");
+
+        let rolled_back: RollbackRuleMergeRequest = serde_json::from_value(
+            json!({ "workspaceId": "workspace-1", "mergeId": "merge-1" }),
+        )
+        .expect("a rollback request names the merge");
+        assert_eq!(rolled_back.workspace_id, "workspace-1");
+        assert_eq!(rolled_back.merge_id, "merge-1");
+
+        let answer = OfflineMergeView {
+            code: "merged".to_owned(),
+            merge_id: "merge-1".to_owned(),
+            applied: vec!["candidate-1".to_owned()],
+            proposals: vec![OfflineMergeProposalView {
+                candidate_id: "candidate-2".to_owned(),
+                reason_code: "equivalent_to".to_owned(),
+            }],
+            rolled_back: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&answer).expect("the answer serializes"),
+            json!({
+                "code": "merged",
+                "mergeId": "merge-1",
+                "applied": ["candidate-1"],
+                "proposals": [{ "candidateId": "candidate-2", "reasonCode": "equivalent_to" }],
+                "rolledBack": false,
+            }),
+            "the answer is codes and candidate ids, in camel case"
+        );
+    }
+
     #[cfg(feature = "workspace-intelligence-host")]
     #[test]
-    fn every_slot_refusal_becomes_its_class_code_and_its_own_detail() {
-        let cases = [
+    fn every_slot_refusal_becomes_its_class_code_and_its_own_detail() {        let cases = [
             (HostUnavailable::NotInstalled, "host_not_installed", None),
             (
                 HostUnavailable::Closed("drain_timed_out"),
@@ -612,8 +956,7 @@ mod tests {
     /// Names every refusal variant once. This match is the exhaustiveness guard: a new
     /// `AppRefusal` variant cannot reach this tree without failing to compile here.
     #[cfg(feature = "workspace-intelligence-host")]
-    fn refusal_name(refusal: &AppRefusal) -> &'static str {
-        match refusal {
+    fn refusal_name(refusal: &AppRefusal) -> &'static str {        match refusal {
             AppRefusal::Stopping => "Stopping",
             AppRefusal::NotPrepared => "NotPrepared",
             AppRefusal::AlreadyEnabled => "AlreadyEnabled",
@@ -850,6 +1193,209 @@ mod tests {
                     Ok(()) => panic!("operation {index} answered instead of refusing"),
                 }
             }
+        }
+    }
+
+    /// Blocks the regression where a rule command's request stops being camelCase, which would
+    /// silently drop the workspace id a surface sent, and where a decision request loses the
+    /// decision itself.
+    #[test]
+    fn the_three_rule_commands_take_camel_case_requests() {
+        let scan: ScanRulesRequest =
+            serde_json::from_value(json!({ "workspaceId": "workspace-1" }))
+                .expect("the scan request");
+        assert_eq!(scan.workspace_id, "workspace-1");
+
+        let list: ListRuleCandidatesRequest =
+            serde_json::from_value(json!({ "workspaceId": "workspace-1" }))
+                .expect("the listing request");
+        assert_eq!(list.workspace_id, "workspace-1");
+
+        for decision in ["approve", "reject", "revoke"] {
+            let request: DecideRuleCandidateRequest = serde_json::from_value(json!({
+                "workspaceId": "workspace-1",
+                "candidateId": "cand-1",
+                "decision": decision,
+            }))
+            .expect("the decision request");
+            assert_eq!(request.workspace_id, "workspace-1");
+            assert_eq!(request.candidate_id, "cand-1");
+            assert_eq!(
+                request.decision_of().map(|value| value.code()),
+                Ok(decision),
+                "the request carries the decision a surface chose"
+            );
+        }
+
+        assert!(
+            serde_json::from_value::<ScanRulesRequest>(json!({ "workspace_id": "workspace-1" }))
+                .is_err(),
+            "a snake_case payload is not the documented shape"
+        );
+        assert!(
+            serde_json::from_value::<DecideRuleCandidateRequest>(json!({
+                "workspaceId": "workspace-1",
+                "candidateId": "cand-1",
+            }))
+            .is_err(),
+            "a decision request without its decision is not the documented shape"
+        );
+    }
+
+    /// Blocks the regression where an unknown decision value reaches the store, or where its
+    /// refusal stops being a stable code a surface can branch on.
+    #[test]
+    fn an_unknown_decision_value_is_refused_before_any_store_is_opened() {
+        let request: DecideRuleCandidateRequest = serde_json::from_value(json!({
+            "workspaceId": "workspace-1",
+            "candidateId": "cand-1",
+            "decision": "delete",
+        }))
+        .expect("the payload is well formed");
+        let error = request
+            .decision_of()
+            .expect_err("an unknown decision is refused");
+        assert_eq!(error.code, "unknown_candidate_decision");
+        assert!(error.detail.is_none(), "the refusal names no second code");
+    }
+
+    /// Blocks the regression where a rule response renames a code, drops a counter or leaks a field
+    /// that is not the candidate's own statement.
+    #[test]
+    fn the_scan_listing_and_decision_responses_are_camel_case_and_carry_codes() {
+        let report = serde_json::to_value(ScanReport {
+            code: "generated".to_owned(),
+            model_id: Some("model-1".to_owned()),
+            sessions_listed: 2,
+            sessions_scanned: 2,
+            prompts_examined: 3,
+            answers_examined: 1,
+            prompts_sent: 3,
+            answers_sent: 1,
+            prompts_excluded: 0,
+            answers_excluded: 1,
+            candidates: 2,
+            sessions_settled: 2,
+            sessions_pending: 0,
+            released: 0,
+            release_code: None,
+            dedup_code: Some("provider_failed".to_owned()),
+            store_code: None,
+        })
+        .expect("the scan report serializes");
+        assert_eq!(report["code"], json!("generated"));
+        assert_eq!(report["modelId"], json!("model-1"));
+        assert_eq!(report["sessionsListed"], json!(2));
+        assert_eq!(report["answersExamined"], json!(1));
+        assert_eq!(
+            report["answersExcluded"],
+            json!(1),
+            "an answer the store will never send is reported beside the prompts' own count"
+        );
+        assert_eq!(report["dedupCode"], json!("provider_failed"));
+        assert_eq!(report["releaseCode"], serde_json::Value::Null);
+        assert_eq!(report["storeCode"], serde_json::Value::Null);
+
+        let view = serde_json::to_value(CandidateListView {
+            pending: vec![candidate_view("cand-1", "run the focused test first")],
+            effective: Vec::new(),
+            retired: Vec::new(),
+            revoked: Vec::new(),
+        })
+        .expect("the listing serializes");
+        assert_eq!(view["pending"][0]["candidateId"], json!("cand-1"));
+        assert_eq!(
+            view["pending"][0]["ruleText"],
+            json!("run the focused test first")
+        );
+        assert_eq!(view["pending"][0]["sourceKind"], json!("prompt"));
+        assert_eq!(view["pending"][0]["modelId"], json!("model-1"));
+        assert_eq!(view["pending"][0]["controlGeneration"], json!(7));
+        assert_eq!(
+            view["pending"][0]["decidedAtRevision"],
+            serde_json::Value::Null,
+            "a proposal has no decision revision yet"
+        );
+        assert_eq!(view["pending"][0]["lastMergeId"], serde_json::Value::Null);
+        assert_eq!(view["pending"][0]["reasonCode"], serde_json::Value::Null);
+        assert_eq!(view["effective"], json!([]));
+        assert_eq!(view["revoked"], json!([]));
+
+        // A withdrawn rule and a retired proposal each carry the facts that explain them.
+        let withdrawn = serde_json::to_value(CandidateListView {
+            pending: Vec::new(),
+            effective: Vec::new(),
+            retired: vec![CandidateView {
+                reason_code: Some("equivalent_to".to_owned()),
+                ..candidate_view("cand-2", "always run the focused test first")
+            }],
+            revoked: vec![CandidateView {
+                decided_at_revision: Some(9),
+                last_merge_id: Some("merge-1".to_owned()),
+                ..candidate_view("cand-3", "prefer no tests")
+            }],
+        })
+        .expect("the listing serializes");
+        assert_eq!(withdrawn["retired"][0]["reasonCode"], json!("equivalent_to"));
+        assert_eq!(
+            withdrawn["revoked"][0]["decidedAtRevision"],
+            json!(9),
+            "a withdrawn rule names the revision that withdrew it"
+        );
+        assert_eq!(withdrawn["revoked"][0]["lastMergeId"], json!("merge-1"));
+
+        let decision = serde_json::to_value(CandidateDecisionView {
+            candidate_id: "cand-1".to_owned(),
+            code: "approved".to_owned(),
+            state: "approved".to_owned(),
+            revision: Some(4),
+            effective: true,
+        })
+        .expect("the decision serializes");
+        assert_eq!(
+            decision,
+            json!({
+                "candidateId": "cand-1",
+                "code": "approved",
+                "state": "approved",
+                "revision": 4,
+                "effective": true,
+            })
+        );
+
+        // The withdrawal of an approval is the same view with its own code and state, so a
+        // surface renders it without a second response type.
+        let revoked = serde_json::to_value(CandidateDecisionView {
+            candidate_id: "cand-1".to_owned(),
+            code: "revoked".to_owned(),
+            state: "revoked".to_owned(),
+            revision: Some(5),
+            effective: false,
+        })
+        .expect("the withdrawal serializes");
+        assert_eq!(
+            revoked,
+            json!({
+                "candidateId": "cand-1",
+                "code": "revoked",
+                "state": "revoked",
+                "revision": 5,
+                "effective": false,
+            })
+        );
+    }
+
+    /// One candidate row of the fixtures, in the shape the facade answers.
+    fn candidate_view(candidate_id: &str, rule_text: &str) -> CandidateView {
+        CandidateView {
+            candidate_id: candidate_id.to_owned(),
+            rule_text: rule_text.to_owned(),
+            source_kind: "prompt".to_owned(),
+            model_id: "model-1".to_owned(),
+            control_generation: 7,
+            decided_at_revision: None,
+            last_merge_id: None,
+            reason_code: None,
         }
     }
 }

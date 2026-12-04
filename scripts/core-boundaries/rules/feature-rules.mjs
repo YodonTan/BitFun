@@ -174,7 +174,7 @@ export const optionalDependencyFeatureOwnerRules = [
         // protocol clients, subscription credentials and image-generation tools.
         ownerFeatures: ['ai-adapter-runtime', 'subscription-auth', 'agent-runtime', 'tools-image-generation'],
       },
-      { depName: 'openbitfun-agent-runtime', ownerFeatures: ['agent-runtime', 'ai-adapter-runtime'] },
+      { depName: 'openbitfun-agent-runtime', ownerFeatures: ['agent-runtime', 'ai-adapter-runtime', 'test-support'] },
       { depName: 'openbitfun-agent-workflows', ownerFeatures: ['deep-research'] },
       { depName: 'openbitfun-office-documents', ownerFeatures: ['tools-office-documents'] },
       { depName: 'openbitfun-agent-stream', ownerFeatures: ['agent-runtime'] },
@@ -623,6 +623,9 @@ export const capabilityContractDependencyRules = [
     manifestPath: 'src/crates/execution/agent-runtime/Cargo.toml',
     featureProfiles: {
       default: [],
+      // Test-only: exposes fixture constructors for downstream in-process tests. No product
+      // assembly selects it, and it pulls in no dependency.
+      'test-support': [],
       'account-routing': ['dep:openbitfun-core-types'],
       'definition-contracts': [
         // Skill declarations reuse pure hook validation without process support.
@@ -700,6 +703,8 @@ export const capabilityContractDependencyRules = [
         [
           capabilityForwarder('agent-runtime', 'agent-runtime'),
           capabilityForwarder('ai-adapter-runtime', 'account-routing'),
+          // Downstream in-process tests only; no product assembly selects `test-support`.
+          capabilityForwarder('test-support', 'test-support', true),
         ],
         ['agent-runtime', 'ai-adapter-runtime'],
         ['external-sources', 'function-agents', 'model-catalog', 'mcp-runtime', 'opencode-plugin-host', 'plugin-runtime', 'product-search', 'product-full', 'ptc-runtime', 'remote-connect', 'tools-mcp', 'tools-image-generation'],

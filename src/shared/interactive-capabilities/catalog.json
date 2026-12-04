@@ -607,6 +607,12 @@
       "start_subscription_account_login"
     ],
     "workspaceIntelligenceHostSurface": [
+      "decide_rule_candidate",
+      "list_rule_candidates",
+      "merge_rule_candidates",
+      "rescan_rules",
+      "rollback_rule_merge",
+      "scan_rules",
       "workspace_intelligence_cancel_enable",
       "workspace_intelligence_confirm_enable",
       "workspace_intelligence_delete_entry",

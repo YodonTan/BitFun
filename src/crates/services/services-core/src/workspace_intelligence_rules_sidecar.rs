@@ -62,6 +62,11 @@
 //! freezing the identical bound again is an idempotent no-op, so the same interval can be rescanned
 //! and accepted by the next pass; a different bound is refused while one is still frozen.
 //!
+//! A pass that fails visibly does not leave a bound behind at all: [`RulesSidecarStore::
+//! release_upper_bound`] gives the scope's frozen cursor up, so the same Session can freeze a
+//! different interval afterwards. A release never moves the settled position, never drops a
+//! candidate and never removes a recorded bad-input attempt - those are facts an acceptance earned.
+//!
 //! A batch that is delivered again on a settled interval is never applied twice. When everything it
 //! carries is already stored it answers [`RulesSidecarOutcome::Replayed`] and writes nothing; when
 //! it carries a candidate, an exclusion or a bad-input skip the settled batch did not carry, it is
@@ -70,10 +75,17 @@
 //!
 //! # Retention
 //!
-//! There is no clear, delete, reset, purge, expiry or garbage-collection path in this module, and
-//! no such method may be added: switching the feature off and on again is not an input to this
-//! store, so nothing it recorded can be dropped by a state change elsewhere. A record is only ever
-//! extended or advanced in place.
+//! There is no clear, delete, purge, expiry or garbage-collection path in this module, and no such
+//! method may be added: switching the feature off and on again is not an input to this store, so
+//! nothing it recorded can be dropped by a state change elsewhere. A record is only ever extended
+//! or advanced in place.
+//!
+//! Two narrow removals exist, and neither is a loss of the learning record. The user-initiated
+//! progress reset ([`RulesSidecarStore::reset_learning_progress`]) discards this scope's cursors,
+//! its bad-input trace and its excluded accounting, and keeps every accepted candidate. The
+//! failure-path release ([`RulesSidecarStore::release_upper_bound`]) gives up one frozen bound and
+//! keeps everything else. Both are called by a caller that decided to call them; no timer, expiry
+//! or state change reaches either.
 //!
 //! # Fail-closed reads
 //!
@@ -96,6 +108,11 @@
 //! - [`RulesSidecarError`] is a failure this layer cannot settle: storage, a scope that is not the
 //!   requested one, an empty scope, a malformed authoritative revision, a revision overflow or an
 //!   encoding failure.
+//!
+//! The two narrow removals answer in their own types, [`RulesResetOutcome`] and
+//! [`RulesReleaseOutcome`], because a caller has to tell "this scope had progress to discard" and
+//! "this scope had a bound to give up" from the case where there was nothing to do and nothing was
+//! written.
 
 use crate::json_store::{JsonFileStore, JsonFileStoreError};
 use serde::{Deserialize, Serialize};
@@ -339,6 +356,59 @@ pub enum RulesSidecarOutcome {
         session_id: String,
     },
     /// The caller's request violates the stored or documented contract; nothing was written.
+    Rejected(RulesSidecarRefusal),
+}
+
+/// What one user-initiated learning-progress reset settled.
+///
+/// A reset is its own outcome type rather than a [`RulesSidecarOutcome`]: the caller has to be able
+/// to tell a rescan that actually discarded progress from one that found nothing to discard, and
+/// "applied" would lose exactly that fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RulesResetOutcome {
+    /// This scope's learning progress was discarded; the document is at this revision.
+    Reset {
+        /// Current file revision after the reset.
+        revision: u64,
+    },
+    /// There was nothing to discard, so nothing was written.
+    AlreadyReset {
+        /// Revision this call observed, `None` when this scope has no document at all.
+        revision: Option<u64>,
+    },
+    /// The caller's expectation no longer holds; nothing was read for writing and nothing written.
+    Conflict {
+        /// Revision this call observed, `None` when no document exists.
+        observed_revision: Option<u64>,
+    },
+    /// The stored document cannot be used by this build; its bytes are untouched.
+    Rejected(RulesSidecarRefusal),
+}
+
+/// What giving up a frozen upper bound settled.
+///
+/// A release is its own outcome type rather than a [`RulesSidecarOutcome`]: the caller has to tell
+/// a bound it actually gave up from one that was never frozen, and "applied" would lose exactly
+/// that fact. It is not a reset either: only `frozen` is cleared, never `settled`, the bad-input
+/// trace, the excluded accounting or a candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RulesReleaseOutcome {
+    /// This scope's frozen cursor was cleared; the document is at this revision.
+    Released {
+        /// Current file revision after the release.
+        revision: u64,
+    },
+    /// No Session of this scope held a frozen bound, so nothing was written.
+    NotFrozen {
+        /// Revision this call observed, `None` when this scope has no document at all.
+        revision: Option<u64>,
+    },
+    /// The caller's expectation no longer holds; nothing was read for writing and nothing written.
+    Conflict {
+        /// Revision this call observed, `None` when no document exists.
+        observed_revision: Option<u64>,
+    },
+    /// The stored document cannot be used by this build; its bytes are untouched.
     Rejected(RulesSidecarRefusal),
 }
 
@@ -699,6 +769,68 @@ impl RulesSidecarStore {
         .await
     }
 
+    /// Gives up this scope's frozen upper bound, so a batch that never produced a result cannot pin
+    /// the Session it was read from.
+    ///
+    /// Only `frozen` is cleared, for every Session of the scope, because a pass holds the exclusive
+    /// fence of its scope while it runs and never shares a bound with another writer. Everything
+    /// else is left exactly as stored: the settled position, the durable unverifiable marks, the
+    /// recorded bad-input attempts, the excluded accounting and the accepted candidates are facts
+    /// an acceptance earned, not claims a release gives up. Re-freezing the same interval
+    /// afterwards is therefore legal, and so is freezing a different one.
+    ///
+    /// A scope with no bound - because it never froze one, or because the last acceptance consumed
+    /// it - answers [`RulesReleaseOutcome::NotFrozen`] and writes nothing, which is what makes a
+    /// repeated release idempotent. A scope with no document answers the same way with `revision:
+    /// None`: a release never creates a document, a directory or a lock file. A document this build
+    /// cannot verify is refused as [`RulesReleaseOutcome::Rejected`] and left byte-identical.
+    pub async fn release_upper_bound(
+        &self,
+        scope: &str,
+        expectation: &RulesSidecarExpectation,
+    ) -> Result<RulesReleaseOutcome, RulesSidecarError> {
+        let path = self.record_path(scope)?;
+        self.check_writable_version(&path)?;
+        // An absent document has nothing to give up, so the answer is settled before the lock: a
+        // release of a scope it does not have to touch creates neither the directory nor the lock.
+        let observed = match self.load(&path, scope).await {
+            Ok(observed) => observed,
+            Err(error) => match Self::load_refusal(error)? {
+                refusal => return Ok(RulesReleaseOutcome::Rejected(refusal)),
+            },
+        };
+        if observed.is_none() {
+            return Ok(RulesReleaseOutcome::NotFrozen { revision: None });
+        }
+        let _lock = JsonFileStore.acquire_cross_process_lock(&path).await?;
+        let loaded = match self.load(&path, scope).await {
+            Ok(loaded) => loaded,
+            Err(error) => match Self::load_refusal(error)? {
+                refusal => return Ok(RulesReleaseOutcome::Rejected(refusal)),
+            },
+        };
+        let observed_revision = loaded.as_ref().map(|document| document.file_revision);
+        if observed_revision != expectation.file_revision {
+            return Ok(RulesReleaseOutcome::Conflict { observed_revision });
+        }
+        let Some(mut document) = loaded else {
+            return Ok(RulesReleaseOutcome::NotFrozen { revision: None });
+        };
+        let mut cleared = false;
+        for cursors in document.sessions.values_mut() {
+            if cursors.frozen.take().is_some() {
+                cleared = true;
+            }
+        }
+        if !cleared {
+            return Ok(RulesReleaseOutcome::NotFrozen {
+                revision: Some(document.file_revision),
+            });
+        }
+        let revision = self.commit(&path, &mut document).await?;
+        Ok(RulesReleaseOutcome::Released { revision })
+    }
+
     /// Accepts one finished batch: its candidates, its excluded items and its cursor advance.
     ///
     /// The acceptance must be covered by the frozen bound it was generated from, and it must state
@@ -924,15 +1056,7 @@ impl RulesSidecarStore {
         ) -> Result<RulesSidecarChange, RulesSidecarRefusal>,
     ) -> Result<RulesSidecarOutcome, RulesSidecarError> {
         let path = self.record_path(scope)?;
-        if !self
-            .accepted_schema_versions
-            .contains(&RULES_SIDECAR_SCHEMA_VERSION)
-        {
-            return Err(RulesSidecarError::SchemaUnsupported {
-                path,
-                version: RULES_SIDECAR_SCHEMA_VERSION,
-            });
-        }
+        self.check_writable_version(&path)?;
         let _lock = JsonFileStore.acquire_cross_process_lock(&path).await?;
         // A document this build cannot use is reported as a refusal rather than as a failure of
         // the call, so a caller's batch loop can settle the outcome and stop instead of retrying a
@@ -940,22 +1064,9 @@ impl RulesSidecarStore {
         // is where the path and the offending version are visible.
         let loaded = match self.load(&path, scope).await {
             Ok(loaded) => loaded,
-            Err(RulesSidecarError::CorruptRecord { .. }) => {
-                return Ok(RulesSidecarOutcome::Rejected(
-                    RulesSidecarRefusal::CorruptRecord,
-                ))
-            }
-            Err(RulesSidecarError::CheckpointMismatch { .. }) => {
-                return Ok(RulesSidecarOutcome::Rejected(
-                    RulesSidecarRefusal::CheckpointMismatch,
-                ))
-            }
-            Err(RulesSidecarError::SchemaUnsupported { .. }) => {
-                return Ok(RulesSidecarOutcome::Rejected(
-                    RulesSidecarRefusal::SchemaUnsupported,
-                ))
-            }
-            Err(error) => return Err(error),
+            Err(error) => match Self::load_refusal(error)? {
+                refusal => return Ok(RulesSidecarOutcome::Rejected(refusal)),
+            },
         };
         let observed_revision = loaded.as_ref().map(|document| document.file_revision);
         if observed_revision != expectation.file_revision {
@@ -985,18 +1096,122 @@ impl RulesSidecarStore {
                 Ok(RulesSidecarOutcome::Unverifiable { session_id })
             }
             Ok(RulesSidecarChange::Write) => {
-                let revision = document.file_revision.checked_add(1).ok_or_else(|| {
-                    RulesSidecarError::RevisionOverflow { path: path.clone() }
-                })?;
-                document.file_revision = revision;
-                document.checkpoint_digest = checkpoint(&document)?;
-                JsonFileStore
-                    .write_atomic_strict(&path, &document)
-                    .await?;
+                let revision = self.commit(&path, &mut document).await?;
                 Ok(RulesSidecarOutcome::Applied { revision })
             }
             Err(refusal) => Ok(RulesSidecarOutcome::Rejected(refusal)),
         }
+    }
+
+    /// Discards this scope's learning progress, so its next scan starts from the first input.
+    ///
+    /// Progress is exactly the persisted cursor state: the per-Session settled and frozen
+    /// positions, the durable unverifiable marks, the recorded bad-input attempts and the excluded
+    /// overlong accounting. Those are what a reset clears, and nothing else. The accepted
+    /// candidates are rules rather than progress, so every one of them survives exactly as stored,
+    /// and so do the schema version, the scope binding and the rest of the document identity. This
+    /// is the only removal this store has: it never deletes a document, a candidate or a rule, and
+    /// it never runs on its own - a caller decides when a rescan is wanted.
+    ///
+    /// A scope with nothing left to discard answers [`RulesResetOutcome::AlreadyReset`] and writes
+    /// nothing, which is what makes a repeated reset idempotent. A scope with no document answers
+    /// the same way with `revision: None`: a reset never creates a document, a directory or a lock
+    /// file. A document this build cannot verify - unparseable bytes, another schema version,
+    /// another scope, a malformed revision, a mismatched checkpoint - is refused as
+    /// [`RulesResetOutcome::Rejected`] and left byte-identical, exactly like every other mutation.
+    pub async fn reset_learning_progress(
+        &self,
+        scope: &str,
+        expectation: &RulesSidecarExpectation,
+    ) -> Result<RulesResetOutcome, RulesSidecarError> {
+        let path = self.record_path(scope)?;
+        self.check_writable_version(&path)?;
+        // Absent means nothing to discard, so the answer is settled before the lock: a reset of a
+        // scope it does not have to touch creates neither the directory nor the lock file. A
+        // document this build cannot verify is refused here already, exactly as it would be under
+        // the lock.
+        let observed = match self.load(&path, scope).await {
+            Ok(observed) => observed,
+            Err(error) => match Self::load_refusal(error)? {
+                refusal => return Ok(RulesResetOutcome::Rejected(refusal)),
+            },
+        };
+        if observed.is_none() {
+            return Ok(RulesResetOutcome::AlreadyReset { revision: None });
+        }
+        let _lock = JsonFileStore.acquire_cross_process_lock(&path).await?;
+        let loaded = match self.load(&path, scope).await {
+            Ok(loaded) => loaded,
+            Err(error) => match Self::load_refusal(error)? {
+                refusal => return Ok(RulesResetOutcome::Rejected(refusal)),
+            },
+        };
+        let observed_revision = loaded.as_ref().map(|document| document.file_revision);
+        if observed_revision != expectation.file_revision {
+            return Ok(RulesResetOutcome::Conflict { observed_revision });
+        }
+        let Some(mut document) = loaded else {
+            return Ok(RulesResetOutcome::AlreadyReset { revision: None });
+        };
+        if document.sessions.is_empty()
+            && document.bad_inputs.is_empty()
+            && document.excluded_overlong.is_empty()
+        {
+            return Ok(RulesResetOutcome::AlreadyReset {
+                revision: Some(document.file_revision),
+            });
+        }
+        document.sessions.clear();
+        document.bad_inputs.clear();
+        document.excluded_overlong.clear();
+        let revision = self.commit(&path, &mut document).await?;
+        Ok(RulesResetOutcome::Reset { revision })
+    }
+
+    /// Refuses a host whose accepted versions do not cover the one this build writes.
+    fn check_writable_version(&self, path: &Path) -> Result<(), RulesSidecarError> {
+        if self
+            .accepted_schema_versions
+            .contains(&RULES_SIDECAR_SCHEMA_VERSION)
+        {
+            return Ok(());
+        }
+        Err(RulesSidecarError::SchemaUnsupported {
+            path: path.to_path_buf(),
+            version: RULES_SIDECAR_SCHEMA_VERSION,
+        })
+    }
+
+    /// The refusal one load failure settles as, or the error the call must propagate.
+    fn load_refusal(error: RulesSidecarError) -> Result<RulesSidecarRefusal, RulesSidecarError> {
+        match error {
+            RulesSidecarError::CorruptRecord { .. } => Ok(RulesSidecarRefusal::CorruptRecord),
+            RulesSidecarError::CheckpointMismatch { .. } => {
+                Ok(RulesSidecarRefusal::CheckpointMismatch)
+            }
+            RulesSidecarError::SchemaUnsupported { .. } => {
+                Ok(RulesSidecarRefusal::SchemaUnsupported)
+            }
+            other => Err(other),
+        }
+    }
+
+    /// Advances the revision, refreshes the checkpoint and replaces the document atomically.
+    async fn commit(
+        &self,
+        path: &Path,
+        document: &mut SidecarDocument,
+    ) -> Result<u64, RulesSidecarError> {
+        let revision = document
+            .file_revision
+            .checked_add(1)
+            .ok_or_else(|| RulesSidecarError::RevisionOverflow {
+                path: path.to_path_buf(),
+            })?;
+        document.file_revision = revision;
+        document.checkpoint_digest = checkpoint(document)?;
+        JsonFileStore.write_atomic_strict(path, document).await?;
+        Ok(revision)
     }
 
     /// Decodes, validates and checkpoint-checks one document.
@@ -3235,8 +3450,9 @@ mod tests {
         assert_eq!(after_off_period.candidates.len(), 1);
         assert_eq!(after_off_period.sessions[SESSION].settled, Some(point(5, 'b')));
 
-        // The module's public surface is a closed set: no clear, delete, reset, purge or expiry
-        // path may appear without failing this pin.
+        // The module's public surface is a closed set: no clear, delete, purge or expiry path may
+        // appear without failing this pin. The one reset it exposes is the user-initiated
+        // learning-progress reset, which keeps every accepted candidate.
         let source = include_str!("workspace_intelligence_rules_sidecar.rs");
         let production = source.split("#[cfg(test)]").next().unwrap();
         let mut public_functions: BTreeSet<String> = BTreeSet::new();
@@ -3265,8 +3481,20 @@ mod tests {
                 "new".to_string(),
                 "read".to_string(),
                 "record_bad_input".to_string(),
+                "release_upper_bound".to_string(),
+                "reset_learning_progress".to_string(),
             ]),
-            "the store exposes no clear, delete, reset, purge or expiry path"
+            "the store exposes one progress-only reset, one bound-only release and no clear, \
+             delete, purge or expiry path"
+        );
+        let reset_functions: BTreeSet<&String> = public_functions
+            .iter()
+            .filter(|name| name.contains("reset") || name.contains("restart"))
+            .collect();
+        assert_eq!(
+            reset_functions,
+            BTreeSet::from([&"reset_learning_progress".to_string()]),
+            "no other reset exists, so a candidate or a document cannot be discarded through one"
         );
         // A removal call is the only way a record could disappear without a public method named
         // for it, so the production half may not reach one either.
@@ -3276,6 +3504,316 @@ mod tests {
                 "the store must not be able to drop a record: {forbidden}"
             );
         }
+    }
+
+    /// The second scope and second Session the reset tests keep isolated from the first.
+    const OTHER_SCOPE: &str = "workspace-b@host-1";
+    const SECOND_SESSION: &str = "session-2";
+
+    fn reset_revision(outcome: RulesResetOutcome) -> u64 {
+        match outcome {
+            RulesResetOutcome::Reset { revision } => revision,
+            other => panic!("expected a reset outcome, observed {other:?}"),
+        }
+    }
+
+    fn already_reset(outcome: RulesResetOutcome) -> Option<u64> {
+        match outcome {
+            RulesResetOutcome::AlreadyReset { revision } => revision,
+            other => panic!("expected an already-reset outcome, observed {other:?}"),
+        }
+    }
+
+    fn reset_refusal(outcome: RulesResetOutcome) -> RulesSidecarRefusal {
+        match outcome {
+            RulesResetOutcome::Rejected(refusal) => refusal,
+            other => panic!("expected a refused reset, observed {other:?}"),
+        }
+    }
+
+    /// Blocks the regression where discarding learning progress also discards the rules that
+    /// progress produced, or leaves one piece of progress - a cursor, an unverifiable mark, a
+    /// bad-input attempt, an exclusion - behind.
+    #[tokio::test]
+    async fn a_progress_reset_discards_cursors_and_keeps_every_candidate() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("rules-sidecar");
+        let store = sidecar_store(&root);
+        let kept = identity(SESSION, 5, 'b');
+        let excluded = identity(SESSION, 6, 'c');
+        let revision = applied(
+            store
+                .freeze_upper_bound(SCOPE, &expectation(None), &first_bound())
+                .await
+                .unwrap(),
+        );
+        let revision = applied(
+            store
+                .accept_batch(
+                    SCOPE,
+                    &expectation(Some(revision)),
+                    &acceptance(
+                        SESSION,
+                        None,
+                        point(5, 'b'),
+                        vec![kept.clone(), excluded.clone()],
+                        vec![candidate(
+                            "candidate-1",
+                            "run the focused test first",
+                            &[kept],
+                        )],
+                        vec![excluded],
+                    ),
+                )
+                .await
+                .unwrap(),
+        );
+        let revision = applied(
+            store
+                .mark_unverifiable(
+                    SCOPE,
+                    &expectation(Some(revision)),
+                    SECOND_SESSION,
+                    RulesUnverifiableReason::SettledTurnMissing,
+                )
+                .await
+                .unwrap(),
+        );
+        let revision = applied(
+            store
+                .record_bad_input(
+                    SCOPE,
+                    &expectation(Some(revision)),
+                    SESSION,
+                    &identity(SESSION, 7, 'd'),
+                    "unreadable_turn",
+                )
+                .await
+                .unwrap(),
+        );
+
+        let before = store.read(SCOPE).await.unwrap().unwrap();
+        assert_eq!(before.candidates.len(), 1);
+        assert_eq!(before.sessions.len(), 2);
+        assert_eq!(before.bad_inputs.len(), 1);
+        let stored_before = document(&root, SCOPE).await;
+        assert_eq!(
+            stored_before["excluded_overlong"],
+            json!([identity(SESSION, 6, 'c')])
+        );
+        let bytes_before = bytes(&root, SCOPE).await;
+
+        let reset = reset_revision(
+            store
+                .reset_learning_progress(SCOPE, &expectation(Some(revision)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(reset, revision + 1, "the reset advances the revision once");
+
+        let after = store.read(SCOPE).await.unwrap().unwrap();
+        assert!(
+            after.sessions.is_empty(),
+            "no Session keeps a settled cursor, a frozen bound or an unverifiable mark"
+        );
+        assert!(
+            after.bad_inputs.is_empty(),
+            "no bad-input attempt is remembered across a reset"
+        );
+        assert_eq!(
+            after.candidates, before.candidates,
+            "a candidate is a rule, not progress: every one survives the reset exactly"
+        );
+        assert_eq!(after.schema_version, before.schema_version);
+        assert_eq!(after.scope, before.scope);
+        assert_eq!(after.file_revision, reset);
+        let stored_after = document(&root, SCOPE).await;
+        assert_eq!(
+            stored_after["excluded_overlong"],
+            json!([]),
+            "the exclusion accounting is progress and is discarded with the cursors"
+        );
+        assert_ne!(
+            bytes(&root, SCOPE).await,
+            bytes_before,
+            "the reset did write once, so the repeated call below is a real no-op"
+        );
+
+        // Repeating the reset is the already-satisfied answer: nothing to discard, nothing written.
+        let cleared = bytes(&root, SCOPE).await;
+        assert_eq!(
+            already_reset(
+                store
+                    .reset_learning_progress(SCOPE, &expectation(Some(reset)))
+                    .await
+                    .unwrap()
+            ),
+            Some(reset)
+        );
+        assert_eq!(bytes(&root, SCOPE).await, cleared);
+        assert_eq!(
+            sidecar_store(&root)
+                .read(SCOPE)
+                .await
+                .unwrap()
+                .unwrap()
+                .candidates,
+            before.candidates,
+            "the candidate also survives a reopen after two resets"
+        );
+    }
+
+    /// Blocks a reset that reaches beyond its own scope: another scope's document, its cursors and
+    /// its candidates are not this scope's progress.
+    #[tokio::test]
+    async fn a_progress_reset_leaves_another_scope_untouched() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("rules-sidecar");
+        let store = sidecar_store(&root);
+        for scope in [SCOPE, OTHER_SCOPE] {
+            let item = identity(SESSION, 4, 'e');
+            let revision = applied(
+                store
+                    .freeze_upper_bound(scope, &expectation(None), &first_bound())
+                    .await
+                    .unwrap(),
+            );
+            applied(
+                store
+                    .accept_batch(
+                        scope,
+                        &expectation(Some(revision)),
+                        &acceptance(
+                            SESSION,
+                            None,
+                            point(5, 'b'),
+                            vec![item.clone()],
+                            vec![candidate(
+                                "candidate-1",
+                                "run the focused test first",
+                                &[item],
+                            )],
+                            Vec::new(),
+                        ),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let other_before = store.read(OTHER_SCOPE).await.unwrap().unwrap();
+        let other_bytes = bytes(&root, OTHER_SCOPE).await;
+        let revision = store.read(SCOPE).await.unwrap().unwrap().file_revision;
+
+        reset_revision(
+            store
+                .reset_learning_progress(SCOPE, &expectation(Some(revision)))
+                .await
+                .unwrap(),
+        );
+
+        assert!(store.read(SCOPE).await.unwrap().unwrap().sessions.is_empty());
+        assert_eq!(
+            store.read(OTHER_SCOPE).await.unwrap().unwrap(),
+            other_before,
+            "another scope keeps its cursors, its accounting and its candidates"
+        );
+        assert_eq!(
+            bytes(&root, OTHER_SCOPE).await,
+            other_bytes,
+            "another scope's document is byte-identical after the reset"
+        );
+    }
+
+    /// Blocks a reset creating a document, a directory or a lock file for a scope it does not have
+    /// to touch: a reset is not a way to materialise a scope.
+    #[tokio::test]
+    async fn a_progress_reset_of_an_absent_scope_creates_nothing() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("missing-sidecar");
+        let store = sidecar_store(&root);
+
+        assert_eq!(
+            already_reset(
+                store
+                    .reset_learning_progress(SCOPE, &expectation(None))
+                    .await
+                    .unwrap()
+            ),
+            None,
+            "a scope with no document reports that there was nothing to reset"
+        );
+        assert!(!root.exists(), "a reset must not create the sidecar root");
+        assert!(!record_path(&root, SCOPE).exists());
+        assert_eq!(store.read(SCOPE).await.unwrap(), None);
+    }
+
+    /// Blocks a reset that repairs, truncates or replaces a document it cannot verify, which would
+    /// turn a fail-closed read into a silent loss of the learning record.
+    #[tokio::test]
+    async fn a_progress_reset_refuses_a_document_it_cannot_verify() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("rules-sidecar");
+        let store = sidecar_store(&root);
+
+        let revision = applied(
+            store
+                .freeze_upper_bound(SCOPE, &expectation(None), &first_bound())
+                .await
+                .unwrap(),
+        );
+        let revision = applied(
+            store
+                .mark_unverifiable(
+                    SCOPE,
+                    &expectation(Some(revision)),
+                    SECOND_SESSION,
+                    RulesUnverifiableReason::SettledTurnMissing,
+                )
+                .await
+                .unwrap(),
+        );
+
+        // Control: the same call on the intact document does reset, so the refusals below are not
+        // passing because the write path was unreachable.
+        let control = reset_revision(
+            store
+                .reset_learning_progress(SCOPE, &expectation(Some(revision)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(control, revision + 1);
+        assert!(store.read(SCOPE).await.unwrap().unwrap().sessions.is_empty());
+
+        // A tampered checkpoint is refused and left exactly as it was.
+        let mut tampered = document(&root, SCOPE).await;
+        tampered["checkpoint_digest"] = json!(digest('9'));
+        write_document(&root, SCOPE, &tampered).await;
+        let tampered_bytes = bytes(&root, SCOPE).await;
+        assert_eq!(
+            reset_refusal(
+                store
+                    .reset_learning_progress(SCOPE, &expectation(Some(control)))
+                    .await
+                    .unwrap()
+            ),
+            RulesSidecarRefusal::CheckpointMismatch
+        );
+        assert_eq!(bytes(&root, SCOPE).await, tampered_bytes);
+
+        // Unparseable bytes are refused the same way.
+        let corrupt_path = record_path(&root, "scope-corrupt");
+        tokio::fs::write(&corrupt_path, b"{ not json").await.unwrap();
+        let corrupt = tokio::fs::read(&corrupt_path).await.unwrap();
+        assert_eq!(
+            reset_refusal(
+                store
+                    .reset_learning_progress("scope-corrupt", &expectation(Some(0)))
+                    .await
+                    .unwrap()
+            ),
+            RulesSidecarRefusal::CorruptRecord
+        );
+        assert_eq!(tokio::fs::read(&corrupt_path).await.unwrap(), corrupt);
     }
 
     /// Blocks the regression where an absent record reads as an empty document, so a caller would
@@ -3629,5 +4167,284 @@ mod tests {
             "a newer document is never read as this one"
         );
         assert_eq!(bytes(&root, "scope-newer").await, newer_bytes);
+    }
+
+    fn released(outcome: RulesReleaseOutcome) -> u64 {
+        match outcome {
+            RulesReleaseOutcome::Released { revision } => revision,
+            other => panic!("expected a released outcome, observed {other:?}"),
+        }
+    }
+
+    fn not_frozen(outcome: RulesReleaseOutcome) -> Option<u64> {
+        match outcome {
+            RulesReleaseOutcome::NotFrozen { revision } => revision,
+            other => panic!("expected a not-frozen outcome, observed {other:?}"),
+        }
+    }
+
+    fn release_refusal(outcome: RulesReleaseOutcome) -> RulesSidecarRefusal {
+        match outcome {
+            RulesReleaseOutcome::Rejected(refusal) => refusal,
+            other => panic!("expected a rejection, observed {other:?}"),
+        }
+    }
+
+    /// Blocks the regression where the bound a failed batch froze can never be given up: the
+    /// release clears exactly that scope's frozen cursor, so the same Session can freeze a
+    /// different bound afterwards, while its settled position, its candidates, its bad-input trace
+    /// and its unverifiable marks stay exactly as they were.
+    #[tokio::test]
+    async fn a_release_clears_the_frozen_cursor_and_keeps_every_other_fact() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("rules-sidecar");
+        let store = sidecar_store(&root);
+        let revision = applied(
+            store
+                .freeze_upper_bound(SCOPE, &expectation(None), &turn_zero_bound())
+                .await
+                .unwrap(),
+        );
+        let revision = applied(
+            store
+                .accept_batch(
+                    SCOPE,
+                    &expectation(Some(revision)),
+                    &acceptance(
+                        SESSION,
+                        None,
+                        point(0, 'a'),
+                        vec![identity(SESSION, 0, 'a')],
+                        vec![candidate(
+                            "cand-1",
+                            "run the focused test",
+                            &[identity(SESSION, 0, 'a')],
+                        )],
+                        Vec::new(),
+                    ),
+                )
+                .await
+                .unwrap(),
+        );
+        let revision = applied(
+            store
+                .mark_unverifiable(
+                    SCOPE,
+                    &expectation(Some(revision)),
+                    SECOND_SESSION,
+                    RulesUnverifiableReason::SettledTurnMissing,
+                )
+                .await
+                .unwrap(),
+        );
+        let revision = applied(
+            store
+                .record_bad_input(
+                    SCOPE,
+                    &expectation(Some(revision)),
+                    SESSION,
+                    &identity(SESSION, 1, 'b'),
+                    "source_unreadable",
+                )
+                .await
+                .unwrap(),
+        );
+        let revision = applied(
+            store
+                .freeze_upper_bound(
+                    SCOPE,
+                    &expectation(Some(revision)),
+                    &frozen(SESSION, Some(point(0, 'a')), point(5, 'b')),
+                )
+                .await
+                .unwrap(),
+        );
+
+        let before = store.read(SCOPE).await.unwrap().unwrap();
+        assert_eq!(before.sessions[SESSION].frozen, Some(point(5, 'b')));
+
+        let released_revision = released(
+            store
+                .release_upper_bound(SCOPE, &expectation(Some(revision)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(released_revision, revision + 1, "a release is one revision");
+
+        let after = store.read(SCOPE).await.unwrap().unwrap();
+        assert_eq!(after.file_revision, released_revision);
+        assert_eq!(after.sessions[SESSION].frozen, None, "the frozen bound is gone");
+        assert_eq!(
+            after.sessions[SESSION].settled,
+            Some(point(0, 'a')),
+            "the settled position is progress an accepted batch earned, not a bound to give up"
+        );
+        assert_eq!(after.sessions, {
+            let mut expected = before.sessions.clone();
+            expected
+                .get_mut(SESSION)
+                .expect("the Session is stored")
+                .frozen = None;
+            expected
+        });
+        assert_eq!(after.candidates, before.candidates, "candidates are rules, not progress");
+        assert_eq!(after.bad_inputs, before.bad_inputs, "the attempt trace survives");
+        assert_eq!(
+            after.sessions[SECOND_SESSION].unverifiable,
+            Some(RulesUnverifiableReason::SettledTurnMissing),
+            "a durable stop reason is not a frozen bound"
+        );
+
+        // The Session can freeze a different bound afterwards, which is the whole point of giving
+        // the old one up instead of leaving it pinned.
+        let narrowed = frozen(SESSION, Some(point(0, 'a')), point(2, 'c'));
+        let revision = applied(
+            store
+                .freeze_upper_bound(SCOPE, &expectation(Some(released_revision)), &narrowed)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(revision, released_revision + 1);
+        assert_eq!(
+            store.read(SCOPE).await.unwrap().unwrap().sessions[SESSION].frozen,
+            Some(point(2, 'c'))
+        );
+    }
+
+    /// Blocks a release that writes when there is nothing to give up, and one that creates a
+    /// document, a directory or a lock file for a scope it never touched.
+    #[tokio::test]
+    async fn releasing_a_settled_or_absent_scope_writes_nothing() {
+        let fixture = tempfile::tempdir().unwrap();
+        let missing = fixture.path().join("missing-sidecar");
+        let store = sidecar_store(&missing);
+        assert_eq!(
+            not_frozen(
+                store
+                    .release_upper_bound(SCOPE, &expectation(None))
+                    .await
+                    .unwrap()
+            ),
+            None,
+            "a scope with no document reports that nothing is frozen"
+        );
+        assert!(!missing.exists(), "a release must not create the sidecar root");
+        let path = record_path(&missing, SCOPE);
+        assert!(!path.exists(), "a release must not create a document");
+
+        let root = fixture.path().join("rules-sidecar");
+        let store = sidecar_store(&root);
+        let revision = applied(
+            store
+                .freeze_upper_bound(SCOPE, &expectation(None), &first_bound())
+                .await
+                .unwrap(),
+        );
+        applied(
+            store
+                .accept_batch(
+                    SCOPE,
+                    &expectation(Some(revision)),
+                    &acceptance(SESSION, None, point(5, 'b'), Vec::new(), Vec::new(), Vec::new()),
+                )
+                .await
+                .unwrap(),
+        );
+        let settled_only = bytes(&root, SCOPE).await;
+        assert_eq!(
+            not_frozen(
+                store
+                    .release_upper_bound(SCOPE, &expectation(Some(revision + 1)))
+                    .await
+                    .unwrap()
+            ),
+            Some(revision + 1),
+            "a settled-only document has no bound to give up"
+        );
+        assert_eq!(
+            bytes(&root, SCOPE).await,
+            settled_only,
+            "nothing to release is not a write"
+        );
+
+        // A stale expectation is answered without touching the file either.
+        let conflict = store
+            .release_upper_bound(SCOPE, &expectation(Some(0)))
+            .await
+            .unwrap();
+        assert_eq!(
+            conflict,
+            RulesReleaseOutcome::Conflict {
+                observed_revision: Some(revision + 1)
+            }
+        );
+        assert_eq!(bytes(&root, SCOPE).await, settled_only);
+    }
+
+    /// Blocks a release that repairs, truncates or replaces a document it cannot verify, which
+    /// would turn a fail-closed read into a silent loss of the learning record.
+    #[tokio::test]
+    async fn a_release_refuses_a_document_it_cannot_verify() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("rules-sidecar");
+        let store = sidecar_store(&root);
+        let revision = applied(
+            store
+                .freeze_upper_bound(SCOPE, &expectation(None), &first_bound())
+                .await
+                .unwrap(),
+        );
+
+        // Control: the intact document does release, so the refusals below are not passing because
+        // the release path was unreachable.
+        let control = released(
+            store
+                .release_upper_bound(SCOPE, &expectation(Some(revision)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(control, revision + 1);
+        assert_eq!(store.read(SCOPE).await.unwrap().unwrap().sessions[SESSION].frozen, None);
+
+        // Frozen again, then a tampered checkpoint: the bound is not given up and the bytes stay.
+        let revision = applied(
+            store
+                .freeze_upper_bound(
+                    SCOPE,
+                    &expectation(Some(control)),
+                    &frozen(SESSION, None, point(9, 'd')),
+                )
+                .await
+                .unwrap(),
+        );
+        let mut tampered = document(&root, SCOPE).await;
+        tampered["checkpoint_digest"] = json!(digest('9'));
+        write_document(&root, SCOPE, &tampered).await;
+        let tampered_bytes = bytes(&root, SCOPE).await;
+        assert_eq!(
+            release_refusal(
+                store
+                    .release_upper_bound(SCOPE, &expectation(Some(revision)))
+                    .await
+                    .unwrap()
+            ),
+            RulesSidecarRefusal::CheckpointMismatch
+        );
+        assert_eq!(bytes(&root, SCOPE).await, tampered_bytes);
+
+        // Unparseable bytes are refused the same way.
+        let corrupt_path = record_path(&root, "scope-corrupt");
+        tokio::fs::write(&corrupt_path, b"{ not json").await.unwrap();
+        let corrupt = tokio::fs::read(&corrupt_path).await.unwrap();
+        assert_eq!(
+            release_refusal(
+                store
+                    .release_upper_bound("scope-corrupt", &expectation(Some(0)))
+                    .await
+                    .unwrap()
+            ),
+            RulesSidecarRefusal::CorruptRecord
+        );
+        assert_eq!(tokio::fs::read(&corrupt_path).await.unwrap(), corrupt);
     }
 }

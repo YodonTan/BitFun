@@ -1389,6 +1389,100 @@ pub async fn read_scan_state(
     Ok(document.scans.get(session_id).copied())
 }
 
+/// Discards the learning progress of one scope: every Session's scan cursors and the settled-input
+/// accounting, and nothing else.
+///
+/// The answers are not progress. They stay exactly as stored - the same records, the same
+/// submission sequences, the same workspace binding - and the monotonic `next_submission_seq` is
+/// kept, so a later record still receives the next value and no sequence is ever reused. Only the
+/// cursor state is cleared, so the next scan of every Session starts at its first stored answer
+/// again.
+///
+/// This is the only removal this store has: it never deletes a document, an answer or a sequence,
+/// it never runs on its own, and a caller decides when a rescan is wanted. The write is the same
+/// single strict atomic replacement under the cross-process lock as every other mutation, with the
+/// revision advanced by one and the checkpoint recomputed over the whole document.
+///
+/// A scope whose progress is already clear answers [`AnswersOutcome::Replayed`] and writes nothing.
+/// A scope with no document answers the same way with revision `0`: nothing is stored there and a
+/// reset never creates a file, a directory or a lock. A document bound to another workspace, of
+/// another schema version, with a field this build does not know, with a mismatched checkpoint or
+/// with unparseable bytes is refused exactly as on every other call, and is never rewritten.
+pub async fn reset_scan_progress(
+    root: &Path,
+    scope: &str,
+    expected_workspace_id: &str,
+) -> Result<AnswersOutcome, AnswersError> {
+    let path = answer_path(root, scope)?;
+    // Nothing stored means nothing to discard, so the answer is settled before the lock: a reset of
+    // an unused scope creates neither the directory, the document nor the lock file.
+    if load(&path, scope, expected_workspace_id).await?.is_none() {
+        return Ok(AnswersOutcome::Replayed { revision: 0 });
+    }
+    let _lock = JsonFileStore.acquire_cross_process_lock(&path).await?;
+    let Some(mut document) = load(&path, scope, expected_workspace_id).await? else {
+        return Ok(AnswersOutcome::Replayed { revision: 0 });
+    };
+    if document.scans.is_empty() && document.settled_inputs.is_empty() {
+        return Ok(AnswersOutcome::Replayed {
+            revision: document.file_revision,
+        });
+    }
+    document.scans.clear();
+    document.settled_inputs.clear();
+    let revision = write_document(&path, &mut document).await?;
+    Ok(AnswersOutcome::Applied { revision })
+}
+
+/// Releases the frozen upper bound of one Session, so a shard that produced no result cannot pin
+/// it.
+///
+/// Only the frozen pair - `frozen_seq` and the `frozen_max_total_bytes` it was read under - is
+/// cleared. Everything else stays exactly as stored: the settled position, the settled-input
+/// accounting, every answer with its submission sequence, the monotonic `next_submission_seq` and
+/// the document's own identity. A bound an earlier pass froze is a claim on an interval, not
+/// progress, so giving it up loses nothing: the next read starts from the settled position again
+/// and the next freeze may cover a different span.
+///
+/// A Session with no frozen bound answers [`AnswersOutcome::Replayed`] and writes nothing, which is
+/// what makes a repeated release idempotent. A scope with no document answers the same way with
+/// revision `0`: a release never creates a file, a directory or a lock. A document bound to another
+/// workspace, of another schema version, with a field this build does not know, with a mismatched
+/// checkpoint, with an inconsistent frozen pair or with unparseable bytes is refused exactly as on
+/// every other call, and is never rewritten.
+pub async fn release_answer_upper(
+    root: &Path,
+    scope: &str,
+    expected_workspace_id: &str,
+    session_id: &str,
+) -> Result<AnswersOutcome, AnswersError> {
+    let path = answer_path(root, scope)?;
+    // Nothing stored means nothing to give up, so the answer is settled before the lock: a release
+    // of an unused scope creates neither the directory, the document nor the lock file.
+    if load(&path, scope, expected_workspace_id).await?.is_none() {
+        return Ok(AnswersOutcome::Replayed { revision: 0 });
+    }
+    let _lock = JsonFileStore.acquire_cross_process_lock(&path).await?;
+    let Some(mut document) = load(&path, scope, expected_workspace_id).await? else {
+        return Ok(AnswersOutcome::Replayed { revision: 0 });
+    };
+    let Some(cursors) = document.scans.get(session_id).copied() else {
+        return Ok(AnswersOutcome::Replayed {
+            revision: document.file_revision,
+        });
+    };
+    if cursors.frozen_seq.is_none() {
+        return Ok(AnswersOutcome::Replayed {
+            revision: document.file_revision,
+        });
+    }
+    let scan = document.scans.entry(session_id.to_string()).or_default();
+    scan.frozen_seq = None;
+    scan.frozen_max_total_bytes = None;
+    let revision = write_document(&path, &mut document).await?;
+    Ok(AnswersOutcome::Applied { revision })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3452,6 +3546,10 @@ mod tests {
 
     /// Blocks an answer-retention policy creeping in: no clear, delete, purge, expiry or
     /// garbage-collection path may exist, because switching the feature off is not an input here.
+    ///
+    /// The one reset this store has is a learning-progress reset - it clears the scan cursors and
+    /// the settled-input accounting of a scope and keeps every stored answer, which is why the
+    /// closed public surface below names it explicitly instead of allowing a general clear.
     #[test]
     fn the_answer_store_has_no_clear_or_ttl_path() {
         let source = include_str!("workspace_intelligence_rules_answers.rs");
@@ -3499,8 +3597,22 @@ mod tests {
                 "read_answer_shard".to_string(),
                 "read_scan_state".to_string(),
                 "record_answer".to_string(),
+                "release_answer_upper".to_string(),
+                "reset_scan_progress".to_string(),
             ]),
-            "the store exposes no clear, delete, reset, purge or expiry path"
+            "the store exposes one progress-only reset, one bound-only release and no clear, \
+             delete, purge or expiry path"
+        );
+        // The only reset in the module is the progress one: an answer-dropping reset would need a
+        // name of its own, and no such name exists.
+        let reset_functions: BTreeSet<&String> = public_functions
+            .iter()
+            .filter(|name| name.contains("reset") || name.contains("restart"))
+            .collect();
+        assert_eq!(
+            reset_functions,
+            BTreeSet::from([&"reset_scan_progress".to_string()]),
+            "no other reset exists, so answers cannot be discarded through one"
         );
     }
 
@@ -3708,10 +3820,407 @@ mod tests {
         );
     }
 
+    async fn reset(root: &Path, workspace: &str) -> AnswersOutcome {
+        reset_scan_progress(root, SCOPE, workspace)
+            .await
+            .expect("reset scan progress")
+    }
+
+    async fn reset_error_code(root: &Path, workspace: &str) -> &'static str {
+        reset_scan_progress(root, SCOPE, workspace)
+            .await
+            .expect_err("the reset must be refused")
+            .code()
+    }
+
+    /// Blocks the regression where discarding learning progress also drops the human's own answers,
+    /// renumbers them, or leaves one Session's cursors behind because another one was cleared.
+    #[tokio::test]
+    async fn a_progress_reset_clears_cursors_and_keeps_every_answer() {
+        let root = temp_root();
+        for (answer_id, value) in [("answer-1", "one"), ("answer-2", "two")] {
+            record_answer(root.path(), SCOPE, WORKSPACE, &answer(answer_id, value))
+                .await
+                .unwrap();
+        }
+        // A second Session settles its own interval, so the reset has two cursor structures and two
+        // settled-input accountings to discard.
+        record_answer(
+            root.path(),
+            SCOPE,
+            WORKSPACE,
+            &answer_in(WORKSPACE, SESSION_2, "answer-3", "three"),
+        )
+        .await
+        .unwrap();
+        let page = shard(root.path(), None).await;
+        frozen(root.path(), None, &page).await;
+        applied(accept(root.path(), &page, &["answer-1", "answer-2"], &[]).await);
+        let second = read_answer_shard(root.path(), SCOPE, WORKSPACE, SESSION_2, None, 10, BYTES)
+            .await
+            .unwrap();
+        applied(
+            freeze_answer_upper(root.path(), SCOPE, WORKSPACE, SESSION_2, None, &second)
+                .await
+                .unwrap(),
+        );
+        applied(
+            accept_answer_batch(
+                root.path(),
+                SCOPE,
+                WORKSPACE,
+                SESSION_2,
+                &second,
+                &strings(&["answer-3"]),
+                &[],
+            )
+            .await
+            .unwrap(),
+        );
+
+        let stored_before = document(root.path(), SCOPE).await;
+        let answers_before = stored_before["answers"].clone();
+        assert_eq!(stored_before["scans"].as_object().unwrap().len(), 2);
+        assert_eq!(stored_before["settled_inputs"].as_object().unwrap().len(), 2);
+        let revision_before = stored_before["file_revision"].as_u64().unwrap();
+
+        let reset_revision = applied(reset(root.path(), WORKSPACE).await);
+        assert_eq!(reset_revision, revision_before + 1, "the reset advances the revision");
+
+        let stored_after = document(root.path(), SCOPE).await;
+        assert_eq!(
+            stored_after["answers"], answers_before,
+            "every answer, its submission sequence and its record content survive byte for byte"
+        );
+        assert_eq!(
+            stored_after["next_submission_seq"], stored_before["next_submission_seq"],
+            "the monotonic submission sequence is kept, so no sequence is ever reused"
+        );
+        assert_eq!(
+            stored_after["workspace_id"], stored_before["workspace_id"],
+            "the workspace binding is part of the document identity, not of progress"
+        );
+        assert_eq!(stored_after["scans"], json!({}), "no Session keeps a cursor");
+        assert_eq!(
+            stored_after["settled_inputs"],
+            json!({}),
+            "no Session keeps its settled input accounting"
+        );
+        assert_eq!(scan(root.path()).await, None);
+        assert_eq!(
+            read_answer_shard(root.path(), SCOPE, WORKSPACE, SESSION_2, None, 10, BYTES)
+                .await
+                .unwrap()
+                .answers
+                .len(),
+            1,
+            "the second Session starts at its stored answer again too"
+        );
+        assert_eq!(
+            seqs(&shard(root.path(), None).await),
+            vec![1, 2],
+            "the scan starts at the first stored answer again"
+        );
+
+        // Nothing is left to discard: the repeated reset is the already-satisfied answer and writes
+        // nothing at all.
+        let cleared = bytes(&scoped_path(root.path(), SCOPE)).await;
+        assert_eq!(replayed(reset(root.path(), WORKSPACE).await), reset_revision);
+        assert_eq!(bytes(&scoped_path(root.path(), SCOPE)).await, cleared);
+
+        // The submission sequence kept counting across the reset.
+        assert_eq!(
+            recorded(
+                record_answer(root.path(), SCOPE, WORKSPACE, &answer("answer-4", "four"))
+                    .await
+                    .unwrap()
+            ),
+            (4, true),
+            "an answer recorded after a reset gets the next sequence, never a reused one"
+        );
+    }
+
+    /// Blocks a reset that writes when it is refused, and blocks it from being reachable for a
+    /// workspace the document does not belong to or for a document this build cannot understand.
+    #[tokio::test]
+    async fn a_progress_reset_refuses_a_foreign_workspace_and_a_broken_document() {
+        let root = temp_root();
+        record_answer(root.path(), SCOPE, WORKSPACE, &answer("answer-1", "one"))
+            .await
+            .unwrap();
+        record_answer(root.path(), SCOPE, WORKSPACE, &answer("answer-2", "two"))
+            .await
+            .unwrap();
+        let page = shard(root.path(), None).await;
+        frozen(root.path(), None, &page).await;
+        applied(accept(root.path(), &page, &["answer-1", "answer-2"], &[]).await);
+        let revision_before = document(root.path(), SCOPE).await["file_revision"]
+            .as_u64()
+            .unwrap();
+
+        // Control: the same call on the bound workspace does write, so a no-write assertion below
+        // cannot pass because the write path was never reached.
+        let control = applied(reset(root.path(), WORKSPACE).await);
+        assert_eq!(control, revision_before + 1);
+        assert_eq!(scan(root.path()).await, None);
+
+        // Progress again, then a foreign expected workspace: the document is bound to its
+        // workspace, so the call is refused and the progress is still there afterwards.
+        let page = shard(root.path(), None).await;
+        frozen(root.path(), None, &page).await;
+        applied(accept(root.path(), &page, &["answer-1", "answer-2"], &[]).await);
+        let settled = scan(root.path()).await;
+        let progress = bytes(&scoped_path(root.path(), SCOPE)).await;
+        assert_eq!(
+            reset_error_code(root.path(), "workspace-b").await,
+            "document_workspace_mismatch"
+        );
+        assert_eq!(
+            bytes(&scoped_path(root.path(), SCOPE)).await,
+            progress,
+            "a refused reset writes nothing"
+        );
+        assert_eq!(
+            scan(root.path()).await,
+            settled,
+            "a refused reset discards nothing"
+        );
+
+        // A document whose checkpoint does not match its contents is refused, never repaired.
+        let mut tampered = document(root.path(), SCOPE).await;
+        tampered["checkpoint_digest"] = json!("9".repeat(64));
+        write_document(root.path(), SCOPE, &tampered).await;
+        let tampered_bytes = bytes(&scoped_path(root.path(), SCOPE)).await;
+        assert_eq!(
+            reset_error_code(root.path(), WORKSPACE).await,
+            "checkpoint_mismatch"
+        );
+        assert_eq!(
+            bytes(&scoped_path(root.path(), SCOPE)).await,
+            tampered_bytes
+        );
+        assert_eq!(
+            document(root.path(), SCOPE).await["checkpoint_digest"],
+            json!("9".repeat(64)),
+            "a reset never repairs a document it cannot verify"
+        );
+
+        // A document of another schema version is refused as well.
+        let mut newer = document(root.path(), SCOPE).await;
+        newer["schema_version"] = json!(ANSWERS_SCHEMA_VERSION + 1);
+        write_document(root.path(), SCOPE, &newer).await;
+        let newer_bytes = bytes(&scoped_path(root.path(), SCOPE)).await;
+        assert_eq!(
+            reset_error_code(root.path(), WORKSPACE).await,
+            "schema_unsupported"
+        );
+        assert_eq!(bytes(&scoped_path(root.path(), SCOPE)).await, newer_bytes);
+    }
+
+    /// Blocks a reset creating the store directory, a document or a lock file for a scope it does
+    /// not have to touch.
+    #[tokio::test]
+    async fn a_progress_reset_of_an_unused_scope_creates_nothing() {
+        let root = temp_root();
+        let missing = root.path().join("never-written");
+        assert_eq!(replayed(reset(&missing, WORKSPACE).await), 0);
+        assert!(!missing.exists(), "a reset must not create the store root");
+        let path = answer_path(&missing, SCOPE).unwrap();
+        assert!(!path.exists(), "a reset must not create a document");
+        assert!(
+            !path.parent().unwrap().exists(),
+            "a reset must not create the store directory"
+        );
+    }
+
     async fn shard_error_code(root: &Path) -> &'static str {
         read_answer_shard(root, SCOPE, WORKSPACE, SESSION, None, 10, BYTES)
             .await
             .expect_err("the document must be refused")
             .code()
+    }
+
+    async fn release(root: &Path, session_id: &str) -> AnswersOutcome {
+        release_answer_upper(root, SCOPE, WORKSPACE, session_id)
+            .await
+            .expect("release the frozen bound")
+    }
+
+    async fn release_error_code(root: &Path, workspace: &str) -> &'static str {
+        release_answer_upper(root, SCOPE, workspace, SESSION)
+            .await
+            .expect_err("the release must be refused")
+            .code()
+    }
+
+    /// Blocks the regression where a bound a failed batch froze can never be given up: the release
+    /// returns the Session to its settled position, so the next read - and the next freeze - works
+    /// on a different interval instead of being pinned to the bound the failure left behind.
+    #[tokio::test]
+    async fn a_released_bound_returns_the_session_to_its_settled_position() {
+        let root = temp_root();
+        let stored = [("answer-1", "one"), ("answer-2", "two"), ("answer-3", "three")];
+        for (answer_id, value) in stored {
+            record_answer(root.path(), SCOPE, WORKSPACE, &answer(answer_id, value))
+                .await
+                .unwrap();
+        }
+        let first = bounded(root.path(), None, 1).await;
+        frozen(root.path(), None, &first).await;
+
+        // A frozen bound caps the read, so the only way past it is the release.
+        assert_eq!(seqs(&bounded(root.path(), None, 10).await), vec![1]);
+        let revision = document(root.path(), SCOPE).await["file_revision"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(applied(release(root.path(), SESSION).await), revision + 1);
+        assert_eq!(
+            scan(root.path()).await,
+            Some(cursors(None, None, None)),
+            "the release clears the frozen pair and leaves the settled side as it was"
+        );
+        assert_eq!(
+            seqs(&bounded(root.path(), None, 10).await),
+            vec![1, 2, 3],
+            "the next read starts from the settled position again"
+        );
+
+        // A different bound can be frozen afterwards: nothing of the released one restricts it.
+        let wider = bounded(root.path(), None, 2).await;
+        assert_eq!(seqs(&wider), vec![1, 2]);
+        frozen(root.path(), None, &wider).await;
+        assert_eq!(
+            scan(root.path()).await.map(|cursors| cursors.frozen_seq),
+            Some(Some(2))
+        );
+    }
+
+    /// Blocks a release that moves the settled position, rewrites an answer, reuses a submission
+    /// sequence, or writes when there is nothing to release.
+    #[tokio::test]
+    async fn a_release_keeps_settled_answers_and_writes_only_when_a_bound_is_frozen() {
+        let root = temp_root();
+        let stored = [("answer-1", "one"), ("answer-2", "two"), ("answer-3", "three")];
+        for (answer_id, value) in stored {
+            record_answer(root.path(), SCOPE, WORKSPACE, &answer(answer_id, value))
+                .await
+                .unwrap();
+        }
+        let settled_page = bounded(root.path(), None, 2).await;
+        frozen(root.path(), None, &settled_page).await;
+        applied(accept(root.path(), &settled_page, &["answer-1", "answer-2"], &[]).await);
+        let pending = bounded(root.path(), None, 10).await;
+        assert_eq!(seqs(&pending), vec![3]);
+        frozen(root.path(), Some(2), &pending).await;
+
+        let stored_before = document(root.path(), SCOPE).await;
+        let revision = stored_before["file_revision"].as_u64().unwrap();
+        let released = applied(release(root.path(), SESSION).await);
+        assert_eq!(released, revision + 1);
+
+        let stored_after = document(root.path(), SCOPE).await;
+        assert_eq!(
+            stored_after["answers"], stored_before["answers"],
+            "every answer keeps its record and its submission sequence"
+        );
+        assert_eq!(
+            stored_after["next_submission_seq"], stored_before["next_submission_seq"],
+            "the monotonic submission sequence is never rewound"
+        );
+        assert_eq!(
+            stored_after["settled_inputs"], stored_before["settled_inputs"],
+            "the settled accounting of an accepted interval is not progress a release may discard"
+        );
+        let cursors = scan(root.path()).await.expect("the Session keeps its cursors");
+        assert_eq!(cursors.settled_seq, Some(2), "the settled position stays");
+        assert_eq!(cursors.settled_from_seq, Some(1));
+        assert_eq!(cursors.frozen_seq, None);
+        assert_eq!(cursors.frozen_max_total_bytes, None);
+
+        // Nothing is frozen now: the release is the already-satisfied answer and writes nothing.
+        let cleared = bytes(&scoped_path(root.path(), SCOPE)).await;
+        assert_eq!(replayed(release(root.path(), SESSION).await), released);
+        assert_eq!(bytes(&scoped_path(root.path(), SCOPE)).await, cleared);
+
+        // A Session this document never scanned has nothing to release either, and a document that
+        // does not exist is not created by asking.
+        assert_eq!(replayed(release(root.path(), SESSION_2).await), released);
+        let absent = root.path().join("never-written");
+        assert_eq!(replayed(release(&absent, SESSION).await), 0);
+        assert!(!absent.exists(), "a release must not create the store root");
+
+        // The sequence kept counting, so no stored answer lost its identity.
+        assert_eq!(
+            recorded(
+                record_answer(root.path(), SCOPE, WORKSPACE, &answer("answer-4", "four"))
+                    .await
+                    .unwrap()
+            ),
+            (4, true)
+        );
+    }
+
+    /// Blocks a release that rewrites, repairs or reinterprets a document it cannot verify, and one
+    /// that forgets the workspace binding on a call that only gives up a bound.
+    #[tokio::test]
+    async fn a_release_refuses_a_foreign_workspace_and_a_document_it_cannot_verify() {
+        let root = temp_root();
+        record_answer(root.path(), SCOPE, WORKSPACE, &answer("answer-1", "one"))
+            .await
+            .unwrap();
+        let page = bounded(root.path(), None, 10).await;
+        frozen(root.path(), None, &page).await;
+
+        // Control: the same call on the bound workspace does release, so a no-write assertion below
+        // cannot pass because the write path was never reached.
+        applied(release(root.path(), SESSION).await);
+        assert_eq!(scan(root.path()).await.map(|cursors| cursors.frozen_seq), Some(None));
+        let page = bounded(root.path(), None, 10).await;
+        frozen(root.path(), None, &page).await;
+        assert_eq!(
+            scan(root.path()).await.map(|cursors| cursors.frozen_seq),
+            Some(Some(1))
+        );
+
+        let frozen_bytes = bytes(&scoped_path(root.path(), SCOPE)).await;
+        assert_eq!(
+            release_error_code(root.path(), "workspace-b").await,
+            "document_workspace_mismatch"
+        );
+        assert_eq!(
+            bytes(&scoped_path(root.path(), SCOPE)).await,
+            frozen_bytes,
+            "a refused release writes nothing and gives up nothing"
+        );
+        assert_eq!(
+            scan(root.path()).await.map(|cursors| cursors.frozen_seq),
+            Some(Some(1)),
+            "the bound the release could not give up is still the stored one"
+        );
+
+        // A tampered checkpoint is refused, never repaired.
+        let mut tampered = document(root.path(), SCOPE).await;
+        tampered["checkpoint_digest"] = json!("9".repeat(64));
+        write_document(root.path(), SCOPE, &tampered).await;
+        let tampered_bytes = bytes(&scoped_path(root.path(), SCOPE)).await;
+        assert_eq!(
+            release_error_code(root.path(), WORKSPACE).await,
+            "checkpoint_mismatch"
+        );
+        assert_eq!(
+            bytes(&scoped_path(root.path(), SCOPE)).await,
+            tampered_bytes
+        );
+
+        // A future schema version is refused before any body is parsed, and left untouched.
+        let mut newer = tampered.clone();
+        newer["schema_version"] = json!(ANSWERS_SCHEMA_VERSION + 1);
+        write_document(root.path(), SCOPE, &newer).await;
+        let newer_bytes = bytes(&scoped_path(root.path(), SCOPE)).await;
+        assert_eq!(
+            release_error_code(root.path(), WORKSPACE).await,
+            "schema_unsupported"
+        );
+        assert_eq!(bytes(&scoped_path(root.path(), SCOPE)).await, newer_bytes);
     }
 }

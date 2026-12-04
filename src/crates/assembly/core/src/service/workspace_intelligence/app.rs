@@ -66,6 +66,8 @@ use super::host::{
     InitialEnableRefusal, ScopeDisableOutcome, WorkspaceIntelligenceHostScopeReport,
 };
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+use super::host::WorkspaceIntelligenceHostUnsupportedScope;
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 use super::host::EntryRefusal;
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 use super::legacy_preview::{
@@ -452,6 +454,43 @@ pub struct DisableReport {
     pub changed: bool,
 }
 
+/// What one store answered to a learning-progress rescan, as a surface renders it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RescanStoreReport {
+    /// `reset`, `already_reset`, `refused` or `not_attempted`.
+    pub state: String,
+    /// The store's own code: `reset`, `already_reset`, or the refusal it answered.
+    pub code: String,
+    /// The revision the store ended at, when it reported one that names a document.
+    pub revision: Option<u64>,
+}
+
+/// What one learning-progress rescan settled.
+///
+/// It is codes and revisions only: no path, no scope string, no stored answer, no rule text, no
+/// candidate id. A surface that could not render this could not report what a rescan did, and one
+/// that received more would be receiving content it must never hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RescanReport {
+    /// Overall code: `reset`, `already_reset`, `partial_reset(<store code>)`, or the refusal that
+    /// stopped the call before either store was touched (`scope_busy`, `scope_not_intelligent`, a
+    /// resolver code, `control_unavailable`).
+    pub code: String,
+    /// What the rules sidecar answered.
+    pub sidecar: RescanStoreReport,
+    /// What the answer store answered.
+    pub answers: RescanStoreReport,
+}
+
+/// The code a rescan answers for a workspace this host does not govern because it lives elsewhere.
+///
+/// The catalogue names the class `remote_scope`; a rescan reports it as
+/// `remote_workspace_unsupported`, because that is the fact a surface renders: this build cannot
+/// rescan a remote workspace, and it must never quietly rescan the local stores instead.
+pub const REMOTE_WORKSPACE_UNSUPPORTED_CODE: &str = "remote_workspace_unsupported";
+
 /// Why one app-facing call was refused.
 ///
 /// Every variant carries either nothing or one already-stable code, so a surface can
@@ -525,6 +564,520 @@ impl std::fmt::Display for AppRefusal {
 }
 
 impl std::error::Error for AppRefusal {}
+
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+impl RescanReport {
+    /// The surface rendering of one core rescan report.
+    ///
+    /// Every code is carried verbatim: this mapping classifies nothing and invents nothing, so
+    /// a surface that sees `partial_reset(checkpoint_mismatch)` or `scope_busy` is seeing the
+    /// code the store or the entry itself answered.
+    fn of(report: super::rescan::RescanReport) -> Self {
+        Self {
+            code: report.code,
+            sidecar: rescan_store_report(report.sidecar),
+            answers: rescan_store_report(report.answers),
+        }
+    }
+}
+
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+fn rescan_store_report(outcome: super::rescan::RescanStoreOutcome) -> RescanStoreReport {
+    RescanStoreReport {
+        state: outcome.state.code().to_owned(),
+        code: outcome.code,
+        revision: outcome.revision,
+    }
+}
+
+/// The facade's refusal for a workspace its own catalogue does not govern.
+///
+/// The remote class is renamed to [`REMOTE_WORKSPACE_UNSUPPORTED_CODE`], because "this build cannot
+/// rescan a remote workspace" is the fact a surface renders; every other refusal keeps the code its
+/// own decision already names.
+///
+/// It is the one mapping of that refusal: a rescan, an explicit scan, a candidate listing and a
+/// candidate decision all answer it, so a surface cannot see one entry fall back to local storage
+/// while another refuses.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+fn rescan_scope_refusal(refusal: &InitialEnableRefusal) -> AppRefusal {
+    match refusal {
+        InitialEnableRefusal::UnsupportedScope(
+            WorkspaceIntelligenceHostUnsupportedScope::RemoteScope,
+        ) => AppRefusal::Host(REMOTE_WORKSPACE_UNSUPPORTED_CODE.to_owned()),
+        other => app_refusal_of(other),
+    }
+}
+
+/// What one explicit rules scan did.
+///
+/// It is codes and counters only: no prompt text, no answer text, no rule text, no candidate id and
+/// no path. Every counter is the pass's own count carried verbatim, so a surface that shows
+/// "candidates: 0" next to `no_candidates` is showing what the pass decided, not a re-derivation of
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanReport {
+    /// Overall code: `generated`, `no_candidates`, `no_input`, `model_unresolvable`, `scope_busy`,
+    /// `scope_not_intelligent`, `invalid_reply`, `store_refused`, a generator code, a resolver code.
+    pub code: String,
+    /// The explicit model reference the pass ran under, when it got that far.
+    pub model_id: Option<String>,
+    /// Sessions the pass listed.
+    pub sessions_listed: usize,
+    /// Sessions the pass read.
+    pub sessions_scanned: usize,
+    /// Prompt items the pages admitted.
+    pub prompts_examined: usize,
+    /// Answer items the shards admitted.
+    pub answers_examined: usize,
+    /// Prompt items the batch sent.
+    pub prompts_sent: usize,
+    /// Answer items the batch sent.
+    pub answers_sent: usize,
+    /// Prompt items excluded whole for their own length.
+    pub prompts_excluded: usize,
+    /// Answer items the answer store classified as unsendable, excluded whole.
+    pub answers_excluded: usize,
+    /// Candidates the reply yielded, held as pending proposals.
+    pub candidates: usize,
+    /// Sessions whose cursors advanced.
+    pub sessions_settled: usize,
+    /// Sessions left pending because a bound deferred them.
+    pub sessions_pending: usize,
+    /// Frozen bounds the pass gave back because it ended without an accepted batch.
+    pub released: usize,
+    /// The store's own code when a release could not be performed.
+    pub release_code: Option<String>,
+    /// The classification's own code when it could not be performed; the pass still settled.
+    pub dedup_code: Option<String>,
+    /// The refusing store's own code, when a store refused.
+    pub store_code: Option<String>,
+}
+
+/// One rule candidate as a surface renders it.
+///
+/// It carries the statement a human decides about plus the facts that say where the statement came
+/// from and what has happened to it since: the model that produced it, the control generation it was
+/// recorded under, the file revision a decision settled it at, the last merge that named it and -
+/// for a proposal a verdict retired - the verdict's own code. It carries no prompt text, no answer
+/// text, no question text, no session id and no path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateView {
+    /// Content-addressed id of the candidate.
+    pub candidate_id: String,
+    /// The rule statement, exactly as it was recorded.
+    pub rule_text: String,
+    /// `prompt` when the candidate rests on prompts, `answer` when it rests on an answer.
+    pub source_kind: String,
+    /// The model that produced the statement; stored, never resolved here.
+    pub model_id: String,
+    /// The control generation the candidate was recorded under.
+    pub control_generation: u64,
+    /// The file revision the settling decision wrote, `None` while the candidate is pending.
+    pub decided_at_revision: Option<u64>,
+    /// The last offline merge that named this candidate, `None` when no merge did.
+    ///
+    /// It is the newest merge whose plan applied or proposed the candidate. A rollback is an undo
+    /// and is not counted, so a rule that was merged and then rolled back still names the merge that
+    /// applied it.
+    pub last_merge_id: Option<String>,
+    /// The verdict that made this proposal retired, `None` for every other row.
+    ///
+    /// Only a `retired` row carries one, and it is the classifier's own code - `duplicate_of` or
+    /// `equivalent_to` - so a surface can say why a proposal is not in force.
+    pub reason_code: Option<String>,
+}
+
+/// One workspace's rule candidates, split by what a surface can do with them.
+///
+/// `pending` is what a human decides about, `effective` is what a projection would carry right now,
+/// `retired` is a *proposal* a later duplicate/equivalent verdict retired - those stay pending in the
+/// store and are listed here with their decision still open, so a surface can say "this restates an
+/// effective rule" instead of showing nothing - and `revoked` is a rule a human withdrew. An approved
+/// rule is never in `retired`: a verdict cannot take one out of force, and only a manual revoke
+/// removes it. A withdrawn rule is terminal and appears nowhere else: it is not offered as a proposal
+/// again, and it is not in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateListView {
+    /// Candidates awaiting a decision, in recording order.
+    pub pending: Vec<CandidateView>,
+    /// Approved candidates the dedup fold keeps effective, in recording order.
+    pub effective: Vec<CandidateView>,
+    /// Proposals a verdict retired, in recording order. They stay pending.
+    pub retired: Vec<CandidateView>,
+    /// Rules a human withdrew, in recording order. A withdrawal is terminal.
+    pub revoked: Vec<CandidateView>,
+}
+
+/// What one candidate decision did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateDecisionView {
+    /// The candidate the decision is about.
+    pub candidate_id: String,
+    /// The decision's own code: `approved`, `rejected`, `revoked`, `already_decided`, or the
+    /// store's refusal code for a call that was refused (`candidate_not_found`,
+    /// `decision_conflict`).
+    pub code: String,
+    /// The state the candidate holds after this call: `pending`, `approved`, `rejected` or
+    /// `revoked`, or `unchanged` for a decision that settled nothing.
+    pub state: String,
+    /// The file revision the decision was taken at, when this call settled one.
+    pub revision: Option<u64>,
+    /// Whether the candidate is in the effective set after this call.
+    pub effective: bool,
+}
+
+/// The code of a decision that approved its candidate.
+pub const CANDIDATE_APPROVED_CODE: &str = "approved";
+/// The code of a decision that rejected its candidate.
+pub const CANDIDATE_REJECTED_CODE: &str = "rejected";
+/// The code of a decision that withdrew an approval, so the rule stopped being effective.
+pub const CANDIDATE_REVOKED_CODE: &str = "revoked";
+/// The code of a decision the store already held.
+pub const CANDIDATE_ALREADY_DECIDED_CODE: &str = "already_decided";
+/// The code of a decision value this tree does not have.
+pub const CANDIDATE_UNKNOWN_DECISION_CODE: &str = "unknown_candidate_decision";
+
+/// The code an offline merge answers when the scope holds no proposal to merge.
+///
+/// It is its own code because it is not a failure: the call did what it was asked and found nothing
+/// to classify, and writing an empty merge record would put a statement in the audit log that
+/// nothing happened. No document is created for it.
+pub const MERGE_NO_PENDING_CODE: &str = "no_pending_candidates";
+
+/// How long one offline merge may wait for its classification.
+///
+/// It is the same budget the explicit pass gives one generation, for the same reason: a
+/// classification is a model call, and the caller is a user action that must answer. On elapse the
+/// merge records every proposal as unclassified under `generation_timeout` and applies nothing.
+pub const MERGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// One candidate an offline merge left as a proposal, and why.
+///
+/// It carries the candidate id and the reason code only: no rule text, no question text and no
+/// answer text, so a surface or a log line built from it never repeats what the user wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineMergeProposalView {
+    /// The candidate that stayed a proposal.
+    pub candidate_id: String,
+    /// The reason code the merge stated: a verdict code (`duplicate_of`, `equivalent_to`,
+    /// `conflicts_with`), `unclassified`, or the classification's own failure code.
+    pub reason_code: String,
+}
+
+/// What one offline merge or one rollback did.
+///
+/// `code` is the merge's own answer, carried verbatim: `merged`, `nothing_applied`,
+/// `already_merged`, `no_pending_candidates`, `rolled_back`, `already_rolled_back`, a failure code
+/// of the classification (`generation_timeout`, `provider_failed`, `unusable_reply`), or a store
+/// refusal (`merge_not_found`, `rollback_not_allowed`). An [`AppRefusal`] stays reserved for a
+/// workspace this host does not govern and for a document this build cannot verify.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineMergeView {
+    /// Overall code of this call.
+    pub code: String,
+    /// Content-addressed id of the merge this call was about.
+    ///
+    /// It is empty for a call that changed nothing - `nothing_applied` and `no_pending_candidates` -
+    /// so a surface cannot offer to roll back a merge that applied no rule. The audit record of a
+    /// `nothing_applied` merge still exists in the store's log; it is simply not an id this answer
+    /// hands out. `already_merged` does carry its id, because that is a recorded merge a human may
+    /// still want to undo.
+    pub merge_id: String,
+    /// Candidates this merge made effective, in the order it stated them.
+    pub applied: Vec<String>,
+    /// Candidates it left as proposals, each with its own reason code.
+    pub proposals: Vec<OfflineMergeProposalView>,
+    /// Whether the merge this call names has been rolled back.
+    pub rolled_back: bool,
+}
+
+/// The decision a surface asks for on one rule candidate.
+///
+/// Three values, because a human can do three things with one proposal: make it effective, keep it
+/// out for good, or withdraw an approval that already made it effective. The third is not a
+/// rejection - a rejection settles a proposal that was never in force, while a revoke ends a rule
+/// that was - so each answers its own code and a surface can say which one happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateDecisionRequest {
+    /// Make the candidate effective.
+    Approve,
+    /// Keep the candidate out for good.
+    Reject,
+    /// Withdraw an approval: the rule stops being effective, and the withdrawal is terminal.
+    Revoke,
+}
+
+impl CandidateDecisionRequest {
+    /// The wire value of this decision, exactly as a command request documents it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+            Self::Revoke => "revoke",
+        }
+    }
+
+    /// Decodes one wire value, or `None` for a value this tree does not have.
+    ///
+    /// A caller refuses an unknown value before it opens a store, so a typo can never be read as an
+    /// approval and never reaches a candidate document.
+    pub fn parse(code: &str) -> Option<Self> {
+        match code {
+            "approve" => Some(Self::Approve),
+            "reject" => Some(Self::Reject),
+            "revoke" => Some(Self::Revoke),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+impl ScanReport {
+    /// The surface rendering of one core pass report.
+    ///
+    /// Every field is carried verbatim: this mapping classifies nothing and counts nothing twice, so
+    /// a surface that sees `candidates: 0` beside `no_candidates` is seeing the pass's own answer.
+    fn of(report: super::rules_pass::ScanReport) -> Self {
+        Self {
+            code: report.code,
+            model_id: report.model_id,
+            sessions_listed: report.sessions_listed,
+            sessions_scanned: report.sessions_scanned,
+            prompts_examined: report.prompts_examined,
+            answers_examined: report.answers_examined,
+            prompts_sent: report.prompts_sent,
+            answers_sent: report.answers_sent,
+            prompts_excluded: report.prompts_excluded,
+            answers_excluded: report.answers_excluded,
+            candidates: report.candidates,
+            sessions_settled: report.sessions_settled,
+            sessions_pending: report.sessions_pending,
+            released: report.released,
+            release_code: report.release_code,
+            dedup_code: report.dedup_code,
+            store_code: report.store_code,
+        }
+    }
+}
+
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+impl CandidateView {
+    /// The surface rendering of one stored candidate.
+    ///
+    /// `last_merge_id` and `reason_code` are facts of the merge log and of the fold, so they arrive
+    /// from the store's own reads rather than from a second interpretation here.
+    fn of(
+        candidate: &StoredCandidate,
+        last_merge_id: Option<String>,
+        reason_code: Option<String>,
+    ) -> Self {
+        Self {
+            candidate_id: candidate.candidate_id.clone(),
+            rule_text: candidate.rule_text.clone(),
+            source_kind: candidate.source_kind.code().to_owned(),
+            model_id: candidate.model_id.clone(),
+            control_generation: candidate.control_generation,
+            decided_at_revision: candidate.decided_at_revision,
+            last_merge_id,
+            reason_code,
+        }
+    }
+}
+
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+impl CandidateListView {
+    /// Splits one scope's candidates into pending, effective, retired and revoked.
+    ///
+    /// The split is decided by the store's own two answers - the recorded state of each candidate
+    /// and the effective set the fold computes - never by this facade, so a surface cannot disagree
+    /// with a projection about which rule is in effect. `last_merge_ids` is the store's own
+    /// last-merge map, so a row names the merge that touched it without this layer scanning a log.
+    fn of(
+        stored: Vec<
+            openbitfun_services_core::workspace_intelligence_rules_candidate_store::StoredCandidate,
+        >,
+        effective: &EffectiveRuleSet,
+        last_merge_ids: &std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::CandidateState;
+        let in_effect = |candidate_id: &str| {
+            effective
+                .effective
+                .iter()
+                .any(|rule| rule.candidate_id == candidate_id)
+        };
+        let row = |candidate: &StoredCandidate, reason_code: Option<&str>| {
+            CandidateView::of(
+                candidate,
+                last_merge_ids.get(&candidate.candidate_id).cloned(),
+                reason_code.map(str::to_owned),
+            )
+        };
+        let mut pending = Vec::new();
+        let mut in_force = Vec::new();
+        let mut retired = Vec::new();
+        let mut revoked = Vec::new();
+        let retired_reasons: std::collections::BTreeMap<&str, &str> = effective
+            .retired
+            .iter()
+            .map(|rule| (rule.candidate_id.as_str(), rule.verdict.code()))
+            .collect();
+        for candidate in &stored {
+            match candidate.state {
+                // A proposal a verdict retired stays pending in the store; a surface sees it in
+                // `retired` with the verdict that retired it, so the reason a duplicate is not in
+                // effect is not lost, and it never looks approved.
+                CandidateState::Pending
+                    if retired_reasons.contains_key(candidate.candidate_id.as_str()) =>
+                {
+                    retired.push(row(
+                        candidate,
+                        retired_reasons.get(candidate.candidate_id.as_str()).copied(),
+                    ))
+                }
+                CandidateState::Pending => pending.push(row(candidate, None)),
+                // A rejected candidate is out for good and is not offered to a surface again: the
+                // list is about rules that are, or may become, effective.
+                CandidateState::Rejected => {}
+                // A revoked rule was in force and a human withdrew it: it is decided, not a
+                // proposal a surface may re-offer, and it is the only row that says so.
+                CandidateState::Revoked => revoked.push(row(candidate, None)),
+                CandidateState::Approved => match in_effect(&candidate.candidate_id) {
+                    true => in_force.push(row(candidate, None)),
+                    // Only a document and a fold read at different moments can put an approval
+                    // here: the fold keeps every approved candidate.
+                    false => retired.push(row(candidate, None)),
+                },
+            }
+        }
+        Self {
+            pending,
+            effective: in_force,
+            retired,
+            revoked,
+        }
+    }
+}
+
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+impl CandidateDecisionView {
+    /// The surface rendering of one store decision.
+    fn of(
+        candidate_id: &str,
+        decision: CandidateDecisionRequest,
+        outcome: CandidatesOutcome,
+        effective: &EffectiveRuleSet,
+    ) -> Self {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            CandidateState, CandidatesOutcome,
+        };
+        let settled = match decision {
+            CandidateDecisionRequest::Approve => CandidateState::Approved,
+            CandidateDecisionRequest::Reject => CandidateState::Rejected,
+            CandidateDecisionRequest::Revoke => CandidateState::Revoked,
+        };
+        let settled_code = match decision {
+            CandidateDecisionRequest::Approve => CANDIDATE_APPROVED_CODE,
+            CandidateDecisionRequest::Reject => CANDIDATE_REJECTED_CODE,
+            CandidateDecisionRequest::Revoke => CANDIDATE_REVOKED_CODE,
+        };
+        let in_effect = effective
+            .effective
+            .iter()
+            .any(|rule| rule.candidate_id == candidate_id);
+        let (code, state, revision) = match outcome {
+            CandidatesOutcome::Applied { revision } => (
+                settled_code.to_owned(),
+                settled.code().to_owned(),
+                Some(revision),
+            ),
+            // The store already held this state: the call is satisfied, nothing was written.
+            CandidatesOutcome::Replayed { revision } => (
+                CANDIDATE_ALREADY_DECIDED_CODE.to_owned(),
+                settled.code().to_owned(),
+                Some(revision),
+            ),
+            // A refusal settles nothing, so the state a surface renders is the one it asked about
+            // and `effective` answers what the store really holds.
+            CandidatesOutcome::Rejected(refusal) => (
+                refusal.code().to_owned(),
+                "unchanged".to_owned(),
+                None,
+            ),
+        };
+        Self {
+            candidate_id: candidate_id.to_owned(),
+            code,
+            state,
+            revision,
+            effective: in_effect,
+        }
+    }
+}
+
+/// The store's own code for a candidate-document fault, carried verbatim.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+fn candidate_document_refusal(
+    error: openbitfun_services_core::workspace_intelligence_rules_candidate_store::CandidatesError,
+) -> AppRefusal {
+    AppRefusal::Host(error.code().to_owned())
+}
+
+/// The candidate-store vocabulary this facade projects, imported once for the mappings above.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+    CandidatesOutcome, EffectiveRuleSet, StoredCandidate,
+};
+
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+impl OfflineMergeView {
+    /// The surface rendering of one merge report.
+    ///
+    /// Every field is carried verbatim: this mapping classifies nothing and re-counts nothing, so a
+    /// surface that shows `already_merged` is showing the store's answer rather than a second
+    /// opinion of it.
+    fn of(report: super::rules_offline_merge::MergeReport) -> Self {
+        // A merge that applied nothing is audited but is not an undoable statement: handing its id
+        // out would let a surface offer a rollback of a merge that changed no rule.
+        let merge_id = match report.code.as_str() {
+            super::rules_offline_merge::MERGE_NOTHING_APPLIED_CODE => String::new(),
+            _ => report.merge_id,
+        };
+        Self {
+            code: report.code,
+            merge_id,
+            applied: report.applied,
+            proposals: report
+                .proposals
+                .into_iter()
+                .map(|(candidate_id, reason_code)| OfflineMergeProposalView {
+                    candidate_id,
+                    reason_code,
+                })
+                .collect(),
+            rolled_back: report.rolled_back,
+        }
+    }
+}
+
+/// What the admission of one rule entry settled, for the merge that needs it.
+///
+/// It is the governed scope, the generation the control record held when the call read it, and the
+/// one explicit model reference that record names - the same three facts [`WorkspaceIntelligenceApp::scan_rules`]
+/// resolves, so both entries refuse for the same reasons in the same order.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+struct RuleAdmission {
+    scope: super::scope::WorkspaceControlScope,
+    control_generation: u64,
+    reference: super::mode::WorkspaceModelRef,
+}
 
 /// What the status projection learned about one scope's control record.
 #[cfg(feature = "workspace-intelligence-host")]
@@ -746,6 +1299,442 @@ impl WorkspaceIntelligenceApp {
             Ok(ScopeDisableOutcome::Failed { code }) => Err(AppRefusal::Control(code.to_owned())),
             Err(refusal) => Err(app_refusal_of(&refusal)),
         }
+    }
+
+    /// Resets this workspace's learning progress, so its next scan starts from its first input.
+    ///
+    /// The admission is this app's own workspace resolution, decided before anything is
+    /// touched: a workspace this host does not govern is refused with its own code and neither
+    /// store is opened. That is what keeps a rescan from falling back to local storage for a
+    /// workspace that lives elsewhere - a remote/SSH scope above all, which answers
+    /// [`REMOTE_WORKSPACE_UNSUPPORTED_CODE`] instead of the catalogue's own `remote_scope`, but
+    /// also an assistant workspace, a worktree this build cannot bind and a workspace that is
+    /// not in the persisted catalogue.
+    ///
+    /// What follows is the core entry, unchanged: the tier must be `Intelligent` (an off or
+    /// baseline workspace answers `scope_not_intelligent`), the host's exclusive pass is taken
+    /// or the call answers `scope_busy` without waiting, and both stores are reset under that
+    /// pass - the rules sidecar first, the answer store second - so a partial result is reported
+    /// as `partial_reset(<store code>)` rather than as a rollback.
+    ///
+    /// A reset rewinds the read cursor only: every stored answer keeps its id, its sequence and its
+    /// content, the answer store's submission counter keeps counting and every accepted rule
+    /// candidate survives. This call starts no scan, resolves no model and writes no stage report.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn rescan_rules(&self, workspace_id: &str) -> Result<RescanReport, AppRefusal> {
+        if let Err(refusal) = self.host.governs_workspace(workspace_id).await {
+            return Err(rescan_scope_refusal(&refusal));
+        }
+        let paths = self.host.paths();
+        let report = super::rescan::rescan_rules(
+            paths,
+            &self.host,
+            workspace_id,
+            &paths.workspace_intelligence_rules_sidecar_dir(),
+        )
+        .await;
+        Ok(RescanReport::of(report))
+    }
+
+    /// Runs one explicit, user-triggered rules scan of one workspace.
+    ///
+    /// The admission is this app's own workspace resolution, decided before anything is touched: a
+    /// workspace this host does not govern is refused with its own code and nothing is read - a
+    /// remote/SSH scope above all, which answers [`REMOTE_WORKSPACE_UNSUPPORTED_CODE`] rather than
+    /// scanning the local stores as a substitute.
+    ///
+    /// The model is the workspace's own explicit reference from its control record, and nothing else:
+    /// this call binds [`super::rules_model::ExplicitWorkspaceModelGenerator`] and
+    /// [`super::rules_dedup::ExplicitWorkspaceModelDedup`] to that one reference, and a record that
+    /// names none - or one this build cannot parse - answers `model_unresolvable` with no read, no
+    /// freeze and no model call. There is no default model, no session model and no second attempt;
+    /// the pass re-checks the same record, so its own callers get the same refusal.
+    ///
+    /// What follows is the pass itself, unchanged: the tier must be `Intelligent` (an off or baseline
+    /// workspace answers `scope_not_intelligent` without IO), the host's exclusive pass is taken or
+    /// the call answers `scope_busy` without waiting, the input is frozen before a byte is generated,
+    /// one generation runs, and only a validated reply advances. This call never starts a schedule,
+    /// never injects a rule into a turn and never writes a repository file.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn scan_rules(&self, workspace_id: &str) -> Result<ScanReport, AppRefusal> {
+        if let Err(refusal) = self.host.governs_workspace(workspace_id).await {
+            return Err(rescan_scope_refusal(&refusal));
+        }
+        let paths = self.host.paths();
+        let (_control, scope) = super::scoped_read_io::resolve_scope_handle(paths, workspace_id)
+            .await
+            .map_err(|refusal| AppRefusal::Host(refusal.as_str().to_owned()))?;
+        // The tier decides before the model does: an off or baseline workspace has nothing to learn
+        // from and usually no model reference either, and it must answer `scope_not_intelligent`
+        // rather than "no model". Nothing is read past this point for such a scope.
+        match super::scoped_read_io::observe_local_tier(paths, workspace_id).await {
+            Ok(WorkspaceIntelligenceTier::Intelligent) => {}
+            Ok(_) => {
+                return Err(AppRefusal::Host(
+                    super::rescan::SCOPE_NOT_INTELLIGENT_CODE.to_owned(),
+                ))
+            }
+            Err(refusal) => return Err(AppRefusal::Host(refusal.as_str().to_owned())),
+        }
+        let scope_id = scope.as_str();
+        let record =
+            openbitfun_services_core::workspace_intelligence_store::WorkspaceIntelligenceStore::new(
+                paths.workspace_intelligence_control_dir(),
+                vec![super::policy::CONTROL_SCHEMA_VERSION],
+            )
+            .read(&scope_id)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                AppRefusal::Host(super::rules_pass::SCAN_CONTROL_UNAVAILABLE_CODE.to_owned())
+            })?;
+        let Some(reference) = record
+            .model_ref
+            .as_deref()
+            .and_then(super::mode::WorkspaceModelRef::parse)
+        else {
+            return Err(AppRefusal::Host(
+                super::rules_pass::SCAN_MODEL_UNRESOLVABLE_CODE.to_owned(),
+            ));
+        };
+        let generator = super::rules_model::ExplicitWorkspaceModelGenerator::new(reference.clone());
+        let dedup = super::rules_dedup::ExplicitWorkspaceModelDedup::new(reference);
+        let report = super::rules_pass::scan_rules_once(
+            paths,
+            &self.host,
+            workspace_id,
+            &generator,
+            &dedup,
+        )
+        .await;
+        Ok(ScanReport::of(report))
+    }
+
+    /// Lists one workspace's rule candidates: what a human decides about, and what is in effect.
+    ///
+    /// The admission is the same resolution as [`Self::scan_rules`], so a workspace this host does
+    /// not govern is refused with its own code and no candidate document is opened - a remote scope
+    /// answers [`REMOTE_WORKSPACE_UNSUPPORTED_CODE`] instead of listing local candidates.
+    ///
+    /// This reads only: it records nothing, approves nothing, injects nothing and writes no
+    /// repository file. An absent candidate document is not a failure - a scope that has never
+    /// produced a proposal answers four empty lists (`pending`, `effective`, `retired`, `revoked`)
+    /// - while a document this build cannot verify is refused with the store's own code rather than
+    /// read as empty.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn list_rule_candidates(
+        &self,
+        workspace_id: &str,
+    ) -> Result<CandidateListView, AppRefusal> {
+        if let Err(refusal) = self.host.governs_workspace(workspace_id).await {
+            return Err(rescan_scope_refusal(&refusal));
+        }
+        let paths = self.host.paths();
+        let (_control, scope) = super::scoped_read_io::resolve_scope_handle(paths, workspace_id)
+            .await
+            .map_err(|refusal| AppRefusal::Host(refusal.as_str().to_owned()))?;
+        let scope_id = scope.as_str();
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            read_candidates, read_effective_set, read_last_merge_ids,
+        };
+        let stored = read_candidates(&root, &scope_id, workspace_id)
+            .await
+            .map_err(candidate_document_refusal)?
+            .map(|snapshot| snapshot.candidates)
+            .unwrap_or_default();
+        let effective = read_effective_set(&root, &scope_id, workspace_id)
+            .await
+            .map_err(candidate_document_refusal)?;
+        // The merge log is read by its own owner, so a row names the merge that touched it without
+        // this facade scanning the log itself.
+        let last_merge_ids = read_last_merge_ids(&root, &scope_id, workspace_id)
+            .await
+            .map_err(candidate_document_refusal)?;
+        Ok(CandidateListView::of(
+            stored,
+            &effective,
+            &last_merge_ids,
+        ))
+    }
+
+    /// Decides one rule candidate - the approval/publish gate.
+    ///
+    /// The admission is the same resolution as [`Self::scan_rules`]: a workspace this host does not
+    /// govern is refused with its own code and the store is never opened. Approving records the
+    /// decision in the candidate store, so the rule becomes effective, and it stays effective: a
+    /// dedup verdict never removes an approval. The verdict is what retires a *proposal* - a
+    /// duplicate of an effective rule stays a proposal, and the listing reports it as retired
+    /// rather than in effect. Rejecting keeps a proposal out for good, and revoking withdraws an
+    /// approval, which is the only way an effective rule stops being effective.
+    ///
+    /// A candidate id this scope does not hold answers the store's own `candidate_not_found`, a
+    /// decision that contradicts the stored one answers `decision_conflict` (including a revoke of
+    /// a proposal that was never approved), and a repeated identical decision answers
+    /// `already_decided`; all of them write nothing. Those are answers of the view, not refusals of
+    /// the call: an [`AppRefusal`] is reserved for a workspace this host does not govern and for a
+    /// document this build cannot verify. This call injects nothing, projects nothing and writes no
+    /// repository file.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn decide_rule_candidate(
+        &self,
+        workspace_id: &str,
+        candidate_id: &str,
+        decision: CandidateDecisionRequest,
+    ) -> Result<CandidateDecisionView, AppRefusal> {
+        if let Err(refusal) = self.host.governs_workspace(workspace_id).await {
+            return Err(rescan_scope_refusal(&refusal));
+        }
+        let paths = self.host.paths();
+        let (_control, scope) = super::scoped_read_io::resolve_scope_handle(paths, workspace_id)
+            .await
+            .map_err(|refusal| AppRefusal::Host(refusal.as_str().to_owned()))?;
+        let scope_id = scope.as_str();
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            decide_candidate, read_effective_set, CandidateDecision,
+        };
+        let store_decision = match decision {
+            CandidateDecisionRequest::Approve => CandidateDecision::Approve,
+            CandidateDecisionRequest::Reject => CandidateDecision::Reject,
+            CandidateDecisionRequest::Revoke => CandidateDecision::Revoke,
+        };
+        let outcome = decide_candidate(
+            &root,
+            &scope_id,
+            workspace_id,
+            candidate_id,
+            store_decision,
+        )
+        .await
+        .map_err(candidate_document_refusal)?;
+        // The effective set is read after the decision, so the answer reports the fold the decision
+        // just settled - a revoked rule is out of force here, an approved one stays in force.
+        let effective = read_effective_set(&root, &scope_id, workspace_id)
+            .await
+            .map_err(candidate_document_refusal)?;
+        Ok(CandidateDecisionView::of(
+            candidate_id,
+            decision,
+            outcome,
+            &effective,
+        ))
+    }
+
+    /// Merges one workspace's pending proposals with the offline dedup merge.
+    ///
+    /// This is the user action behind an uncalled function: it reads the proposals the store holds
+    /// as *pending*, classifies them once against the rules that are effective right now, applies
+    /// only what the classification proved unique, and records one audit entry for the statement.
+    /// It runs when it is called and never before: no scan starts it, no timer wakes it, and no
+    /// turn injects what it applies.
+    ///
+    /// The admission is the same resolution as [`Self::scan_rules`], decided before anything is
+    /// touched: a workspace this host does not govern is refused with its own code and no store is
+    /// opened - a remote/SSH scope above all, which answers [`REMOTE_WORKSPACE_UNSUPPORTED_CODE`]
+    /// rather than merging the local stores as a substitute - and an off or baseline workspace
+    /// answers `scope_not_intelligent` without IO.
+    ///
+    /// The classifier is the workspace's own explicit reference from its control record, and
+    /// nothing else: a record that names none, or one this build cannot parse, answers
+    /// `model_unresolvable` with nothing read and nothing written. There is no default model, no
+    /// session fallback and no second attempt, and the call is bounded by [`MERGE_DEADLINE`], so a
+    /// classifier that never answers answers `generation_timeout` instead of holding the surface.
+    ///
+    /// A scope with nothing pending answers [`MERGE_NO_PENDING_CODE`] and writes no document.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn merge_pending_rules(
+        &self,
+        workspace_id: &str,
+    ) -> Result<OfflineMergeView, AppRefusal> {
+        let paths = self.host.paths();
+        let admission = self.merge_admission(workspace_id).await?;
+        let classifier =
+            super::rules_dedup::ExplicitWorkspaceModelDedup::new(admission.reference.clone());
+        let bounded = super::rules_dedup::DeadlineDedup::new(&classifier, MERGE_DEADLINE);
+        self.merge_pending_with(paths, workspace_id, admission, &bounded)
+            .await
+    }
+
+    /// The same merge with a classifier and a deadline its caller states.
+    ///
+    /// The seam exists for the same reason the pass has one: a merge is the one step that would
+    /// otherwise reach a model, so a test that must prove the admission, the store writes, the
+    /// audit and the timeout needs to state the classifier instead of calling one. Nothing else
+    /// changes - the admission, the scope, the store and the audit are the same code the public
+    /// entry runs.
+    // Test-only seam: it exists so a test can drive this facade's merge with a deterministic
+    // classifier instead of the model. Production reaches the same code through
+    // `merge_pending_rules`, which is why nothing in a shipped build names it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub(crate) async fn merge_pending_rules_with_dedup(
+        &self,
+        workspace_id: &str,
+        dedup: &dyn super::rules_dedup::RulesSemanticDedup,
+        deadline: std::time::Duration,
+    ) -> Result<OfflineMergeView, AppRefusal> {
+        let paths = self.host.paths();
+        let admission = self.merge_admission(workspace_id).await?;
+        let bounded = super::rules_dedup::DeadlineDedup::new(dedup, deadline);
+        self.merge_pending_with(paths, workspace_id, admission, &bounded)
+            .await
+    }
+
+    /// Rolls one recorded offline merge back.
+    ///
+    /// Every rule that merge applied returns to pending and leaves the effective set, one undo
+    /// record is appended, and the original audit entry keeps its facts. A second rollback answers
+    /// `already_rolled_back` and writes nothing; a merge id this scope never recorded answers the
+    /// store's own `merge_not_found`. The admission is the same resolution as
+    /// [`Self::merge_pending_rules`], so a workspace this host does not govern is refused before
+    /// the store is opened - a remote workspace above all, which answers
+    /// [`REMOTE_WORKSPACE_UNSUPPORTED_CODE`]. This injects nothing and writes no repository file.
+    ///
+    /// It is a maintenance action, and that is deliberate: it does **not** require the
+    /// `Intelligent` tier and it does not read the model reference, because it makes no model call
+    /// and performs no learning IO. It only undoes a merge that was already authorised and recorded,
+    /// which is why a workspace whose control record has since been switched off can still be put
+    /// back the way it was. It still requires a scope this host governs (an anchor and a control
+    /// record), so an unknown workspace and a remote workspace are refused exactly as above.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn rollback_rule_merge(
+        &self,
+        workspace_id: &str,
+        merge_id: &str,
+    ) -> Result<OfflineMergeView, AppRefusal> {
+        let paths = self.host.paths();
+        let (_control, scope) = self.governed_scope(workspace_id).await?;
+        let report = super::rules_offline_merge::rollback(paths, &scope, workspace_id, merge_id)
+            .await;
+        Ok(OfflineMergeView::of(report))
+    }
+
+    /// The admission every rule entry runs, and the facts a merge needs from it.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    async fn merge_admission(
+        &self,
+        workspace_id: &str,
+    ) -> Result<RuleAdmission, AppRefusal> {
+        let paths = self.host.paths();
+        let (_control, scope) = self.governed_scope(workspace_id).await?;
+        // The tier decides before the model does: an off or baseline workspace has nothing to
+        // learn from and usually no model reference either, and it must answer
+        // `scope_not_intelligent` rather than "no model". Nothing is read past this point for such
+        // a scope.
+        match super::scoped_read_io::observe_local_tier(paths, workspace_id).await {
+            Ok(WorkspaceIntelligenceTier::Intelligent) => {}
+            Ok(_) => {
+                return Err(AppRefusal::Host(
+                    super::rescan::SCOPE_NOT_INTELLIGENT_CODE.to_owned(),
+                ))
+            }
+            Err(refusal) => return Err(AppRefusal::Host(refusal.as_str().to_owned())),
+        }
+        let record =
+            openbitfun_services_core::workspace_intelligence_store::WorkspaceIntelligenceStore::new(
+                paths.workspace_intelligence_control_dir(),
+                vec![super::policy::CONTROL_SCHEMA_VERSION],
+            )
+            .read(&scope.as_str())
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                AppRefusal::Host(super::rules_pass::SCAN_CONTROL_UNAVAILABLE_CODE.to_owned())
+            })?;
+        let Some(reference) = record
+            .model_ref
+            .as_deref()
+            .and_then(super::mode::WorkspaceModelRef::parse)
+        else {
+            return Err(AppRefusal::Host(
+                super::rules_pass::SCAN_MODEL_UNRESOLVABLE_CODE.to_owned(),
+            ));
+        };
+        Ok(RuleAdmission {
+            scope,
+            control_generation: record.control_generation,
+            reference,
+        })
+    }
+
+    /// The one admission of a governed scope: catalogue first, scope second.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    async fn governed_scope(
+        &self,
+        workspace_id: &str,
+    ) -> Result<
+        (
+            super::control::WorkspaceIntelligenceControl,
+            super::scope::WorkspaceControlScope,
+        ),
+        AppRefusal,
+    > {
+        if let Err(refusal) = self.host.governs_workspace(workspace_id).await {
+            return Err(rescan_scope_refusal(&refusal));
+        }
+        let paths = self.host.paths();
+        super::scoped_read_io::resolve_scope_handle(paths, workspace_id)
+            .await
+            .map_err(|refusal| AppRefusal::Host(refusal.as_str().to_owned()))
+    }
+
+    /// The merge body both entries share once the admission has answered.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    async fn merge_pending_with(
+        &self,
+        paths: &crate::infrastructure::PathManager,
+        workspace_id: &str,
+        admission: RuleAdmission,
+        dedup: &dyn super::rules_dedup::RulesSemanticDedup,
+    ) -> Result<OfflineMergeView, AppRefusal> {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            read_candidates, CandidateState, PendingCandidate,
+        };
+        let scope_id = admission.scope.as_str();
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let stored = read_candidates(&root, &scope_id, workspace_id)
+            .await
+            .map_err(candidate_document_refusal)?
+            .map(|snapshot| snapshot.candidates)
+            .unwrap_or_default();
+        // Only a proposal is merged: an approved rule is in force already, a rejected one is out for
+        // good and a revoked one was withdrawn by a human. A merge never re-opens a decision.
+        let pending: Vec<PendingCandidate> = stored
+            .iter()
+            .filter(|candidate| candidate.state == CandidateState::Pending)
+            .map(|candidate| PendingCandidate {
+                candidate_id: candidate.candidate_id.clone(),
+                rule_text: candidate.rule_text.clone(),
+                provenance: candidate.provenance.clone(),
+                conflict_target_ids: candidate.conflict_target_ids.clone(),
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(OfflineMergeView {
+                code: MERGE_NO_PENDING_CODE.to_owned(),
+                merge_id: String::new(),
+                applied: Vec::new(),
+                proposals: Vec::new(),
+                rolled_back: false,
+            });
+        }
+        let model_id = admission.reference.as_str().to_owned();
+        let source_revision = super::rules_offline_merge::merge_source_revision(&pending);
+        let report = super::rules_offline_merge::merge_offline_batch(
+            paths,
+            &admission.scope,
+            workspace_id,
+            admission.control_generation,
+            &model_id,
+            &source_revision,
+            dedup,
+            &pending,
+        )
+        .await;
+        Ok(OfflineMergeView::of(report))
     }
 
     /// The human entries of one workspace, withdrawn ones included.
@@ -1319,6 +2308,10 @@ impl MigrationDecisionInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+        CandidateState, StoredCandidate,
+    };
 
     fn fingerprint() -> FingerprintDto {
         FingerprintDto {
@@ -1767,5 +2760,1721 @@ mod tests {
             "a refused scope read and a corrupt record must stay distinguishable"
         );
         drop(temp);
+    }
+
+    /// The rescan report carries the codes its own owners answered, and the remote class gets the
+    /// one code a surface renders for "this build cannot rescan a workspace that lives elsewhere".
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[test]
+    fn a_rescan_report_carries_the_codes_its_owners_answered() {
+        fn store(
+            state: super::super::rescan::RescanStoreState,
+            code: &str,
+        ) -> super::super::rescan::RescanStoreOutcome {
+            super::super::rescan::RescanStoreOutcome {
+                state,
+                code: code.to_owned(),
+                revision: Some(3),
+            }
+        }
+        fn report(code: &str) -> RescanReport {
+            use super::super::rescan::RescanStoreState;
+            RescanReport::of(super::super::rescan::RescanReport {
+                code: code.to_owned(),
+                sidecar: store(RescanStoreState::Reset, "reset"),
+                answers: store(RescanStoreState::AlreadyReset, "already_reset"),
+            })
+        }
+
+        // Every overall code the entry and the stores can answer survives verbatim: the mapping
+        // classifies nothing, so a surface never has to learn a second vocabulary.
+        for code in [
+            "reset",
+            "already_reset",
+            "partial_reset(checkpoint_mismatch)",
+            "partial_reset(document_workspace_mismatch)",
+            "scope_busy",
+            "scope_not_intelligent",
+            "anchor_absent",
+            "anchor_unreadable",
+            "host_key_unavailable",
+            "scope_unavailable",
+            "control_unavailable",
+        ] {
+            let rendered = report(code);
+            assert_eq!(rendered.code, code, "a rescan code is never rewritten");
+            assert_eq!(rendered.sidecar.state, "reset");
+            assert_eq!(rendered.sidecar.code, "reset");
+            assert_eq!(rendered.sidecar.revision, Some(3));
+            assert_eq!(rendered.answers.state, "already_reset");
+            assert_eq!(rendered.answers.code, "already_reset");
+        }
+
+        // The four store states have one stable spelling each.
+        for (state, code) in [
+            (super::super::rescan::RescanStoreState::Reset, "reset"),
+            (super::super::rescan::RescanStoreState::AlreadyReset, "already_reset"),
+            (super::super::rescan::RescanStoreState::Refused, "refused"),
+            (super::super::rescan::RescanStoreState::NotAttempted, "not_attempted"),
+        ] {
+            assert_eq!(rescan_store_report(store(state, "x")).state, code);
+        }
+    }
+
+    /// A workspace the app's own resolution refuses is refused with its own code, and the remote
+    /// class with the one code that says this build cannot rescan it.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[test]
+    fn a_rescan_refuses_every_workspace_the_catalogue_does_not_govern() {
+        use WorkspaceIntelligenceHostUnsupportedScope as Unsupported;
+
+        assert_eq!(
+            rescan_scope_refusal(&InitialEnableRefusal::UnsupportedScope(
+                Unsupported::RemoteScope
+            ))
+            .code(),
+            "remote_workspace_unsupported"
+        );
+        for (scope, code) in [
+            (Unsupported::AssistantWorkspace, "assistant_workspace"),
+            (Unsupported::LegacyWorktreeReference, "legacy_worktree_reference"),
+            (
+                Unsupported::UnresolvedWorktreeParent,
+                "unresolved_worktree_parent",
+            ),
+            (Unsupported::NonUtf8Root, "non_utf8_root"),
+            (Unsupported::MalformedRecord, "malformed_record"),
+        ] {
+            assert_eq!(
+                rescan_scope_refusal(&InitialEnableRefusal::UnsupportedScope(scope)).code(),
+                code
+            );
+        }
+        assert_eq!(
+            rescan_scope_refusal(&InitialEnableRefusal::WorkspaceNotFound).code(),
+            "workspace_not_found"
+        );
+        assert_eq!(
+            rescan_scope_refusal(&InitialEnableRefusal::AnchorChanged).code(),
+            "anchor_changed"
+        );
+    }
+
+    /// One stored candidate of the fixtures, with every fact a surface renders.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    fn stored_candidate(
+        candidate_id: &str,
+        rule_text: &str,
+        state: CandidateState,
+    ) -> StoredCandidate {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            CandidateProvenance, CandidateSourceKind,
+        };
+        StoredCandidate {
+            candidate_id: candidate_id.to_owned(),
+            rule_text: rule_text.to_owned(),
+            provenance: vec![CandidateProvenance::prompt(
+                "session-1",
+                0,
+                "turn-0",
+                "message-0",
+                "a".repeat(64),
+            )],
+            source_kind: CandidateSourceKind::Prompt,
+            conflict_target_ids: Vec::new(),
+            control_generation: 7,
+            model_id: "model-1".to_owned(),
+            source_revision: "source-revision-1".to_owned(),
+            state,
+            decided_at_revision: None,
+        }
+    }
+
+    /// Blocks the regression where a scan code is renamed on its way to a surface, or where the
+    /// counters are re-derived instead of carried: every field is the pass's own answer.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[test]
+    fn a_scan_report_carries_the_pass_answers_verbatim() {
+        for code in [
+            "generated",
+            "no_candidates",
+            "no_input",
+            "model_unresolvable",
+            "scope_busy",
+            "scope_not_intelligent",
+            "invalid_reply",
+            "store_refused",
+            "provider_failed",
+            "generation_timeout",
+            "generation_cancelled",
+            "unusable_reply",
+            "control_unavailable",
+            "workspace_unresolvable",
+            "session_list_failed",
+            "candidate_provenance_outside_page",
+        ] {
+            let mut pass = super::super::rules_pass::ScanReport::refused(code);
+            pass.model_id = Some("model-1".to_owned());
+            pass.sessions_listed = 3;
+            pass.sessions_scanned = 2;
+            pass.prompts_examined = 5;
+            pass.answers_examined = 4;
+            pass.prompts_sent = 5;
+            pass.answers_sent = 4;
+            pass.prompts_excluded = 1;
+            pass.candidates = 2;
+            pass.sessions_settled = 2;
+            pass.sessions_pending = 1;
+            pass.released = 1;
+            pass.release_code = Some("checkpoint_mismatch".to_owned());
+            pass.dedup_code = Some("provider_failed".to_owned());
+            pass.store_code = Some("unknown_candidate".to_owned());
+
+            let rendered = ScanReport::of(pass);
+
+            assert_eq!(rendered.code, code, "a pass code is never rewritten");
+            assert_eq!(rendered.model_id.as_deref(), Some("model-1"));
+            assert_eq!(rendered.sessions_listed, 3);
+            assert_eq!(rendered.sessions_scanned, 2);
+            assert_eq!(rendered.prompts_examined, 5);
+            assert_eq!(rendered.answers_examined, 4);
+            assert_eq!(rendered.prompts_sent, 5);
+            assert_eq!(rendered.answers_sent, 4);
+            assert_eq!(rendered.prompts_excluded, 1);
+            assert_eq!(rendered.candidates, 2);
+            assert_eq!(rendered.sessions_settled, 2);
+            assert_eq!(rendered.sessions_pending, 1);
+            assert_eq!(rendered.released, 1);
+            assert_eq!(rendered.release_code.as_deref(), Some("checkpoint_mismatch"));
+            assert_eq!(rendered.dedup_code.as_deref(), Some("provider_failed"));
+            assert_eq!(rendered.store_code.as_deref(), Some("unknown_candidate"));
+        }
+    }
+
+    /// Blocks the listing offering a decided rule as pending, hiding an effective rule, or rendering
+    /// a proposal a verdict retired as if it were approved.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[test]
+    fn a_candidate_list_splits_pending_effective_and_retired() {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            CandidateState, DedupVerdict, EffectiveRule, EffectiveRuleSet, RetiredRule,
+        };
+        let stored = vec![
+            stored_candidate("cand-pending", "run the focused test first", CandidateState::Pending),
+            stored_candidate("cand-retired", "prefer unit tests twice", CandidateState::Pending),
+            stored_candidate("cand-effective", "prefer unit tests", CandidateState::Approved),
+            stored_candidate("cand-rejected", "prefer e2e tests", CandidateState::Rejected),
+            stored_candidate("cand-revoked", "prefer no tests", CandidateState::Revoked),
+        ];
+        let fold = EffectiveRuleSet {
+            effective: vec![EffectiveRule {
+                candidate_id: "cand-effective".to_owned(),
+                rule_text: "prefer unit tests".to_owned(),
+            }],
+            retired: vec![RetiredRule {
+                candidate_id: "cand-retired".to_owned(),
+                rule_text: "prefer unit tests twice".to_owned(),
+                verdict: DedupVerdict::DuplicateOf("cand-effective".to_owned()),
+                retired_to: "cand-effective".to_owned(),
+            }],
+        };
+
+        let mut last_merge_ids = std::collections::BTreeMap::new();
+        last_merge_ids.insert("cand-effective".to_owned(), "merge-1".to_owned());
+
+        let view = CandidateListView::of(stored, &fold, &last_merge_ids);
+
+        assert_eq!(
+            view.pending
+                .iter()
+                .map(|row| row.candidate_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cand-pending"]
+        );
+        assert_eq!(
+            view.effective
+                .iter()
+                .map(|row| row.candidate_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cand-effective"],
+            "only the folded-in approval is effective"
+        );
+        assert_eq!(
+            view.retired
+                .iter()
+                .map(|row| row.candidate_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cand-retired"],
+            "a proposal a verdict retired is reported, and it is not offered as pending"
+        );
+        assert_eq!(
+            view.revoked
+                .iter()
+                .map(|row| row.candidate_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cand-revoked"],
+            "a withdrawn rule is reported as withdrawn, and nowhere else"
+        );
+        assert_eq!(
+            view.retired[0].reason_code.as_deref(),
+            Some("duplicate_of"),
+            "a retired proposal carries the verdict that retired it"
+        );
+        assert_eq!(view.effective[0].reason_code, None);
+        assert_eq!(
+            view.effective[0].last_merge_id.as_deref(),
+            Some("merge-1"),
+            "a row names the merge the log says touched it"
+        );
+        assert_eq!(view.pending[0].last_merge_id, None);
+        let row = &view.pending[0];
+        assert_eq!(row.rule_text, "run the focused test first");
+        assert_eq!(row.source_kind, "prompt");
+        assert_eq!(row.model_id, "model-1");
+        assert_eq!(row.control_generation, 7);
+        assert_eq!(
+            row.decided_at_revision, None,
+            "a pending proposal has no decision revision"
+        );
+    }
+
+    /// Blocks the regression where a decision code is invented, where a refusal is reported as an
+    /// applied decision, or where the surface cannot tell whether the rule is now in effect.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[test]
+    fn a_candidate_decision_maps_every_outcome() {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            CandidatesOutcome, CandidatesRefusal, EffectiveRule, EffectiveRuleSet,
+        };
+        let in_force = EffectiveRuleSet {
+            effective: vec![EffectiveRule {
+                candidate_id: "cand-1".to_owned(),
+                rule_text: "one rule".to_owned(),
+            }],
+            retired: Vec::new(),
+        };
+
+        let approved = CandidateDecisionView::of(
+            "cand-1",
+            CandidateDecisionRequest::Approve,
+            CandidatesOutcome::Applied { revision: 4 },
+            &in_force,
+        );
+        assert_eq!(approved.code, "approved");
+        assert_eq!(approved.state, "approved");
+        assert_eq!(approved.revision, Some(4));
+        assert!(approved.effective);
+
+        let already = CandidateDecisionView::of(
+            "cand-1",
+            CandidateDecisionRequest::Approve,
+            CandidatesOutcome::Replayed { revision: 4 },
+            &in_force,
+        );
+        assert_eq!(already.code, "already_decided");
+        assert_eq!(already.state, "approved");
+        assert_eq!(already.revision, Some(4));
+
+        let rejected = CandidateDecisionView::of(
+            "cand-1",
+            CandidateDecisionRequest::Reject,
+            CandidatesOutcome::Applied { revision: 5 },
+            &in_force,
+        );
+        assert_eq!(rejected.code, "rejected");
+        assert_eq!(rejected.state, "rejected");
+        assert_eq!(rejected.revision, Some(5));
+
+        // A revoke is its own decision and its own code: a surface that rendered it as a rejection
+        // could not say that a rule which had been in force was withdrawn.
+        let withdrew = CandidateDecisionView::of(
+            "cand-1",
+            CandidateDecisionRequest::Revoke,
+            CandidatesOutcome::Applied { revision: 6 },
+            &EffectiveRuleSet::default(),
+        );
+        assert_eq!(withdrew.code, "revoked");
+        assert_eq!(withdrew.state, "revoked");
+        assert_eq!(withdrew.revision, Some(6));
+        assert!(!withdrew.effective, "a withdrawn rule is not in force");
+
+        for (refusal, code) in [
+            (CandidatesRefusal::CandidateNotFound, "candidate_not_found"),
+            (CandidatesRefusal::DecisionConflict, "decision_conflict"),
+            (CandidatesRefusal::DuplicateCandidateConflict, "duplicate_candidate_conflict"),
+        ] {
+            let refused = CandidateDecisionView::of(
+                "cand-1",
+                CandidateDecisionRequest::Approve,
+                CandidatesOutcome::Rejected(refusal),
+                &in_force,
+            );
+            assert_eq!(refused.code, code, "a refusal keeps the store's own code");
+            assert_eq!(refused.state, "unchanged", "a refusal settles nothing");
+            assert_eq!(refused.revision, None, "a refusal writes no revision");
+        }
+    }
+
+    /// Blocks the regression where a surface can send a decision this tree does not have, or where
+    /// the three decisions stop being spelled the way the request documents them.
+    #[test]
+    fn a_decision_value_parses_to_its_own_decision_and_nothing_else() {
+        for (code, decision) in [
+            ("approve", CandidateDecisionRequest::Approve),
+            ("reject", CandidateDecisionRequest::Reject),
+            ("revoke", CandidateDecisionRequest::Revoke),
+        ] {
+            assert_eq!(CandidateDecisionRequest::parse(code), Some(decision));
+            assert_eq!(decision.code(), code);
+        }
+        for unknown in ["", " ", "Approve", "approved", "revoked", "delete", "revoke "] {
+            assert_eq!(
+                CandidateDecisionRequest::parse(unknown),
+                None,
+                "only the three documented values are decisions"
+            );
+        }
+        assert_eq!(
+            CANDIDATE_UNKNOWN_DECISION_CODE, "unknown_candidate_decision",
+            "the refusal of an unknown value is its own stable code"
+        );
+    }
+
+    /// Blocks the regression where the scan, the listing or the decision reaches storage for a
+    /// workspace this host does not govern, or where an off scope is read anyway.
+    ///
+    /// The real host, the real catalogue and the real stores: an OFF workspace answers its tier code
+    /// and leaves no sidecar, candidate or answer document behind; a governed one lists and settles
+    /// a real candidate document without any model call.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn the_scan_listing_and_decision_gate_on_the_scope_they_are_given() {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            record_pending_candidates, CandidateProvenance, PendingCandidate,
+        };
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{
+            disable_workspace, seed_local_workspace, test_path_manager,
+        };
+        use super::super::policy::CONTROL_SCHEMA_VERSION;
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        const WORKSPACE_ID: &str = "workspace-app";
+
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_local_workspace(&paths, WORKSPACE_ID, &temp.path().join("workspace"))
+            .await
+            .expect("seed one local workspace");
+        disable_workspace(&paths, WORKSPACE_ID, None)
+            .await
+            .expect("seed one off record");
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let app = host.app();
+
+        // An OFF scope is refused by its tier before a store is opened or a model is resolved.
+        let refused = app
+            .scan_rules(WORKSPACE_ID)
+            .await
+            .expect_err("an off scope is refused");
+        assert_eq!(refused.code(), "scope_not_intelligent");
+        assert!(!paths.workspace_intelligence_rules_sidecar_dir().exists());
+        assert!(!paths
+            .workspace_intelligence_rules_candidates_dir()
+            .exists());
+
+        // A workspace this host does not govern is refused with the catalogue's own code, and the
+        // remote class with the one code that says this build cannot scan it.
+        assert_eq!(
+            app.scan_rules("workspace-absent")
+                .await
+                .expect_err("an unknown workspace is refused")
+                .code(),
+            "workspace_not_found"
+        );
+
+        // A governed scope with a real candidate document lists and settles it, with no model call.
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1;
+        let scope_id = scope.as_str();
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let pending = PendingCandidate::content_addressed(
+            "run the focused test first",
+            vec![CandidateProvenance::prompt(
+                "session-1",
+                0,
+                "turn-0",
+                "message-0",
+                "a".repeat(64),
+            )],
+            Vec::new(),
+        );
+        record_pending_candidates(
+            &root,
+            &scope_id,
+            WORKSPACE_ID,
+            CONTROL_SCHEMA_VERSION as u64 + 6,
+            "model-1",
+            "source-revision-1",
+            std::slice::from_ref(&pending),
+        )
+        .await
+        .expect("record one pending candidate");
+
+        let listed = app
+            .list_rule_candidates(WORKSPACE_ID)
+            .await
+            .expect("the listing reads");
+        assert_eq!(listed.pending.len(), 1);
+        assert!(listed.effective.is_empty());
+        assert_eq!(listed.pending[0].rule_text, "run the focused test first");
+        assert_eq!(listed.pending[0].model_id, "model-1");
+
+        let decided = app
+            .decide_rule_candidate(
+                WORKSPACE_ID,
+                &pending.candidate_id,
+                CandidateDecisionRequest::Approve,
+            )
+            .await
+            .expect("the approval settles");
+        assert_eq!(decided.code, "approved");
+        assert_eq!(decided.state, "approved");
+        assert!(decided.effective, "an approval is effective at once");
+
+        let listed = app
+            .list_rule_candidates(WORKSPACE_ID)
+            .await
+            .expect("the listing reads again");
+        assert!(listed.pending.is_empty());
+        assert_eq!(listed.effective.len(), 1);
+        assert_eq!(listed.effective[0].candidate_id, pending.candidate_id);
+
+        // The same decision again is answered, not rewritten; a contradictory one is refused.
+        let again = app
+            .decide_rule_candidate(
+                WORKSPACE_ID,
+                &pending.candidate_id,
+                CandidateDecisionRequest::Approve,
+            )
+            .await
+            .expect("a repeated approval is answered");
+        assert_eq!(again.code, "already_decided");
+        let contradicted = app
+            .decide_rule_candidate(
+                WORKSPACE_ID,
+                &pending.candidate_id,
+                CandidateDecisionRequest::Reject,
+            )
+            .await
+            .expect("a contradictory decision is an answer, not a fault");
+        assert_eq!(contradicted.code, "decision_conflict");
+        assert_eq!(contradicted.state, "unchanged");
+        assert_eq!(contradicted.revision, None);
+        assert!(
+            contradicted.effective,
+            "the approved rule is still the one in effect"
+        );
+        let unknown = app
+            .decide_rule_candidate(
+                WORKSPACE_ID,
+                "cand-absent",
+                CandidateDecisionRequest::Approve,
+            )
+            .await
+            .expect("an unknown candidate is an answer, not a fault");
+        assert_eq!(unknown.code, "candidate_not_found");
+        assert!(!unknown.effective);
+    }
+
+    /// Blocks the regression where a dedup verdict takes an approved rule out of force, where a
+    /// revoke is not reachable, or where the listing keeps a withdrawn rule in `effective`.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn only_a_revoke_takes_an_approved_rule_out_of_force() {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            read_effective_set, record_dedup_increments, record_pending_candidates,
+            CandidateProvenance, DedupIncrement, DedupVerdict, PendingCandidate,
+        };
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{
+            disable_workspace, seed_local_workspace, test_path_manager,
+        };
+        use super::super::policy::CONTROL_SCHEMA_VERSION;
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        const WORKSPACE_ID: &str = "workspace-revoke";
+
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_local_workspace(&paths, WORKSPACE_ID, &temp.path().join("workspace"))
+            .await
+            .expect("seed one local workspace");
+        // The anchor and the control record are what name this host's scope; a decision does not
+        // need an intelligent workspace, only a governed one.
+        disable_workspace(&paths, WORKSPACE_ID, None)
+            .await
+            .expect("seed one off record");
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let app = host.app();
+
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1;
+        let scope_id = scope.as_str();
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let generation = CONTROL_SCHEMA_VERSION as u64 + 6;
+        let mut recorded = Vec::new();
+        for (index, statement) in ["prefer unit tests", "prefer integration tests"]
+            .into_iter()
+            .enumerate()
+        {
+            let candidate = PendingCandidate::content_addressed(
+                statement,
+                vec![CandidateProvenance::prompt(
+                    "session-1",
+                    index,
+                    format!("turn-{index}"),
+                    format!("message-{index}"),
+                    "a".repeat(64),
+                )],
+                Vec::new(),
+            );
+            record_pending_candidates(
+                &root,
+                &scope_id,
+                WORKSPACE_ID,
+                generation,
+                "model-1",
+                "source-revision-1",
+                std::slice::from_ref(&candidate),
+            )
+            .await
+            .expect("record one pending candidate");
+            recorded.push(candidate.candidate_id);
+        }
+        let (withdrawn, kept) = (recorded[0].clone(), recorded[1].clone());
+        for candidate_id in [&withdrawn, &kept] {
+            let view = app
+                .decide_rule_candidate(
+                    WORKSPACE_ID,
+                    candidate_id,
+                    CandidateDecisionRequest::Approve,
+                )
+                .await
+                .expect("the approval settles");
+            assert_eq!(view.code, "approved");
+            assert!(view.effective);
+        }
+        assert_eq!(
+            read_effective_set(&root, &scope_id, WORKSPACE_ID)
+                .await
+                .expect("the fold reads")
+                .effective
+                .len(),
+            2,
+            "both approvals are in force"
+        );
+
+        // A verdict that would retire a *proposal* cannot retire an approved rule.
+        record_dedup_increments(
+            &root,
+            &scope_id,
+            WORKSPACE_ID,
+            "model-1",
+            "source-revision-2",
+            &[DedupIncrement {
+                candidate_id: withdrawn.clone(),
+                verdict: DedupVerdict::DuplicateOf(kept.clone()),
+            }],
+        )
+        .await
+        .expect("the verdict is appended");
+        let listed = app
+            .list_rule_candidates(WORKSPACE_ID)
+            .await
+            .expect("the listing reads");
+        assert_eq!(
+            listed.effective.len(),
+            2,
+            "a duplicate-of verdict never takes an approved rule out of force"
+        );
+        assert!(listed.retired.is_empty());
+
+        // The human revoke is the one path that does.
+        let revoked = app
+            .decide_rule_candidate(
+                WORKSPACE_ID,
+                &withdrawn,
+                CandidateDecisionRequest::Revoke,
+            )
+            .await
+            .expect("the revoke settles");
+        assert_eq!(revoked.code, "revoked");
+        assert_eq!(revoked.state, "revoked");
+        assert!(revoked.revision.is_some(), "the withdrawal is recorded");
+        assert!(!revoked.effective, "a withdrawn rule is out of force");
+
+        let listed = app
+            .list_rule_candidates(WORKSPACE_ID)
+            .await
+            .expect("the listing reads again");
+        assert_eq!(listed.effective.len(), 1, "only the kept rule is in force");
+        assert_eq!(listed.effective[0].candidate_id, kept);
+        assert!(
+            !listed
+                .effective
+                .iter()
+                .chain(listed.pending.iter())
+                .chain(listed.retired.iter())
+                .any(|view| view.candidate_id == withdrawn),
+            "a withdrawn rule is decided, so it is offered nowhere"
+        );
+
+        let repeated = app
+            .decide_rule_candidate(
+                WORKSPACE_ID,
+                &withdrawn,
+                CandidateDecisionRequest::Revoke,
+            )
+            .await
+            .expect("a repeated revoke is answered");
+        assert_eq!(repeated.code, "already_decided");
+        assert!(!repeated.effective);
+
+        // A revoke is only ever a withdrawal of an approval, never a way out of a pending proposal.
+        let proposal = PendingCandidate::content_addressed(
+            "never approved at all",
+            vec![CandidateProvenance::prompt(
+                "session-1",
+                2,
+                "turn-2",
+                "message-2",
+                "a".repeat(64),
+            )],
+            Vec::new(),
+        );
+        record_pending_candidates(
+            &root,
+            &scope_id,
+            WORKSPACE_ID,
+            generation,
+            "model-1",
+            "source-revision-3",
+            std::slice::from_ref(&proposal),
+        )
+        .await
+        .expect("record one more proposal");
+        let conflicted = app
+            .decide_rule_candidate(
+                WORKSPACE_ID,
+                &proposal.candidate_id,
+                CandidateDecisionRequest::Revoke,
+            )
+            .await
+            .expect("a revoke of a proposal is an answer, not a fault");
+        assert_eq!(conflicted.code, "decision_conflict");
+        assert_eq!(conflicted.state, "unchanged");
+        assert!(!conflicted.effective);
+    }
+
+    /// The workspace every merge case runs against.
+    const MERGE_WORKSPACE_ID: &str = "workspace-merge";
+
+    /// A host over one enabled workspace whose control record names one explicit model.
+    ///
+    /// Everything is real - the persisted catalogue, the anchor, the control record and the
+    /// candidate store - because the point of these cases is that the *product* path reaches the
+    /// merge. Only the classifier is a double, since a merge is the one step that would otherwise
+    /// reach a model.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    async fn merge_fixture() -> (
+        tempfile::TempDir,
+        std::sync::Arc<crate::infrastructure::PathManager>,
+        WorkspaceIntelligenceApp,
+    ) {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+        use openbitfun_services_core::workspace_intelligence_store::{
+            ControlFieldUpdate, ControlGenerationExpectation, WorkspaceIntelligenceControlPatch,
+            WorkspaceIntelligenceStore,
+        };
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{
+            enable_workspace, seed_local_workspace, test_path_manager,
+        };
+        use super::super::policy::CONTROL_SCHEMA_VERSION;
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_local_workspace(&paths, MERGE_WORKSPACE_ID, &temp.path().join("workspace"))
+            .await
+            .expect("seed one local workspace");
+        enable_workspace(&paths, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the scope enables");
+        // A scope is `Intelligent` once its record names an explicit model, and a merge reads that
+        // same reference: without one the call answers `scope_not_intelligent`, which is exactly
+        // what the off-scope case asserts.
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1
+            .as_str()
+            .to_owned();
+        let control = WorkspaceIntelligenceStore::new(
+            paths.workspace_intelligence_control_dir(),
+            vec![CONTROL_SCHEMA_VERSION],
+        );
+        let generation = control
+            .read(&scope)
+            .await
+            .expect("the control record reads")
+            .expect("the control record exists")
+            .control_generation;
+        control
+            .update(
+                &scope,
+                ControlGenerationExpectation::Exactly(generation),
+                WorkspaceIntelligenceControlPatch {
+                    model_ref: ControlFieldUpdate::Set("workspace-model".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the reference is stored");
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let app = host.app();
+        (temp, paths, app)
+    }
+
+    /// The store's own names, spelled once for the doubles below.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+        CandidateProvenance as MergeProvenance, DedupVerdict as MergeVerdict,
+        PendingCandidate as MergeProposal,
+    };
+
+    /// One proposal resting on one prompt of one Session.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    fn merge_candidate(rule_text: &str, turn: usize) -> MergeProposal {
+        MergeProposal::content_addressed(
+            rule_text,
+            vec![MergeProvenance::prompt(
+                "session-1",
+                turn,
+                format!("turn-{turn}"),
+                format!("message-{turn}"),
+                "a".repeat(64),
+            )],
+            Vec::new(),
+        )
+    }
+
+    /// The bytes of the one candidate document a scope holds.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    fn candidate_document_bytes(root: &std::path::Path) -> Vec<u8> {
+        let mut files = std::fs::read_dir(root.join("rules-candidates"))
+            .expect("the candidate root exists")
+            .flatten()
+            .map(|entry| entry.path())
+            // The store keeps its lock beside the document; only the document is the comparison.
+            .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+            .collect::<Vec<_>>();
+        files.sort();
+        assert_eq!(files.len(), 1, "one scope, one document");
+        std::fs::read(&files[0]).expect("the document reads")
+    }
+
+    /// A classifier that answers a scripted verdict per candidate id.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    struct ScriptedDedup {
+        verdicts: Vec<(String, MergeVerdict)>,
+    }
+
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[async_trait::async_trait]
+    impl super::super::rules_dedup::RulesSemanticDedup for ScriptedDedup {
+        async fn classify(
+            &self,
+            request: super::super::rules_dedup::DedupRequest,
+        ) -> Result<super::super::rules_dedup::DedupVerdicts, super::super::rules_dedup::DedupError>
+        {
+            use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+                DedupIncrement, DedupVerdict,
+            };
+            Ok(super::super::rules_dedup::DedupVerdicts {
+                increments: request
+                    .candidates
+                    .iter()
+                    .map(|rule| DedupIncrement {
+                        candidate_id: rule.candidate_id.clone(),
+                        verdict: self
+                            .verdicts
+                            .iter()
+                            .find(|(candidate_id, _)| *candidate_id == rule.candidate_id)
+                            .map(|(_, verdict)| verdict.clone())
+                            .unwrap_or(DedupVerdict::Unique),
+                    })
+                    .collect(),
+            })
+        }
+    }
+
+    /// A classifier that never answers, so a case can prove the merge does not wait for one.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    struct HungDedup;
+
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[async_trait::async_trait]
+    impl super::super::rules_dedup::RulesSemanticDedup for HungDedup {
+        async fn classify(
+            &self,
+            _request: super::super::rules_dedup::DedupRequest,
+        ) -> Result<super::super::rules_dedup::DedupVerdicts, super::super::rules_dedup::DedupError>
+        {
+            std::future::pending().await
+        }
+    }
+
+    /// Blocks the regression where a merge becomes reachable only from a test, or where the
+    /// product path answers a code that hides what happened.
+    ///
+    /// One unique proposal and one that restates an effective rule: only the unique one is applied,
+    /// the other stays a proposal with its own reason, and the store's effective set says the same.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_merge_applies_only_the_certainly_unique_rule() {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            read_effective_set, record_pending_candidates, DedupVerdict,
+        };
+
+        let (_temp, paths, app) = merge_fixture().await;
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1
+            .as_str()
+            .to_owned();
+        let unique = merge_candidate("run the focused test first", 0);
+        let restating = merge_candidate("always run the focused test first", 1);
+        record_pending_candidates(
+            &root,
+            &scope,
+            MERGE_WORKSPACE_ID,
+            1,
+            "workspace-model",
+            "source-revision",
+            &[unique.clone(), restating.clone()],
+        )
+        .await
+        .expect("two proposals are recorded");
+
+        let dedup = ScriptedDedup {
+            verdicts: vec![
+                (unique.candidate_id.clone(), DedupVerdict::Unique),
+                (
+                    restating.candidate_id.clone(),
+                    DedupVerdict::EquivalentTo("already-effective".to_owned()),
+                ),
+            ],
+        };
+        let view = app
+            .merge_pending_rules_with_dedup(
+                MERGE_WORKSPACE_ID,
+                &dedup,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("the workspace is governed, so the merge runs");
+
+        assert_eq!(view.code, "merged");
+        assert_eq!(view.applied, vec![unique.candidate_id.clone()]);
+        assert_eq!(view.proposals.len(), 1);
+        assert_eq!(view.proposals[0].candidate_id, restating.candidate_id);
+        assert_eq!(view.proposals[0].reason_code, "equivalent_to");
+        assert!(!view.rolled_back);
+        assert!(!view.merge_id.is_empty(), "a merge is audited under its id");
+
+        let effective = read_effective_set(&root, &scope, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the effective set reads");
+        assert_eq!(
+            effective
+                .effective
+                .iter()
+                .map(|rule| rule.candidate_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![unique.candidate_id.as_str()],
+            "only the rule the classification proved unique is in force"
+        );
+    }
+
+    /// A merge the store already holds is answered, not recorded twice, and nothing is written.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_second_identical_merge_is_answered_without_a_write() {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            read_merges, record_pending_candidates, DedupVerdict,
+        };
+
+        let (_temp, paths, app) = merge_fixture().await;
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1
+            .as_str()
+            .to_owned();
+        let restating = merge_candidate("always run the focused test first", 0);
+        record_pending_candidates(
+            &root,
+            &scope,
+            MERGE_WORKSPACE_ID,
+            1,
+            "workspace-model",
+            "source-revision",
+            std::slice::from_ref(&restating),
+        )
+        .await
+        .expect("one proposal is recorded");
+
+        let dedup = ScriptedDedup {
+            verdicts: vec![(
+                restating.candidate_id.clone(),
+                DedupVerdict::DuplicateOf("already-effective".to_owned()),
+            )],
+        };
+        let first = app
+            .merge_pending_rules_with_dedup(
+                MERGE_WORKSPACE_ID,
+                &dedup,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("the first merge runs");
+        assert_eq!(first.code, "nothing_applied");
+        assert_eq!(first.proposals[0].reason_code, "duplicate_of");
+        assert!(
+            first.merge_id.is_empty(),
+            "a merge that changed nothing offers no rollback"
+        );
+        let recorded = read_merges(&root, &scope, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the log reads");
+        assert_eq!(recorded.len(), 1, "the attempt is still audited");
+        let after_first = candidate_document_bytes(&root);
+
+        let second = app
+            .merge_pending_rules_with_dedup(
+                MERGE_WORKSPACE_ID,
+                &dedup,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("the second merge is answered");
+        assert_eq!(second.code, "already_merged");
+        assert_eq!(
+            second.merge_id, recorded[0].merge_id,
+            "the replay names the statement the log already holds"
+        );
+        assert_eq!(
+            candidate_document_bytes(&root),
+            after_first,
+            "a replayed merge writes nothing"
+        );
+    }
+
+    /// A rollback returns every applied rule to pending and out of force, once.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_rollback_returns_the_applied_rule_to_pending() {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            read_effective_set, record_pending_candidates,
+        };
+
+        let (_temp, paths, app) = merge_fixture().await;
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1
+            .as_str()
+            .to_owned();
+        let unique = merge_candidate("run the focused test first", 0);
+        record_pending_candidates(
+            &root,
+            &scope,
+            MERGE_WORKSPACE_ID,
+            1,
+            "workspace-model",
+            "source-revision",
+            std::slice::from_ref(&unique),
+        )
+        .await
+        .expect("one proposal is recorded");
+        let dedup = ScriptedDedup {
+            verdicts: Vec::new(),
+        };
+        let merged = app
+            .merge_pending_rules_with_dedup(
+                MERGE_WORKSPACE_ID,
+                &dedup,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("the merge runs");
+        assert_eq!(merged.code, "merged");
+
+        let rolled_back = app
+            .rollback_rule_merge(MERGE_WORKSPACE_ID, &merged.merge_id)
+            .await
+            .expect("the rollback runs");
+        assert_eq!(rolled_back.code, "rolled_back");
+        assert!(rolled_back.rolled_back);
+        assert_eq!(rolled_back.applied, vec![unique.candidate_id.clone()]);
+        let effective = read_effective_set(&root, &scope, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the effective set reads");
+        assert!(
+            effective.effective.is_empty(),
+            "a rolled-back rule leaves the effective set"
+        );
+        let listed = app
+            .list_rule_candidates(MERGE_WORKSPACE_ID)
+            .await
+            .expect("the listing reads");
+        assert_eq!(listed.pending.len(), 1, "the rule is a proposal again");
+        assert_eq!(listed.pending[0].candidate_id, unique.candidate_id);
+
+        let bytes = candidate_document_bytes(&root);
+        let again = app
+            .rollback_rule_merge(MERGE_WORKSPACE_ID, &merged.merge_id)
+            .await
+            .expect("a repeated rollback is answered");
+        assert_eq!(again.code, "already_rolled_back");
+        assert_eq!(
+            candidate_document_bytes(&root),
+            bytes,
+            "a repeated rollback writes nothing"
+        );
+    }
+
+    /// An off scope is refused by its tier before a store is opened.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_merge_on_an_unintelligent_scope_touches_nothing() {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{
+            disable_workspace, seed_local_workspace, test_path_manager,
+        };
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_local_workspace(&paths, MERGE_WORKSPACE_ID, &temp.path().join("workspace"))
+            .await
+            .expect("seed one local workspace");
+        disable_workspace(&paths, MERGE_WORKSPACE_ID, None)
+            .await
+            .expect("seed one off record");
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let refused = host
+            .app()
+            .merge_pending_rules(MERGE_WORKSPACE_ID)
+            .await
+            .expect_err("an off scope has nothing to merge");
+        assert_eq!(refused.code(), "scope_not_intelligent");
+        assert!(!paths
+            .workspace_intelligence_rules_candidates_dir()
+            .exists());
+    }
+
+    /// A remote workspace is refused with the one code that says this build cannot merge it.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_merge_on_a_remote_workspace_is_refused() {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{seed_remote_workspace, test_path_manager};
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_remote_workspace(&paths, "workspace-remote").await;
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let refused = host
+            .app()
+            .merge_pending_rules("workspace-remote")
+            .await
+            .expect_err("a remote scope is not merged locally");
+        assert_eq!(refused.code(), REMOTE_WORKSPACE_UNSUPPORTED_CODE);
+        assert!(!paths
+            .workspace_intelligence_rules_candidates_dir()
+            .exists(),
+            "nothing is read or written for a remote scope");
+    }
+
+    /// A classifier that never answers is bounded, and its silence applies nothing.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_hung_classifier_answers_the_timeout_code_and_applies_nothing() {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            read_effective_set, read_merges, record_pending_candidates,
+        };
+
+        let (_temp, paths, app) = merge_fixture().await;
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1
+            .as_str()
+            .to_owned();
+        let unique = merge_candidate("run the focused test first", 0);
+        record_pending_candidates(
+            &root,
+            &scope,
+            MERGE_WORKSPACE_ID,
+            1,
+            "workspace-model",
+            "source-revision",
+            std::slice::from_ref(&unique),
+        )
+        .await
+        .expect("one proposal is recorded");
+
+        let view = app
+            .merge_pending_rules_with_dedup(
+                MERGE_WORKSPACE_ID,
+                &HungDedup,
+                std::time::Duration::from_millis(50),
+            )
+            .await
+            .expect("a silent classifier is answered, not waited for");
+        assert_eq!(view.code, "generation_timeout");
+        assert!(view.applied.is_empty(), "silence applies nothing");
+        assert_eq!(view.proposals.len(), 1);
+        assert_eq!(view.proposals[0].reason_code, "generation_timeout");
+        let effective = read_effective_set(&root, &scope, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the effective set reads");
+        assert!(effective.effective.is_empty());
+        assert_eq!(
+            read_merges(&root, &scope, MERGE_WORKSPACE_ID)
+                .await
+                .expect("the merge log reads")
+                .len(),
+            1,
+            "the attempt is audited, with every candidate left a proposal"
+        );
+    }
+
+    /// A scope with nothing to merge writes no document and says so.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_merge_with_no_pending_proposal_writes_nothing() {
+        let (_temp, paths, app) = merge_fixture().await;
+        let view = app
+            .merge_pending_rules(MERGE_WORKSPACE_ID)
+            .await
+            .expect("an intelligent scope with no proposals is an answer");
+        assert_eq!(view.code, MERGE_NO_PENDING_CODE);
+        assert!(view.applied.is_empty());
+        assert!(view.proposals.is_empty());
+        assert!(view.merge_id.is_empty());
+        assert!(!paths
+            .workspace_intelligence_rules_candidates_dir()
+            .exists());
+    }
+
+    /// Every code a merge or a rollback can answer reaches the view verbatim.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[test]
+    fn an_offline_merge_view_carries_every_code_verbatim() {
+        use super::super::rules_offline_merge::MergeReport;
+
+        let report = |code: &str, applied: Vec<&str>, proposals: Vec<(&str, &str)>, rolled_back| {
+            MergeReport {
+                code: code.to_owned(),
+                merge_id: "merge-1".to_owned(),
+                applied: applied.into_iter().map(str::to_owned).collect(),
+                proposals: proposals
+                    .into_iter()
+                    .map(|(candidate_id, reason)| (candidate_id.to_owned(), reason.to_owned()))
+                    .collect(),
+                rolled_back,
+            }
+        };
+
+        for (code, rolled_back) in [
+            ("merged", false),
+            ("nothing_applied", false),
+            ("already_merged", false),
+            ("generation_timeout", false),
+            ("provider_failed", false),
+            ("unusable_reply", false),
+            ("merge_not_found", false),
+            ("merge_id_conflict", false),
+            ("rolled_back", true),
+            ("already_rolled_back", true),
+            ("rollback_not_allowed", true),
+        ] {
+            let view = OfflineMergeView::of(report(code, Vec::new(), Vec::new(), rolled_back));
+            assert_eq!(view.code, code, "the code is carried, never translated");
+            // A merge that applied nothing is audited but offers no rollback: only an answer that
+            // changed something - or a recorded merge being replayed or undone - hands out an id.
+            let expected_id = match code {
+                "nothing_applied" => "",
+                _ => "merge-1",
+            };
+            assert_eq!(view.merge_id, expected_id, "the id of {code}");
+            assert_eq!(view.rolled_back, rolled_back);
+        }
+
+        let view = OfflineMergeView::of(report(
+            "merged",
+            vec!["candidate-1"],
+            vec![("candidate-2", "equivalent_to")],
+            false,
+        ));
+        assert_eq!(view.applied, vec!["candidate-1"]);
+        assert_eq!(view.proposals.len(), 1);
+        assert_eq!(view.proposals[0].candidate_id, "candidate-2");
+        assert_eq!(view.proposals[0].reason_code, "equivalent_to");
+    }
+
+    /// A rule a human withdrew is a fact the surface has to be able to show.
+    ///
+    /// It appears in `revoked` only - not among the proposals a human may decide, not among the
+    /// rules in force - and it carries the revision the withdrawal was taken at.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_revoked_candidate_is_listed_only_as_revoked() {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::
+            record_pending_candidates;
+
+        let (_temp, paths, app) = merge_fixture().await;
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1
+            .as_str()
+            .to_owned();
+        let proposal = merge_candidate("run the focused test first", 0);
+        record_pending_candidates(
+            &root,
+            &scope,
+            MERGE_WORKSPACE_ID,
+            1,
+            "workspace-model",
+            "source-revision",
+            std::slice::from_ref(&proposal),
+        )
+        .await
+        .expect("one proposal is recorded");
+
+        let approved = app
+            .decide_rule_candidate(
+                MERGE_WORKSPACE_ID,
+                &proposal.candidate_id,
+                CandidateDecisionRequest::Approve,
+            )
+            .await
+            .expect("the approval settles");
+        assert_eq!(approved.code, CANDIDATE_APPROVED_CODE);
+        let withdrawn = app
+            .decide_rule_candidate(
+                MERGE_WORKSPACE_ID,
+                &proposal.candidate_id,
+                CandidateDecisionRequest::Revoke,
+            )
+            .await
+            .expect("the withdrawal settles");
+        assert_eq!(withdrawn.code, CANDIDATE_REVOKED_CODE);
+        let revision = withdrawn.revision.expect("a revoke writes a revision");
+
+        let listed = app
+            .list_rule_candidates(MERGE_WORKSPACE_ID)
+            .await
+            .expect("the listing reads");
+        assert!(listed.pending.is_empty(), "a withdrawn rule is not offered again");
+        assert!(listed.effective.is_empty(), "it is not in force");
+        assert!(listed.retired.is_empty(), "it was not retired by a verdict");
+        assert_eq!(listed.revoked.len(), 1, "it is reported as withdrawn");
+        let row = &listed.revoked[0];
+        assert_eq!(row.candidate_id, proposal.candidate_id);
+        assert_eq!(
+            row.decided_at_revision,
+            Some(revision),
+            "the row names the revision the withdrawal wrote"
+        );
+
+        // `revoked` is terminal: the approval path refuses instead of reviving it.
+        let revived = app
+            .decide_rule_candidate(
+                MERGE_WORKSPACE_ID,
+                &proposal.candidate_id,
+                CandidateDecisionRequest::Approve,
+            )
+            .await
+            .expect("a contradicted decision is an answer, not a fault");
+        assert_eq!(revived.code, "decision_conflict");
+        assert_eq!(revived.state, "unchanged");
+        assert!(!revived.effective);
+        let after = app
+            .list_rule_candidates(MERGE_WORKSPACE_ID)
+            .await
+            .expect("the listing reads again");
+        assert_eq!(after.revoked.len(), 1, "nothing was revived");
+        assert_eq!(after.revoked[0].decided_at_revision, Some(revision));
+        assert!(after.effective.is_empty());
+        assert!(after.pending.is_empty());
+    }
+
+    /// A proposal a verdict retired says which verdict retired it, so a surface can explain it.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_retired_proposal_carries_its_verdict_code() {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            record_dedup_increments, record_pending_candidates, DedupIncrement, DedupVerdict,
+        };
+
+        let (_temp, paths, app) = merge_fixture().await;
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1
+            .as_str()
+            .to_owned();
+        let in_force = merge_candidate("run the focused test first", 0);
+        let restating = merge_candidate("always run the focused test first", 1);
+        record_pending_candidates(
+            &root,
+            &scope,
+            MERGE_WORKSPACE_ID,
+            1,
+            "workspace-model",
+            "source-revision",
+            &[in_force.clone(), restating.clone()],
+        )
+        .await
+        .expect("two proposals are recorded");
+        app.decide_rule_candidate(
+            MERGE_WORKSPACE_ID,
+            &in_force.candidate_id,
+            CandidateDecisionRequest::Approve,
+        )
+        .await
+        .expect("the first rule is approved");
+        record_dedup_increments(
+            &root,
+            &scope,
+            MERGE_WORKSPACE_ID,
+            "workspace-model",
+            "source-revision",
+            &[DedupIncrement {
+                candidate_id: restating.candidate_id.clone(),
+                verdict: DedupVerdict::EquivalentTo(in_force.candidate_id.clone()),
+            }],
+        )
+        .await
+        .expect("the verdict is recorded");
+
+        let listed = app
+            .list_rule_candidates(MERGE_WORKSPACE_ID)
+            .await
+            .expect("the listing reads");
+        assert_eq!(listed.retired.len(), 1);
+        let row = &listed.retired[0];
+        assert_eq!(row.candidate_id, restating.candidate_id);
+        assert_eq!(
+            row.reason_code.as_deref(),
+            Some("equivalent_to"),
+            "the retired row names the verdict that retired it"
+        );
+        assert_eq!(
+            listed.effective[0].reason_code, None,
+            "a rule in force is not retired by anything"
+        );
+        assert_eq!(listed.effective[0].decided_at_revision.is_some(), true);
+    }
+
+    /// Every candidate says which merge last touched it, or nothing at all.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_candidate_reports_the_last_merge_that_touched_it() {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            record_pending_candidates, DedupVerdict,
+        };
+
+        let (_temp, paths, app) = merge_fixture().await;
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1
+            .as_str()
+            .to_owned();
+        let applied_rule = merge_candidate("run the focused test first", 0);
+        let restating = merge_candidate("always run the focused test first", 1);
+        // Recorded after the merge below, so it is a proposal no merge ever named.
+        let untouched = merge_candidate("prefer unit tests", 2);
+        record_pending_candidates(
+            &root,
+            &scope,
+            MERGE_WORKSPACE_ID,
+            1,
+            "workspace-model",
+            "source-revision",
+            &[applied_rule.clone(), restating.clone()],
+        )
+        .await
+        .expect("two proposals are recorded");
+        let dedup = ScriptedDedup {
+            verdicts: vec![(
+                restating.candidate_id.clone(),
+                DedupVerdict::EquivalentTo("already-effective".to_owned()),
+            )],
+        };
+        let merged = app
+            .merge_pending_rules_with_dedup(
+                MERGE_WORKSPACE_ID,
+                &dedup,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("the merge runs");
+        assert_eq!(merged.code, "merged");
+        record_pending_candidates(
+            &root,
+            &scope,
+            MERGE_WORKSPACE_ID,
+            1,
+            "workspace-model",
+            "source-revision",
+            std::slice::from_ref(&untouched),
+        )
+        .await
+        .expect("one more proposal is recorded outside any merge");
+
+        let listed = app
+            .list_rule_candidates(MERGE_WORKSPACE_ID)
+            .await
+            .expect("the listing reads");
+        let row = |candidate_id: &str| {
+            listed
+                .pending
+                .iter()
+                .chain(listed.effective.iter())
+                .chain(listed.retired.iter())
+                .find(|row| row.candidate_id == candidate_id)
+                .cloned()
+                .expect("the candidate is listed")
+        };
+        assert_eq!(
+            row(&applied_rule.candidate_id).last_merge_id.as_deref(),
+            Some(merged.merge_id.as_str()),
+            "an applied rule names the merge that applied it"
+        );
+        assert_eq!(
+            row(&restating.candidate_id).last_merge_id.as_deref(),
+            Some(merged.merge_id.as_str()),
+            "a proposal names the merge that proposed it"
+        );
+        assert_eq!(
+            row(&untouched.candidate_id).last_merge_id,
+            None,
+            "a candidate no merge named names none"
+        );
+    }
+
+    /// A merge that changed nothing offers no rollback, and its audit entry still exists.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn nothing_applied_publishes_no_rollback_id() {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            read_merges, record_pending_candidates, DedupVerdict,
+        };
+
+        let (_temp, paths, app) = merge_fixture().await;
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1
+            .as_str()
+            .to_owned();
+        let restating = merge_candidate("always run the focused test first", 0);
+        record_pending_candidates(
+            &root,
+            &scope,
+            MERGE_WORKSPACE_ID,
+            1,
+            "workspace-model",
+            "source-revision",
+            std::slice::from_ref(&restating),
+        )
+        .await
+        .expect("one proposal is recorded");
+        let dedup = ScriptedDedup {
+            verdicts: vec![(
+                restating.candidate_id.clone(),
+                DedupVerdict::DuplicateOf("already-effective".to_owned()),
+            )],
+        };
+
+        let first = app
+            .merge_pending_rules_with_dedup(
+                MERGE_WORKSPACE_ID,
+                &dedup,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("the merge runs");
+        assert_eq!(first.code, "nothing_applied");
+        assert!(
+            first.merge_id.is_empty(),
+            "a merge that changed nothing offers no rollback"
+        );
+        let log = read_merges(&root, &scope, MERGE_WORKSPACE_ID)
+            .await
+            .expect("the log reads");
+        assert_eq!(log.len(), 1, "the attempt is still audited");
+
+        // The replay names the recorded merge: that one is real and a human may want it undone.
+        let second = app
+            .merge_pending_rules_with_dedup(
+                MERGE_WORKSPACE_ID,
+                &dedup,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("the second merge is answered");
+        assert_eq!(second.code, "already_merged");
+        assert_eq!(
+            second.merge_id, log[0].merge_id,
+            "an existing recorded merge keeps its id"
+        );
     }
 }

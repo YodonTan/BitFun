@@ -2,12 +2,12 @@
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
   "catalogDigest": "6a6de5f67359bdd2aead1692c4afd1b748e601045004dc140dd73b92342dd2bc",
-  "commandCount": 713,
+  "commandCount": 719,
   "coverage": {
-    "commandCount": 713,
+    "commandCount": 719,
     "documentedCommandCount": 638,
-    "implementationCommandCount": 75,
-    "implementationDigest": "8f0de54af082fe2f57c58736a530b35ce41a404ab69fbe2f74eca4ec5a74300e"
+    "implementationCommandCount": 81,
+    "implementationDigest": "991996e7661a4850625c7aa5bd511d458b1fc5bea44982af48c2bb63db24c4a0"
   },
   "commands": [
     {
@@ -1798,6 +1798,18 @@
       "sourceFile": "src/apps/desktop/src/api/debug_api.rs",
       "signature": "fn debug_open_devtools(app: tauri::AppHandle) -> Result<(), String>",
       "remoteWorkspacePolicy": "LocalOnly"
+    },
+    {
+      "id": "decide_rule_candidate",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::decide_rule_candidate",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn decide_rule_candidate( _state: State<'_, AppState>, request: DecideRuleCandidateRequest, ) -> Result<CandidateDecisionView, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
       "id": "decompress_path",
@@ -5512,6 +5524,18 @@
       "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
+      "id": "list_rule_candidates",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::list_rule_candidates",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn list_rule_candidates( _state: State<'_, AppState>, request: ListRuleCandidatesRequest, ) -> Result<CandidateListView, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
+    },
+    {
       "id": "list_sessions",
       "moduleId": "agentic",
       "capabilityId": "feature.ai-assistant",
@@ -5873,6 +5897,18 @@
       "sourceFile": "src/apps/desktop/src/api/market_image_api.rs",
       "signature": "fn market_image_load( app: tauri::AppHandle, request: MarketImageRequest, ) -> Result<tauri::ipc::Response, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "merge_rule_candidates",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::merge_rule_candidates",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn merge_rule_candidates( _state: State<'_, AppState>, request: MergeRuleCandidatesRequest, ) -> Result<OfflineMergeView, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
       "id": "miniapp_agent_cancel",
@@ -8008,6 +8044,18 @@
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
+      "id": "rescan_rules",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::rescan_rules",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn rescan_rules( _state: State<'_, AppState>, request: RescanRulesRequest, ) -> Result<RescanReport, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
+    },
+    {
       "id": "reset_agent_profile_config",
       "moduleId": "config",
       "capabilityId": "feature.agents",
@@ -8555,6 +8603,18 @@
       "remoteWorkspacePolicy": "LegacyUnaudited"
     },
     {
+      "id": "rollback_rule_merge",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::rollback_rule_merge",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn rollback_rule_merge( _state: State<'_, AppState>, request: RollbackRuleMergeRequest, ) -> Result<OfflineMergeView, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
+    },
+    {
       "id": "rollback_session",
       "moduleId": "snapshot_service",
       "capabilityId": "feature.files-editor",
@@ -8787,6 +8847,18 @@
       "sourceFile": "src/apps/desktop/src/api/config_api.rs",
       "signature": "fn save_web_search_credential( _state: State<'_, AppState>, request: openbitfun_core::service::web_search::SaveWebSearchCredentialRequest, ) -> Result<openbitfun_core::service::web_search::WebSearchCredentialStatus, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "scan_rules",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::scan_rules",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn scan_rules( _state: State<'_, AppState>, request: ScanRulesRequest, ) -> Result<ScanReport, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
       "id": "scan_workspace_info",

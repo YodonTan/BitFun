@@ -869,3 +869,207 @@ async fn compression_failure_preserves_context_and_success_count() {
         AgenticEvent::ContextCompressionCompleted { .. }
     )));
 }
+
+/// Blocks the regression where the **automatic** compression commit forgets to reset the Session's
+/// delivered rules projection.
+///
+/// The manual compaction path tells the projection to rebuild at the front; the automatic one used
+/// to keep the tail the discarded context carried, so the next assembly appended to it and new
+/// rules were silently dropped once the projected bound was reached. This drives the real lifecycle
+/// auto path through [`apply_prefetch`] to its `Applied` arm and then asks the real prompt assembly
+/// what the Session's next turn carries: a rebuild of the *currently effective* set, not an append
+/// over the summary.
+#[cfg(all(
+    feature = "workspace-intelligence-host",
+    feature = "agent-runtime",
+    feature = "test-support"
+))]
+#[tokio::test]
+async fn an_automatic_compaction_resets_the_delivered_rules_projection() {
+    use crate::service::workspace_intelligence::host_fixture::{
+        enable_workspace, seed_local_workspace, test_path_manager,
+    };
+    use crate::service::workspace_intelligence::policy::CONTROL_SCHEMA_VERSION;
+    use crate::service::workspace_intelligence::rules_injection;
+    use crate::service::workspace_intelligence::rules_projection::{
+        NOTHING_TO_APPEND_CODE, PROJECTION_COMPLETE_CODE, RULES_SECTION_TITLE,
+    };
+    use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+        decide_candidate, record_pending_candidates, CandidateDecision, CandidateProvenance,
+        PendingCandidate,
+    };
+    use openbitfun_services_core::workspace_intelligence_store::{
+        ControlFieldUpdate, ControlGenerationExpectation, WorkspaceIntelligenceControlPatch,
+        WorkspaceIntelligenceStore,
+    };
+
+    const WORKSPACE: &str = "workspace-compression";
+    const CORE: &str = "## System\n\nYou are OpenBitFun.\n";
+
+    let (temp, engine) = engine();
+    let user_root = temp.path().join("rules");
+    std::fs::create_dir_all(&user_root).unwrap();
+    let paths = test_path_manager(&user_root);
+    seed_local_workspace(&paths, WORKSPACE, &temp.path().join("rules-workspace"))
+        .await
+        .expect("one local workspace");
+    enable_workspace(&paths, WORKSPACE)
+        .await
+        .expect("the scope enables");
+    // Only an `Intelligent` scope injects anything, and it becomes one by naming an explicit model.
+    let scope = crate::service::workspace_intelligence::scoped_read_io::resolve_scope_handle(
+        &paths, WORKSPACE,
+    )
+    .await
+    .expect("the scope resolves")
+    .1
+    .as_str()
+    .to_owned();
+    let control = WorkspaceIntelligenceStore::new(
+        paths.workspace_intelligence_control_dir(),
+        vec![CONTROL_SCHEMA_VERSION],
+    );
+    let generation = control
+        .read(&scope)
+        .await
+        .expect("the control record reads")
+        .expect("the control record exists")
+        .control_generation;
+    control
+        .update(
+            &scope,
+            ControlGenerationExpectation::Exactly(generation),
+            WorkspaceIntelligenceControlPatch {
+                model_ref: ControlFieldUpdate::Set("workspace-model".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the reference is stored");
+
+    // One rule that stays and one this test retires.
+    let root = paths.workspace_intelligence_rules_candidates_dir();
+    let keeper = PendingCandidate::content_addressed(
+        "run the focused test first",
+        vec![CandidateProvenance::prompt(
+            "session-source",
+            0,
+            "turn-0",
+            "message-0",
+            "a".repeat(64),
+        )],
+        Vec::new(),
+    );
+    let retiring = PendingCandidate::content_addressed(
+        "prefer unit tests",
+        vec![CandidateProvenance::prompt(
+            "session-source",
+            1,
+            "turn-1",
+            "message-1",
+            "b".repeat(64),
+        )],
+        Vec::new(),
+    );
+    record_pending_candidates(
+        &root,
+        &scope,
+        WORKSPACE,
+        generation,
+        "workspace-model",
+        "source-revision",
+        &[keeper.clone(), retiring.clone()],
+    )
+    .await
+    .expect("two proposals are recorded");
+    for candidate in [&keeper, &retiring] {
+        decide_candidate(
+            &root,
+            &scope,
+            WORKSPACE,
+            &candidate.candidate_id,
+            CandidateDecision::Approve,
+        )
+        .await
+        .expect("the proposal is approved");
+    }
+
+    let messages = messages();
+    let session = prefetch_session(&engine, temp.path(), &messages).await;
+
+    // One online turn delivers the section and remembers it as delivered: the turn after it has
+    // nothing new to append, which is the state a compaction has to discard.
+    let (first_prompt, first) =
+        rules_injection::system_prompt_with_rules(CORE.to_owned(), &paths, &session, WORKSPACE)
+            .await;
+    assert_eq!(
+        first.code, PROJECTION_COMPLETE_CODE,
+        "the first delivery is the whole section"
+    );
+    assert!(first_prompt.contains("run the focused test first"));
+    assert!(first_prompt.contains("prefer unit tests"));
+    let (_, quiet) =
+        rules_injection::system_prompt_with_rules(CORE.to_owned(), &paths, &session, WORKSPACE)
+            .await;
+    assert_eq!(
+        quiet.code, NOTHING_TO_APPEND_CODE,
+        "the Session is in the delivered state before the compaction"
+    );
+
+    // A human retires one rule, and then a real automatic compaction commits.
+    decide_candidate(
+        &root,
+        &scope,
+        WORKSPACE,
+        &retiring.candidate_id,
+        CandidateDecision::Revoke,
+    )
+    .await
+    .expect("the approval is withdrawn");
+    let server = RetryTestServer::new(vec![retry_test_success()]);
+    let applied = apply_prefetch(&engine, &session, &server, &messages, None)
+        .await
+        .expect("the automatic commit runs");
+    assert!(
+        applied.is_some(),
+        "the automatic path reached its `Applied` arm, not `NoGain`"
+    );
+
+    // The next assembly rebuilds the section at the front from the currently effective set alone.
+    let (second_prompt, second) =
+        rules_injection::system_prompt_with_rules(CORE.to_owned(), &paths, &session, WORKSPACE)
+            .await;
+    assert_eq!(
+        second.code, PROJECTION_COMPLETE_CODE,
+        "an automatic compaction is a rebuild, not an append over the summary"
+    );
+    let text = second.text.expect("the rebuild carries the effective set");
+    assert!(
+        text.contains("run the focused test first"),
+        "the surviving rule is still injected"
+    );
+    assert!(
+        !text.contains("prefer unit tests"),
+        "a rule retired before the compaction cannot come back through the summary"
+    );
+    assert!(
+        !text.contains("Invalidate"),
+        "a rebuild appends no invalidation directive"
+    );
+    assert_eq!(
+        second_prompt.matches(RULES_SECTION_TITLE).count(),
+        1,
+        "exactly one section, and it is the rebuilt one"
+    );
+    assert!(second_prompt.starts_with(CORE), "the template core is the prefix");
+
+    // The rebuilt section is what the Session has been shown now, so the turn after it appends
+    // nothing: a refactor that kept the old delivered state would append here.
+    let (_, next) =
+        rules_injection::system_prompt_with_rules(CORE.to_owned(), &paths, &session, WORKSPACE)
+            .await;
+    assert_eq!(
+        next.code, NOTHING_TO_APPEND_CODE,
+        "the delivered state was reset to the rebuilt section"
+    );
+}
