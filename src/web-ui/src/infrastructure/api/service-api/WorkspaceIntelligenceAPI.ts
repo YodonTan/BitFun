@@ -1,7 +1,7 @@
 import { api } from './ApiClient';
 
 /**
- * Typed boundary for the fifteen workspace-intelligence Desktop commands.
+ * Typed boundary for the nineteen workspace-intelligence Desktop commands.
  *
  * Every shape below mirrors one `openbitfun_core` DTO that serializes in
  * camelCase, so a surface reads exactly what the facade projected. The codes in
@@ -10,15 +10,24 @@ import { api } from './ApiClient';
  * `(string & {})` arm keeps the type open, and a surface localizes only the
  * values it knows instead of narrowing what a newer host may answer.
  *
- * Seven of the fifteen belong to the scope lifecycle and its legacy preview, two more are
+ * Seven of the nineteen belong to the scope lifecycle and its legacy preview, two more are
  * the human-entry pair (`workspace_intelligence_list_entries` and
  * `workspace_intelligence_delete_entry`), four are the rules group, which keeps the
  * unprefixed names it landed under (`scan_rules`, `rescan_rules`,
- * `list_rule_candidates`, `decide_rule_candidate`), and the last two are the explicit
- * offline merge and its rollback (`merge_rule_candidates`, `rollback_rule_merge`). All
- * fifteen are `Unsupported` / `OperatorOnly` in the Product Operation Registry, so a Peer
- * or remote host refuses every one of them and no surface may treat a remote answer as
- * local state.
+ * `list_rule_candidates`, `decide_rule_candidate`), one writes a rule a human typed
+ * (`add_workspace_intelligence_rule`), two are the explicit offline merge and its rollback
+ * (`merge_rule_candidates`, `rollback_rule_merge`), and the last three are the workspace
+ * governance model: the listing a selector offers (`list_workspace_intelligence_models`), the
+ * bind (`set_workspace_intelligence_model`) and the clear
+ * (`clear_workspace_intelligence_model`).
+ *
+ * The first sixteen are `Unsupported` / `OperatorOnly` in the Product Operation Registry: no
+ * host answers them for a workspace it does not govern, so a Peer, a remote workspace and a
+ * server all refuse. The three governance-model commands are `OperatorOnly` too, and for a
+ * stronger reason: they only execute on the host that owns the workspace's control record, its
+ * storage and its model library. A Peer neither proxies nor executes them, and the controller
+ * does not execute them locally either — it forwards only in order to obtain the owner's
+ * explicit refusal. No surface may treat any of those answers as local state.
  *
  * Each method performs one `api.invoke`. No method retries, caches, deduplicates
  * or decides policy: the caller owns the surface fence and the retry entry.
@@ -140,6 +149,21 @@ export interface WorkspaceIntelligenceSavedPolicy {
   approval: WorkspaceIntelligenceApprovalPolicy;
 }
 
+/**
+ * One workspace's saved governance model, as the host projected it.
+ *
+ * It carries the stored reference and the name to render beside it, and nothing else: no key,
+ * no endpoint, no provider credential and no routing detail ever travels here, so a surface
+ * cannot echo one even by accident. The reference is the fact: a row that stops resolving
+ * keeps naming it, because the store still holds it and only a user action may change it.
+ */
+export interface WorkspaceIntelligenceModelBinding {
+  /** The stored model id this workspace is bound to. */
+  modelId: string;
+  /** The model's name, when the host could resolve one; `null` means it resolved to nothing. */
+  modelName: string | null;
+}
+
 /** One workspace's projection: the tier and the availability are two columns. */
 export interface WorkspaceIntelligenceScopeStatus {
   workspaceId: string;
@@ -190,6 +214,20 @@ export interface WorkspaceIntelligenceScopeStatus {
    * unreadable record is not a switched-off workspace.
    */
   policy?: WorkspaceIntelligenceSavedPolicy | null;
+  /**
+   * The governance model this workspace is bound to, and only while one is bound.
+   *
+   * Optional for the same reason `cursor` is: a host built before the projection sends no
+   * field at all, and that absence is "this host did not report a model", never a selection
+   * a surface may render. A host that does not skip the field may also send an explicit
+   * `null` for a row with no bound model, so `null` and absence mean the same thing here and
+   * a surface tests for both. Absent or `null` beside `tier = baseline` is exactly the
+   * unbound workspace, and beside `tier = intelligent` it is a host that did not say.
+   *
+   * It is not a resolution result: `degraded` says the stored reference does not currently
+   * resolve, and this field keeps naming it either way.
+   */
+  model?: WorkspaceIntelligenceModelBinding | null;
 }
 
 /** One host-and-scope snapshot, as a surface renders it. */
@@ -314,6 +352,14 @@ export interface WorkspaceIntelligenceEntryReport {
 }
 
 /**
+ * Who wrote one rule: a human, or the model that answered a pass.
+ *
+ * A human rule needs no model, no candidate step and no approval: the write itself puts it in
+ * force, so it is injected exactly like a rule a human approved.
+ */
+export type WorkspaceIntelligenceRuleOrigin = 'human' | 'ai';
+
+/**
  * One rule candidate as the host projected it.
  *
  * It carries the statement a human decides about plus the facts that say where the statement
@@ -358,6 +404,14 @@ export interface WorkspaceIntelligenceRuleCandidate {
    * counting it.
    */
   reasonCode?: string | null;
+  /**
+   * Who wrote the statement: a human through the composer, or the model that answered a pass.
+   *
+   * Optional because a host built before humans could write rules sends no field at all, and that
+   * absence means the AI learned the rule — never "unknown" and never a fourth category, so a
+   * surface reads `origin ?? 'ai'` instead of widening the vocabulary.
+   */
+  origin?: WorkspaceIntelligenceRuleOrigin;
 }
 
 /**
@@ -544,6 +598,72 @@ export interface WorkspaceIntelligenceOfflineMerge {
   proposals: WorkspaceIntelligenceMergeProposal[];
   /** Whether the merge this call names has been rolled back. */
   rolledBack: boolean;
+}
+
+/**
+ * One model a workspace may bind as its governance model.
+ *
+ * It is the identity a selector offers plus whether this host can use it right now. `enabled`
+ * is the host's own answer: an unavailable model stays listed, so a user sees it exists,
+ * but it is never selectable — a surface must not send a reference the host already reported
+ * as unusable.
+ */
+export interface WorkspaceIntelligenceModelOption {
+  /** The reference a bind sends back. */
+  modelId: string;
+  /** The name to render; the id is the fallback when a host sends none. */
+  displayName: string;
+  /** Whether this host can use the model right now. */
+  enabled: boolean;
+}
+
+/**
+ * The models one host offers for one workspace.
+ *
+ * There is no default here and none is derived: the payload lists what a user may pick from,
+ * so a surface that renders it never selects one on the user's behalf.
+ */
+export interface WorkspaceIntelligenceModelOptions {
+  /** Models the host knows about, in its own order. */
+  models: WorkspaceIntelligenceModelOption[];
+}
+
+/**
+ * What one bind or one clear did.
+ *
+ * `code` is the command's own answer, carried verbatim: `bound`, `cleared`, `nothing_selected`,
+ * `selection_unresolvable` (the reference is not an active model of this host), or a
+ * store/control refusal (`blank_model_reference` above all). Those are answers, not errors,
+ * which is why the two commands answer them inside this value; a call this host cannot govern
+ * answers an error instead.
+ *
+ * `scope` is the workspace's own projection read after the write, so a surface renders what
+ * the host now holds rather than the selection it just sent.
+ */
+export interface WorkspaceIntelligenceModelSelectionReport {
+  /** Overall code of this call. */
+  code: string;
+  /** The scope as the host projected it after this call. */
+  scope: WorkspaceIntelligenceScopeStatus;
+}
+
+/**
+ * What one rule a human wrote answered.
+ *
+ * `code` is the command's own answer, carried verbatim: `rule_added`, or the refusal that wrote
+ * nothing (`blank_rule`, `rule_too_long`, `human_rule_limit_reached`, `scope_off`). Those are
+ * answers, not errors, which is why the command answers them inside this value; a call this
+ * host cannot govern answers an error instead.
+ *
+ * `rule` is the stored row this call produced, and it is the only thing a surface may render as
+ * "in force" after an add: the write approves the rule on the spot, so there is no candidate to
+ * decide about afterwards.
+ */
+export interface WorkspaceIntelligenceHumanRuleReport {
+  /** Overall code of this call. */
+  code: string;
+  /** The stored rule this call added, exactly as the host holds it. */
+  rule: WorkspaceIntelligenceRuleCandidate;
 }
 
 /**
@@ -851,6 +971,25 @@ export class WorkspaceIntelligenceAPI {
   }
 
   /**
+   * Writes one rule a human typed, putting it in force immediately.
+   *
+   * The user action is the only trigger. The rule needs no model and no approval step: the host
+   * stores it approved, so it is injected exactly like an approved candidate and the answer
+   * carries the stored row. The learning threshold does not move — a pass still needs the
+   * intelligent tier — but the switch alone decides injection, so these rules are in force on a
+   * baseline workspace too. A refusal (`blank_rule`, `rule_too_long`,
+   * `human_rule_limit_reached`, `scope_off`) writes nothing and answers its own code.
+   */
+  addWorkspaceIntelligenceRule(
+    workspaceId: string,
+    text: string,
+  ): Promise<WorkspaceIntelligenceHumanRuleReport> {
+    return api.invoke<WorkspaceIntelligenceHumanRuleReport>('add_workspace_intelligence_rule', {
+      request: { workspaceId, text },
+    });
+  }
+
+  /**
    * Rolls one recorded merge back, returning every rule it applied to pending.
    *
    * The merge id comes from a merge answer or from a rollback answer of the same call; there is no
@@ -862,6 +1001,53 @@ export class WorkspaceIntelligenceAPI {
     return api.invoke<WorkspaceIntelligenceOfflineMerge>('rollback_rule_merge', {
       request: { workspaceId, mergeId },
     });
+  }
+
+  /**
+   * Lists the models one workspace may bind as its governance model.
+   *
+   * Ids, names and the host's own usability flag only: no key, no endpoint, no credential.
+   * The list is what a selector offers, so a caller renders it as the user's choice and never
+   * picks from it itself.
+   */
+  listWorkspaceIntelligenceModels(workspaceId: string): Promise<WorkspaceIntelligenceModelOptions> {
+    return api.invoke<WorkspaceIntelligenceModelOptions>('list_workspace_intelligence_models', {
+      request: { workspaceId },
+    });
+  }
+
+  /**
+   * Binds one model as this workspace's governance model, right now.
+   *
+   * The user action is the only trigger: nothing binds a model by itself, and no scan, pass or
+   * turn selects one. A workspace with a bound model is `intelligent`; one without is `baseline`
+   * and learns no rule. Changing the binding needs no confirmation, and the answer carries the
+   * scope the host read after the write, so a caller renders that instead of its own request.
+   */
+  setWorkspaceIntelligenceModel(
+    workspaceId: string,
+    modelId: string,
+  ): Promise<WorkspaceIntelligenceModelSelectionReport> {
+    return api.invoke<WorkspaceIntelligenceModelSelectionReport>(
+      'set_workspace_intelligence_model',
+      { request: { workspaceId, modelId } },
+    );
+  }
+
+  /**
+   * Clears the bound governance model, returning the workspace to the baseline tier.
+   *
+   * It withdraws the selection and nothing else: the approved rules this workspace stores stay
+   * stored. A workspace with no bound model answers `nothing_selected` and writes nothing, so a
+   * caller offers the action only while a model is bound.
+   */
+  clearWorkspaceIntelligenceModel(
+    workspaceId: string,
+  ): Promise<WorkspaceIntelligenceModelSelectionReport> {
+    return api.invoke<WorkspaceIntelligenceModelSelectionReport>(
+      'clear_workspace_intelligence_model',
+      { request: { workspaceId } },
+    );
   }
 }
 

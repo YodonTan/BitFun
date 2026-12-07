@@ -116,6 +116,56 @@ async fn a_completed_enable_reports_the_generation_the_promotion_wrote() {
     drop(permit);
 }
 
+/// A confirmed enable on an unbound scope stores no model reference.
+///
+/// This drives the production confirm entry point, not the app fixture: prepare, confirm, and
+/// read the record the promotion published. The enable writes the switch and the decision, so a
+/// reference appearing here would have been synthesized by the enable itself - the exact thing
+/// "opening it never synthesizes a model reference" forbids. The selection is a separate,
+/// explicit human mutation.
+#[tokio::test]
+async fn a_confirmed_enable_stores_no_model_reference() {
+    let created = Fixture::new().await;
+    created
+        .publish(vec![local_record(&created, ID, "created")])
+        .await;
+    let host = bootstrap(&created).await;
+    let permit = host
+        .prepare_initial_enable(ID)
+        .await
+        .expect("the preparation must succeed");
+    let outcome = host
+        .confirm_initial_enable(ID, decision(&created.paths))
+        .await
+        .expect("the confirmation must succeed");
+    assert!(
+        matches!(
+            outcome,
+            ConfirmOutcome::Enabled {
+                intelligent: false,
+                ..
+            }
+        ),
+        "the fixture's confirm enables without a model: {outcome:?}"
+    );
+
+    let host_id = created.anchor().await;
+    let record = created
+        .control()
+        .read(&created.scope(&host_id, ID))
+        .await
+        .expect("readable")
+        .expect("the confirmation stored a record");
+    assert_eq!(record.enabled, Some(true), "the enable really happened");
+    assert_eq!(record.model_ref, None, "no reference was synthesized");
+    assert!(
+        record.raw.get("model_ref").is_none(),
+        "the stored document carries no model_ref key at all: {}",
+        record.raw
+    );
+    drop(permit);
+}
+
 /// The answer of a completed enable never consults the record a second time.
 ///
 /// No fixture can park the promotion between its control write and a later read,

@@ -607,12 +607,16 @@
       "start_subscription_account_login"
     ],
     "workspaceIntelligenceHostSurface": [
+      "add_workspace_intelligence_rule",
+      "clear_workspace_intelligence_model",
       "decide_rule_candidate",
       "list_rule_candidates",
+      "list_workspace_intelligence_models",
       "merge_rule_candidates",
       "rescan_rules",
       "rollback_rule_merge",
       "scan_rules",
+      "set_workspace_intelligence_model",
       "workspace_intelligence_cancel_enable",
       "workspace_intelligence_confirm_enable",
       "workspace_intelligence_delete_entry",

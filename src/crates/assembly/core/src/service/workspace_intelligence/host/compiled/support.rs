@@ -40,7 +40,9 @@ use crate::service::workspace_intelligence::host_binding::{
 use crate::service::workspace_intelligence::mode::{
     CapabilityDelivery, WorkspaceIntelligenceTier, WorkspaceModelRef, WorkspaceModelResolution,
 };
-use crate::service::workspace_intelligence::model_resolver::rederive_with_model_library;
+use crate::service::workspace_intelligence::model_resolver::{
+    rederive_with_model_library, workspace_model_name,
+};
 use crate::service::workspace_intelligence::scope::{
     HostExecutionDomainKey, WorkspaceControlScope,
 };
@@ -179,6 +181,15 @@ impl StatusModelLibrary {
     {
         self.snapshot.get_or_init(load).await.as_ref()
     }
+
+    /// The snapshot if this projection already read it, and nothing otherwise.
+    ///
+    /// A projection that reads a name after the row's own resolution must not pay a second
+    /// read for it: the row that needed the library already initialized this cell, and a
+    /// tier that needed none has no cell content at all — `None` here, never a load.
+    fn loaded(&self) -> Option<&AIConfig> {
+        self.snapshot.get().and_then(|snapshot| snapshot.as_ref())
+    }
 }
 
 /// Observes one scope exactly as the app-facing status projection reports it.
@@ -220,6 +231,36 @@ where
     Ok(observation)
 }
 
+/// Observes one scope and resolves the display name of the model it binds.
+///
+/// This is [`observe_status`] plus the one fact the status row needs beside the id: the
+/// library's own label for the reference the derived mode consumed. The name comes from
+/// the snapshot [`observe_status`] already loaded for that row — [`StatusModelLibrary`]
+/// caches it, so this costs no second configuration read — and a tier that binds no model
+/// returns `None` without one, because the derived mode carries no reference at all.
+///
+/// A name is never guessed: an unreadable library, an id that stopped resolving and a
+/// blank stored name all answer `None`, and nothing here writes, re-resolves or repairs
+/// the reference.
+pub(super) async fn observe_status_with_model_name<L, Fut>(
+    control: &WorkspaceIntelligenceControl,
+    scope: &WorkspaceControlScope,
+    library: &StatusModelLibrary,
+    load: L,
+) -> Result<(ControlObservation, Option<String>), ControlError>
+where
+    L: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<AIConfig>>,
+{
+    let observation = observe_status(control, scope, library, load).await?;
+    let name = observation
+        .mode
+        .model_ref
+        .as_ref()
+        .and_then(|reference| workspace_model_name(library.loaded(), reference.as_str()));
+    Ok((observation, name))
+}
+
 /// Reads the model library in force for the workspace model reference check.
 ///
 /// `None` means the library could not be read — no initialized configuration service, a
@@ -228,7 +269,7 @@ where
 /// other configuration section stands in for it. No configuration content is logged and
 /// no credential is read, copied or stored here; the device credential vault is
 /// deliberately outside this configuration.
-pub(super) async fn load_model_library() -> Option<AIConfig> {
+pub(crate) async fn load_model_library() -> Option<AIConfig> {
     let service = match get_global_config_service().await {
         Ok(service) => service,
         Err(_) => {
@@ -253,7 +294,7 @@ pub(super) async fn load_model_library() -> Option<AIConfig> {
 ///
 /// The `Display` form of the store error carries the record path, so no caller of
 /// this host may print it: only a code crosses this boundary.
-pub(super) fn mutation_error_code(error: &ControlError) -> &'static str {
+pub(crate) fn mutation_error_code(error: &ControlError) -> &'static str {
     match error {
         ControlError::HostScopeMismatch => "host_scope_mismatch",
         ControlError::StaleGeneration { .. } => "control_generation_conflict",
@@ -806,6 +847,67 @@ mod tests {
         assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Baseline);
         assert!(!observed.mode.is_degraded());
         assert_eq!(loads.get(), 0, "a baseline tier must read no model library");
+    }
+
+    /// Blocks a regression where the status projection reports a bound model without its
+    /// display name, or pays a second library read for it: the name comes from the same one
+    /// snapshot the row already got, and a tier that binds no model reads nothing at all.
+    #[tokio::test]
+    async fn the_model_name_comes_from_the_same_single_library_read() {
+        let root = tempfile::tempdir().expect("temporary root");
+        seed_record(root.path(), &scope(), true, Some(REFERENCE)).await;
+
+        let loads = Cell::new(0);
+        let snapshot = library(REFERENCE, true);
+        let library_cache = StatusModelLibrary::new();
+        let (observed, name) = observe_status_with_model_name(
+            &control(root.path()),
+            &scope(),
+            &library_cache,
+            counting_loader(&loads, &snapshot),
+        )
+        .await
+        .expect("an enabled record is an observation");
+        assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Intelligent);
+        assert_eq!(name.as_deref(), Some(REFERENCE), "the library's own name");
+        assert_eq!(
+            loads.get(),
+            1,
+            "the name is resolved from the read the row already paid for"
+        );
+
+        // A model that stopped resolving has no name, and still costs no second read.
+        let disabled = library(REFERENCE, false);
+        let loads = Cell::new(0);
+        let library_cache = StatusModelLibrary::new();
+        let (observed, name) = observe_status_with_model_name(
+            &control(root.path()),
+            &scope(),
+            &library_cache,
+            counting_loader(&loads, &disabled),
+        )
+        .await
+        .expect("an enabled record is an observation");
+        assert!(observed.mode.is_degraded());
+        assert_eq!(name, None, "a name is never invented for an unusable model");
+        assert_eq!(loads.get(), 1);
+
+        // A tier that binds no model reports no name and performs no read.
+        let baseline = tempfile::tempdir().expect("temporary root");
+        seed_record(baseline.path(), &scope(), true, None).await;
+        let loads = Cell::new(0);
+        let library_cache = StatusModelLibrary::new();
+        let (observed, name) = observe_status_with_model_name(
+            &control(baseline.path()),
+            &scope(),
+            &library_cache,
+            counting_loader(&loads, &snapshot),
+        )
+        .await
+        .expect("a baseline record is an observation");
+        assert_eq!(observed.mode.tier, WorkspaceIntelligenceTier::Baseline);
+        assert_eq!(name, None);
+        assert_eq!(loads.get(), 0, "a baseline tier reads no model library");
     }
 
     /// Blocks a regression where an intelligent row is projected from the probe alone, and

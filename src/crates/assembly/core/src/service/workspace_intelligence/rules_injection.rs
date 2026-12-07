@@ -34,13 +34,16 @@
 //!
 //! # Cost, and what this module never does
 //!
-//! One assembly performs at most one effective-set read, and a scope that is not `Intelligent`
-//! performs none: the tier is observed first and answers the refusal before the store is opened.
-//! The memory is bounded to [`MAX_TRACKED_SESSIONS`] Sessions and evicts the least recently used
-//! one; it is a process fact, not a store, and it writes nothing.
+//! One assembly performs at most one effective-set read, and a scope whose switch is off performs
+//! none: the tier is observed first and answers the refusal before the store is opened. The switch
+//! is the whole admission - a `Baseline` workspace (on, no workspace model) injects the rules that
+//! are in force, because injecting them is not learning and needs no model, and only `Off` answers
+//! [`RULES_SCOPE_OFF_CODE`]. The memory is bounded to [`MAX_TRACKED_SESSIONS`] Sessions and evicts
+//! the least recently used one; it is a process fact, not a store, and it writes nothing.
 //!
 //! This module writes no file, creates no directory, starts no scan, approves no candidate, calls
-//! no model and reads no clock. It never writes a repository file and never names `AGENTS.md`.
+//! no model, resolves no model reference and reads no clock. It never writes a repository file and
+//! never names `AGENTS.md`.
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -66,8 +69,12 @@ pub(crate) const RULES_TAIL_SEPARATOR: &str = "\n\n";
 /// Stable code of a scope whose tier could not be observed.
 pub(crate) const RULES_SCOPE_UNOBSERVABLE_CODE: &str = "rules_scope_unobservable";
 
-/// Stable code of a scope that is not `Intelligent`: it is injected nothing and reads no store.
-pub(crate) const RULES_SCOPE_NOT_INTELLIGENT_CODE: &str = "rules_scope_not_intelligent";
+/// Stable code of a scope whose switch is off: it is injected nothing and reads no store.
+///
+/// Injection needs the switch, not a model. A workspace with the switch on and no workspace model
+/// (the `Baseline` tier) injects the rules that are already effective, because a rule that is in
+/// force is in force whether or not a model may also learn new ones.
+pub(crate) const RULES_SCOPE_OFF_CODE: &str = "rules_scope_off";
 
 /// Stable code of a candidate store this process could not read.
 pub(crate) const RULES_STORE_REFUSED_CODE: &str = "rules_store_refused";
@@ -269,10 +276,7 @@ impl DeliveredRules {
                         appended: Some(text),
                         code,
                     },
-                    Some(Delivery::Shown {
-                        section,
-                        statements,
-                    }),
+                    Some(Delivery::Shown { section, statements }),
                 )
             }
         }
@@ -294,33 +298,57 @@ impl DeliveredRules {
         let code = tail.code();
         let appended = tail.text.clone();
 
-        // The delivered text only grows, and the remembered statements follow it: an invalidated
-        // rule leaves the live set (so it is invalidated once, not every turn), and an appended
-        // rule joins it, so a later invalidation can name it.
-        let mut ids: Vec<String> = section
-            .ids
-            .iter()
-            .filter(|id| !tail.invalidated.contains(id))
-            .cloned()
-            .collect();
-        ids.extend(tail.appended.iter().cloned());
-        let mut live: Vec<(String, String)> = statements
-            .into_iter()
-            .filter(|(id, _)| !tail.invalidated.contains(id))
-            .collect();
-        for id in &tail.appended {
-            if let Some((_, statement)) = effective.iter().find(|(live_id, _)| live_id == id) {
-                live.push((id.clone(), statement.clone()));
-            }
-        }
         let delivered = format!("{}{}", section.text, appended.clone().unwrap_or_default());
-        let next = Delivery::Shown {
-            section: ProjectedRulesSection {
-                version,
-                ids,
-                text: delivered.clone(),
-            },
-            statements: live,
+        // A tail that had to omit a rule cannot carry the whole effective set: the projection is
+        // saturated, and a rule that does not fit the tail - a rule a human just typed above all -
+        // would be approved, listed as in force and injected nowhere. The trade-off is this turn's:
+        // the rules that no longer fit the tail leave the prompt (they stay in the conversation's
+        // history) so the ones that are in force can be delivered whole. That is the right priority
+        // - a rule the user typed outranks one the model proposed - and it costs the prompt-cache
+        // prefix once, at the point where the section was already full.
+        //
+        // A rebuild is only worth a turn when it would deliver something this tail could not, so the
+        // question is answered by the projection itself: the text a front render would produce for
+        // the effective set now, compared with the text this Session already carries. Equal means the
+        // shortfall is a property of the set - nothing can be delivered, so the Session settles on
+        // its text and one stable code instead of alternating `projection_overflow` and
+        // `append_bound_reached` for the rest of its life. Different means the front has the room the
+        // tail lacked: human rules lead there, or the set shrank (a withdrawal, or rules retired
+        // since the delivery), so one rebuild delivers it.
+        let rebuild = tail.omitted > 0 && {
+            let front = project_current(effective, version);
+            front.section.map(|front| front.text).unwrap_or_default() != delivered
+        };
+        let next = if rebuild {
+            Some(Delivery::NeedsRebuild)
+        } else {
+            // The delivered text only grows, and the remembered statements follow it: an
+            // invalidated rule leaves the live set (so it is invalidated once, not every turn), and
+            // an appended rule joins it, so a later invalidation can name it.
+            let mut ids: Vec<String> = section
+                .ids
+                .iter()
+                .filter(|id| !tail.invalidated.contains(id))
+                .cloned()
+                .collect();
+            ids.extend(tail.appended.iter().cloned());
+            let mut live: Vec<(String, String)> = statements
+                .into_iter()
+                .filter(|(id, _)| !tail.invalidated.contains(id))
+                .collect();
+            for id in &tail.appended {
+                if let Some((_, statement)) = effective.iter().find(|(live_id, _)| live_id == id) {
+                    live.push((id.clone(), statement.clone()));
+                }
+            }
+            Some(Delivery::Shown {
+                section: ProjectedRulesSection {
+                    version,
+                    ids,
+                    text: delivered.clone(),
+                },
+                statements: live,
+            })
         };
         (
             RulesTail {
@@ -328,7 +356,7 @@ impl DeliveredRules {
                 appended,
                 code,
             },
-            Some(next),
+            next,
         )
     }
 }
@@ -431,9 +459,11 @@ pub(crate) fn note_compaction(session_id: &str) {
 
 /// Reads one scope's effective set and composes what this turn appends.
 ///
-/// The tier is observed first: a scope that is not `Intelligent` is injected nothing and reads no
-/// candidate document, so an OFF or baseline workspace costs one control read and no store read.
-/// An `Intelligent` scope costs exactly one effective-set read per assembly.
+/// The tier is observed first, and only `Off` answers nothing: a workspace whose switch is off is
+/// injected nothing and reads no candidate document, so it costs one control read and no store read.
+/// `Baseline` and `Intelligent` both inject - the switch is what a human turned on, and a rule that
+/// is in force belongs in the prompt whether or not a workspace model also learns new ones - and
+/// each costs exactly one effective-set read per assembly, with no model resolution either way.
 pub(crate) async fn rules_tail(
     paths: &PathManager,
     session_id: &str,
@@ -454,8 +484,11 @@ pub(crate) async fn rules_tail(
         Ok(observed) => observed,
         Err(_) => return RulesTail::nothing(RULES_SCOPE_UNOBSERVABLE_CODE),
     };
-    if observed.mode.tier != WorkspaceIntelligenceTier::Intelligent {
-        return RulesTail::nothing(RULES_SCOPE_NOT_INTELLIGENT_CODE);
+    // Only the switch decides whether this prompt carries rules. A baseline workspace has no model
+    // to learn with, but it does have rules in force - including the ones a human typed - so it
+    // injects them; an off workspace has nothing in force to carry.
+    if observed.mode.tier == WorkspaceIntelligenceTier::Off {
+        return RulesTail::nothing(RULES_SCOPE_OFF_CODE);
     }
     let effective = match read_effective_set(
         &paths.workspace_intelligence_rules_candidates_dir(),

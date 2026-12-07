@@ -16,7 +16,7 @@
       "model_ref_unresolved": "Model reference unresolved",
       "control_unreadable": "Settings unreadable"
     },
-    "baselineNote": "Baseline mode is enabled; no AI governance tasks run right now.",
+    "baselineNote": "Baseline mode is enabled: AI learning is off, and the rules you approved or wrote are still injected.",
     "aiNotDelivered": "AI governance capability is not delivered in this version.",
     "degraded": "Degraded",
     "bindingReviewRequired": "Execution binding needs review",
@@ -108,10 +108,39 @@
         "gap": "Gap"
       }
     },
+    "model": {
+      "label": "Governance model",
+      "noneSelected": "None selected (no intelligence)",
+      "notReported": "Not reported by this host",
+      "bound": "Bound",
+      "degraded": "Degraded: this model is unavailable right now. The reference is kept, and AI cannot learn new rules until the model resolves or you select another one. Rules already in force are still injected.",
+      "remoteUnsupported": "This project lives on another machine, so this version cannot read or change its governance model.",
+      "selectLabel": "Select a governance model",
+      "placeholder": "Select a model",
+      "unavailableSuffix": "{{model}} (unavailable)",
+      "noOptions": "This host offers no model to select.",
+      "optionsFailed": "The model list could not be read ({{reason}}).",
+      "clear": "Clear model",
+      "clearAria": "Clear the governance model {{model}}",
+      "clearTitle": "Clear the governance model?",
+      "clearMessage": "This project keeps the rules you approved or wrote, and they stay in force and injected. Clearing the model stops AI learning for this project until a governance model is selected again.",
+      "clearConfirm": "Clear model",
+      "failed": "The model could not be changed ({{reason}}).",
+      "failureCode": "Code",
+      "code": {
+        "bound": "Model selected. AI can learn rules for this project now.",
+        "cleared": "Model cleared. AI learning is off for this project until a model is selected again, and the rules already in force are still injected.",
+        "nothing_selected": "No model was selected, so there was nothing to clear.",
+        "selection_unresolvable": "This model cannot be used right now, so nothing was changed.",
+        "blank_model_reference": "The host received no model reference, so nothing was changed.",
+        "other": "The host answered {{code}}."
+      }
+    },
     "rules": {
       "title": "Learned rules",
-      "description": "A scan reads this project's conversations and proposes rules. A candidate becomes a rule only when you approve it, and nothing is published or applied from this view.",
-      "noBackgroundLearning": "Rules are learned only when you run a scan or a rescan: nothing scans on a schedule, when the workspace is opened, or while you are working, and a rule takes effect only after you approve it.",
+      "description": "A scan reads this project's conversations and proposes rules. A candidate becomes a rule only when you approve it. A rule you write yourself is in force as soon as you add it.",
+      "noBackgroundLearning": "Rules are learned only when you run a scan or a rescan: nothing scans on a schedule, when the workspace is opened, or while you are working, and a learned rule takes effect only after you approve it.",
+      "aiUnavailable": "AI learning is unavailable for this project right now: no governance model is selected, or the selected one cannot be used. Rules you approved or wrote yourself are still in force and are still injected.",
       "scan": "Run scan",
       "rescan": "Rescan",
       "rescanHint": "Rescan only discards the learning progress this project has accumulated. Approved rules and pending candidates are kept.",
@@ -135,6 +164,21 @@
       "sourceKind": {
         "prompt": "From prompts",
         "answer": "From an answer"
+      },
+      "origin": {
+        "human": "Written by you",
+        "ai": "Learned by AI"
+      },
+      "human": {
+        "inputLabel": "Rule text",
+        "placeholder": "Write a rule",
+        "add": "Add rule",
+        "hint": "A rule you write takes effect immediately and needs no model. It is injected for this project whenever workspace intelligence is on, whether or not AI learning is available.",
+        "added": "Rule added. It is in force now.",
+        "tooLong": "This rule is too long. Shorten it and try again.",
+        "limitReached": "This project already holds as many rules written by you as this version allows.",
+        "off": "Workspace intelligence is off for this project, so no rule can be written here. Turn it on first.",
+        "otherCode": "The host answered {{code}}."
       },
       "modelValue": "Model {{model}}",
       "approve": "Approve",
@@ -203,13 +247,18 @@
       },
       "refusal": {
         "remote_workspace_unsupported": "This project lives on another machine, so this version cannot scan or learn rules for it.",
-        "scope_not_intelligent": "Rule learning needs workspace intelligence turned on for this project, and it is off."
+        "scope_not_intelligent": "AI learning needs workspace intelligence and a governance model for this project, and one of the two is missing.",
+        "scope_not_intelligent_off": "Workspace intelligence is off for this project, so no AI learns rules here and no rule is injected. Turn it on first.",
+        "scope_not_intelligent_baseline": "Workspace intelligence is on for this project, but no governance model is selected, so AI cannot learn new rules here. Select a model first; rules you already approved or wrote are still injected."
+      },
+      "failure": {
+        "modelUnresolvable": "The governance model selected for this project is unavailable right now, so no rule is learned until it resolves or you select another model. Rules you already approved are kept."
       },
       "code": {
         "generated": "Generated",
         "no_candidates": "No candidate found",
         "no_input": "Nothing new to read",
-        "model_unresolvable": "No model could be resolved",
+        "model_unresolvable": "The governance model is unavailable right now",
         "scope_busy": "This project is busy",
         "scope_not_intelligent": "Intelligence is off for this project",
         "invalid_reply": "The model's reply could not be used",

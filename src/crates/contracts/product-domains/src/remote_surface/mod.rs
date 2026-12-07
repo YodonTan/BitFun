@@ -676,6 +676,83 @@ mod tests {
         assert!(!local.contains("product_control_invoke"));
     }
 
+    /// The governance-model commands are decided at the machine that owns the workspace.
+    ///
+    /// They were `ControllerLocal` while the selection was treated as a setting of the controller.
+    /// They are `OperatorOnly`: the controller must not run them locally for a peer's workspace
+    /// either, because every answer they produce - "this host does not govern it", "no such
+    /// workspace", which models this library stores - would be a locally-derived answer about a
+    /// record, a storage tree and a model library that live on the owner. `OperatorOnly` is the
+    /// stance whose refusal the owner gives: the controller forwards, and the peer says no.
+    ///
+    /// What this does not change: peer hosts still refuse these before dispatch
+    /// ([`OperationDefinition::is_refused_by_peer_hosts`] covers both stances), and the remote
+    /// workspace stance stays `Unsupported`. What it changes is that the controller no longer
+    /// treats them as commands it runs itself.
+    #[test]
+    fn governance_model_commands_are_decided_at_the_workspace_owner() {
+        let owner_only = [
+            "clear_workspace_intelligence_model",
+            "list_workspace_intelligence_models",
+            "set_workspace_intelligence_model",
+        ];
+        let local = controller_local_commands().collect::<BTreeSet<&str>>();
+        for command in owner_only {
+            let op = operation(command).expect("the row exists");
+            assert_eq!(
+                op.peer,
+                PeerStance::OperatorOnly,
+                "{command} is answered by the workspace owner, not by the controller"
+            );
+            assert!(
+                op.is_refused_by_peer_hosts(),
+                "{command} is still refused by every peer host"
+            );
+            assert_eq!(
+                op.remote_workspace,
+                RemoteWorkspaceStance::Unsupported,
+                "{command} still refuses a remote workspace before any work"
+            );
+            assert!(
+                !local.contains(command),
+                "{command} must leave the controller-local set: the controller does not run it \
+                 locally for a peer's workspace"
+            );
+        }
+        assert!(!local.contains("git_trust_repository"));
+        // The whole family states one rule, which is what the surface docs repeat.
+        let family = [
+            "add_workspace_intelligence_rule",
+            "decide_rule_candidate",
+            "list_rule_candidates",
+            "merge_rule_candidates",
+            "rescan_rules",
+            "rollback_rule_merge",
+            "scan_rules",
+            "workspace_intelligence_cancel_enable",
+            "workspace_intelligence_confirm_enable",
+            "workspace_intelligence_delete_entry",
+            "workspace_intelligence_disable",
+            "workspace_intelligence_get_scope_status",
+            "workspace_intelligence_get_status",
+            "workspace_intelligence_list_entries",
+            "workspace_intelligence_prepare_enable",
+            "workspace_intelligence_preview_legacy",
+        ];
+        for id in family {
+            let op = operation(id).expect("the row exists");
+            assert_eq!(
+                op.peer,
+                PeerStance::OperatorOnly,
+                "{id} is part of the one uniform workspace-intelligence rule"
+            );
+            assert!(
+                !local.contains(id),
+                "{id} must not be controller-local either"
+            );
+        }
+    }
+
     #[test]
     fn old_controllers_receive_a_retirement_reason_for_the_genui_provider() {
         let command = "gen_ui_provider_call";

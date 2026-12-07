@@ -989,6 +989,28 @@ mod tests {
         assert!(!is_local_only_command("git_get_repository_trust"));
     }
 
+    /// The governance-model commands answer only on the machine that owns the workspace, so this
+    /// peer host refuses them before dispatch like every other workspace-intelligence command.
+    ///
+    /// They carry the registry's `OperatorOnly` stance rather than `ControllerLocal`, and this
+    /// predicate covers both: the refusal a peer gives is the same, and the peer is never the
+    /// machine that answers.
+    #[test]
+    fn governance_model_commands_are_refused_by_the_peer_host() {
+        for command in [
+            "clear_workspace_intelligence_model",
+            "list_workspace_intelligence_models",
+            "set_workspace_intelligence_model",
+        ] {
+            assert!(is_local_only_command(command), "{command}");
+            assert_eq!(
+                peer_stance(command),
+                Some(PeerStance::OperatorOnly),
+                "{command} is owner-only, not a controller setting"
+            );
+        }
+    }
+
     /// `remote_connect_api::execute_local_remote_command` special-cases these
     /// three names before the deny check; the registry must agree so the CLI
     /// host and the frontend derive the same control plane.

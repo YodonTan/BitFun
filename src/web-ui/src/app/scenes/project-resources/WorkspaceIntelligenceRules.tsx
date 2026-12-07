@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, Spinner, StatusPill, captureConfirmationAnchor } from '@openbitfun/ui';
+import { Button, Input, Spinner, StatusPill, captureConfirmationAnchor } from '@openbitfun/ui';
 import { confirmDialog } from '@/infrastructure/confirm-dialog';
 import { useI18n } from '@/infrastructure/i18n';
 import { isLocalSurface, type SurfaceScope } from '@/infrastructure/peer-device/deviceSurface';
@@ -63,10 +63,23 @@ import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntell
  * never with the transport's own text. Every other code keeps the block's failure rendering,
  * which shows the stable code and keeps the transport message inside its technical details.
  *
- * All six rule commands are `Unsupported` / `OperatorOnly` in the Product Operation Registry, so
+ * Injection and learning are two thresholds, and the block says so. The switch alone decides
+ * whether rules are injected: `off` injects nothing, while a baseline workspace (on, no
+ * governance model) injects exactly like an intelligent one. Learning is the narrower gate:
+ * a scan, a rescan and a merge need the intelligent tier, so a baseline row offers none of them
+ * and says instead that AI learning is unavailable while the rules in force still are.
+ *
+ * A rule a human writes is the one path that needs no model at all: the user types it, the write
+ * approves it, and it is in force immediately. That is why the composer stays usable while
+ * learning is unavailable, why its rows say "written by you" rather than naming a model, and why
+ * a refusal there (`blank_rule`, `rule_too_long`, `human_rule_limit_reached`, `scope_off`) is an
+ * answer about the write instead of a failure of the block.
+ *
+ * All seven rule commands are `Unsupported` / `OperatorOnly` in the Product Operation Registry, so
  * the block is gated on the local surface: under a Peer surface it renders the localized
  * unsupported line without issuing a call that host would refuse, and it never falls back to this
- * computer's candidates.
+ * computer's candidates. A remote workspace is refused for the same reason, so the block says that
+ * once instead of paying a round trip per read.
  */
 type Snapshot =
   | { status: 'loading' }
@@ -81,7 +94,7 @@ type Outcome =
   | { kind: 'decision'; decision: WorkspaceIntelligenceCandidateDecision }
   | { kind: 'offlineMerge'; merge: WorkspaceIntelligenceOfflineMerge }
   | { kind: 'refused'; code: string }
-  | { kind: 'failed'; reason: string; message: string | null };
+  | { kind: 'failed'; code: string; reason: string; message: string | null };
 
 /**
  * The one decision this block is sending, so only its own button carries the spinner.
@@ -95,15 +108,38 @@ interface Deciding {
  * The two refusal codes that are product states, and the sentence each one answers.
  *
  * `remote_workspace_unsupported` is this build's own answer for a workspace the host does not
- * govern because it lives on another machine, and `scope_not_intelligent` is what an off or
- * baseline workspace answers without reading anything. Neither is a fault of the call, so
- * neither reaches an alert, and every other code keeps the failure rendering that names its
- * stable code.
+ * govern because it lives on another machine. `scope_not_intelligent` is the code an off *or*
+ * a baseline workspace answers, and the two are different situations: an off workspace has
+ * nothing running, while a baseline workspace is enabled and simply has no governance model
+ * selected yet. That one code therefore reads its sentence from the tier the section read
+ * ({@link refusalKey}), and the neutral wording here is only what a tier this build does not
+ * know falls back to. Neither code is a fault of the call, so neither reaches an alert, and
+ * every other code keeps the failure rendering that names its stable code.
  */
 const PLAIN_REFUSAL_KEYS: Record<string, string> = {
   remote_workspace_unsupported: 'intelligence.rules.refusal.remote_workspace_unsupported',
   scope_not_intelligent: 'intelligence.rules.refusal.scope_not_intelligent',
 };
+
+/** The two tiers `scope_not_intelligent` covers, each with its own sentence. */
+const NOT_INTELLIGENT_KEYS: Record<string, string> = {
+  off: 'intelligence.rules.refusal.scope_not_intelligent_off',
+  baseline: 'intelligence.rules.refusal.scope_not_intelligent_baseline',
+};
+
+/**
+ * The sentence one plain refusal answers.
+ *
+ * `tier` is the scope tier the section read, and it is what separates "not enabled" from
+ * "enabled but no model selected". A tier outside the table is not guessed: the neutral
+ * sentence states the shared part and no cause.
+ */
+function refusalKey(code: string, tier: string | undefined): string {
+  if (code === 'scope_not_intelligent' && tier !== undefined && NOT_INTELLIGENT_KEYS[tier]) {
+    return NOT_INTELLIGENT_KEYS[tier];
+  }
+  return PLAIN_REFUSAL_KEYS[code];
+}
 
 /**
  * The scan and rescan codes this build spells. A code outside this table — a generator or
@@ -176,6 +212,34 @@ const SOURCE_KIND_KEYS: Record<string, string> = {
 };
 
 /**
+ * Who wrote one stored rule, as the two origins this build records.
+ *
+ * A host built before humans could write rules sends no origin at all, and that absence means the
+ * AI learned the rule: it is folded into `ai` here rather than becoming a third state a surface
+ * would have to explain.
+ */
+const ORIGIN_KEYS: Record<string, string> = {
+  human: 'intelligence.rules.origin.human',
+  ai: 'intelligence.rules.origin.ai',
+};
+
+/**
+ * The answers one human-rule write may give when it wrote nothing, one sentence each.
+ *
+ * Every one is an answer about the write rather than a fault of the block, so it reads as an
+ * inline line with its stable code beside it and the list of rules stays exactly as it was. A
+ * code outside this table keeps the block's failure rendering.
+ */
+const HUMAN_ANSWER_KEYS: Record<string, string> = {
+  rule_too_long: 'intelligence.rules.human.tooLong',
+  human_rule_limit_reached: 'intelligence.rules.human.limitReached',
+  scope_off: 'intelligence.rules.human.off',
+};
+
+/** The one answer that says the write landed, which is the only one carrying a rule. */
+const HUMAN_ADDED_CODE = 'rule_added';
+
+/**
  * The verdict codes this build spells, one sentence each.
  *
  * A verdict is the classifier's own reason for keeping a proposal out of force. A code outside
@@ -189,8 +253,29 @@ const REASON_KEYS: Record<string, string> = {
   unclassified: 'intelligence.rules.reason.unclassified',
 };
 
-export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
+export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier, degraded = false,
+  remote = false }: {
   workspaceId: string; scope: SurfaceScope; isActive: boolean;
+  /**
+   * The tier the section read for this workspace, when it has one. Two things depend on it: the
+   * `scope_not_intelligent` sentence (an off scope and a baseline scope answer that same code for
+   * two different reasons, and the block says which one applies instead of folding both into
+   * "turn it on"), and whether the learning actions are offered at all, because learning needs the
+   * intelligent tier while injection does not. A host that reports a tier this build does not
+   * know, or a caller that has none, keeps the learning actions and the neutral sentence.
+   */
+  tier?: string;
+  /**
+   * Whether the host latched this scope as degraded: the bound governance model does not resolve.
+   * It says nothing about the rules in force, which is exactly the distinction the block draws.
+   */
+  degraded?: boolean;
+  /**
+   * Whether this workspace lives on another machine. Every rule command is refused for it, so the
+   * block states that once and reads nothing instead of issuing calls that can only come back
+   * refused.
+   */
+  remote?: boolean;
 }) {
   const { t, formatNumber } = useI18n('scenes/project-resources');
   const [snapshot, setSnapshot] = useState<Snapshot>({ status: 'loading' });
@@ -201,6 +286,13 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
   const [rollingBack, setRollingBack] = useState(false);
   const [deciding, setDeciding] = useState<Deciding | null>(null);
   const [rolledBackIds, setRolledBackIds] = useState<string[]>([]);
+  // The human-rule composer: the text being typed, whether its write is in flight, the last
+  // answer it gave, and the rules this block's own writes produced. Those rows are the host's
+  // answer, not a local guess, so they are shown until the listing it re-reads carries them.
+  const [draft, setDraft] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [humanAnswer, setHumanAnswer] = useState<string | null>(null);
+  const [humanRules, setHumanRules] = useState<WorkspaceIntelligenceRuleCandidate[]>([]);
   const [revision, setRevision] = useState(0);
   const generation = useRef(0);
   const inFlight = useRef(false);
@@ -212,8 +304,15 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   // A report describes one workspace's pass, so browsing another project starts this block
-  // without the previous project's answer or its undo history.
-  useEffect(() => { setOutcome(null); setRolledBackIds([]); }, [workspaceId]);
+  // without the previous project's answer or its undo history. A rule one workspace's user wrote
+  // belongs to that workspace, so it starts over with it as well.
+  useEffect(() => {
+    setOutcome(null);
+    setRolledBackIds([]);
+    setDraft('');
+    setHumanAnswer(null);
+    setHumanRules([]);
+  }, [workspaceId]);
 
   const stillCurrent = () => mounted.current && latest.current.isActive
     && latest.current.scope.isCurrent() && latest.current.workspaceId === workspaceId;
@@ -221,9 +320,10 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
   useEffect(() => {
     const order = generation.current + 1;
     generation.current = order;
-    // Every rule command is local-only, so a refused call is never issued: a host that
-    // answers a peer surface is not a source of this computer's candidates.
-    if (!isActive || !local) return;
+    // Every rule command is local-only, and a remote workspace is refused by every one of them,
+    // so a refused call is never issued: a host that answers a peer surface, or that does not own
+    // this workspace, is not a source of this computer's candidates.
+    if (!isActive || !local || remote) return;
     const current = () => order === generation.current && scope.isCurrent();
     setSnapshot({ status: 'loading' });
     void (async () => {
@@ -247,7 +347,7 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
       }
     })();
     return () => { generation.current = order + 1; };
-  }, [isActive, local, scope, workspaceId, revision]);
+  }, [isActive, local, scope, workspaceId, revision, tier, remote]);
 
   const reload = () => setRevision(value => value + 1);
 
@@ -258,6 +358,7 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
     if (PLAIN_REFUSAL_KEYS[failure.code]) return { kind: 'refused', code: failure.code };
     return {
       kind: 'failed',
+      code: failure.code,
       reason: failure.detail ? `${failure.code}: ${failure.detail}` : failure.code,
       message: failure.message,
     };
@@ -329,6 +430,9 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
         workspaceId, candidate.candidateId, decision);
       if (!stillCurrent()) return;
       setOutcome({ kind: 'decision', decision: settled });
+      // The answered rule no longer needs the block's own copy: a withdrawal in particular moves it
+      // out of force, and the listing this call re-reads is what says so.
+      setHumanRules(rows => rows.filter(row => row.candidateId !== settled.candidateId));
       // No optimistic state: the row stays exactly where the last read put it, and the list
       // this decision really changed is the one the host answers next.
       reload();
@@ -338,6 +442,38 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
     } finally {
       inFlight.current = false;
       if (mounted.current) setDeciding(null);
+    }
+  };
+
+  // Writing a rule needs neither a model nor a pass: the user types it and the write approves it,
+  // so this is the one action in the block that works while AI learning is unavailable. A blank
+  // field is not a submission at all, which is why the button is disabled on it as well as the
+  // handler refusing it.
+  const addRule = async () => {
+    const text = draft.trim();
+    if (inFlight.current || !stillCurrent() || !local || remote || !text) return;
+    inFlight.current = true;
+    setAdding(true);
+    setHumanAnswer(null);
+    setOutcome(null);
+    try {
+      const report = await workspaceIntelligenceAPI.addWorkspaceIntelligenceRule(workspaceId, text);
+      if (!stillCurrent()) return;
+      setHumanAnswer(report.code);
+      if (report.code !== HUMAN_ADDED_CODE) return;
+      // The answer carries the stored row, so the block renders the host's own rule while the
+      // listing it re-reads below is still on its way. Nothing here approves, publishes or
+      // applies anything itself.
+      setHumanRules(rows => [...rows.filter(row => row.candidateId !== report.rule.candidateId),
+        report.rule]);
+      setDraft('');
+      reload();
+    } catch (error) {
+      if (!stillCurrent()) return;
+      setOutcome(classify(error));
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setAdding(false);
     }
   };
 
@@ -435,7 +571,31 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
   // A host built before the withdrawn group existed sends no list at all, which renders as "no
   // withdrawals reported" instead of an invented row.
   const revokedRows = snapshot.status === 'ready' ? snapshot.candidates.revoked ?? [] : [];
-  const busy = scanning || rescanner || merging || rollingBack || deciding !== null;
+  // The rules in force are the host's own list plus the rows this block's writes produced and the
+  // listing has not carried yet; a row the listing already names is rendered once.
+  const listedEffective = snapshot.status === 'ready' ? snapshot.candidates.effective : [];
+  const effectiveRows = [...listedEffective, ...humanRules.filter(
+    added => !listedEffective.some(row => row.candidateId === added.candidateId))];
+  const originOf = (candidate: WorkspaceIntelligenceRuleCandidate) => candidate.origin ?? 'ai';
+  // Learning is the narrower threshold: it needs the intelligent tier, while injection follows the
+  // switch alone. A tier this build does not know keeps the learning actions, because the host
+  // answers the truth about its own scope.
+  const learningAvailable = tier !== 'baseline';
+  // AI learning is unavailable for three reasons a user cannot tell apart from the outside: no
+  // governance model is selected (the tier says baseline, or the host answers the learning-scope
+  // refusal for a tier this build read differently), the bound one stopped resolving, or the last
+  // pass could not resolve a model. None of them stops a rule that is already in force, which is
+  // why this line pairs the fact with the rules that still are. A pass that fails in the provider
+  // or its timeout is deliberately not listed here: that is one attempt going wrong, not learning
+  // being unavailable, and the pass line already names it.
+  const learningScopeRefused =
+    (snapshot.status === 'refused' && snapshot.code === 'scope_not_intelligent')
+    || (outcome?.kind === 'refused' && outcome.code === 'scope_not_intelligent');
+  const governanceFailure = learningScopeRefused
+    || (outcome?.kind === 'failed' && outcome.code === 'model_unresolvable')
+    || (outcome?.kind === 'scan' && outcome.report.code === 'model_unresolvable');
+  const aiUnavailable = tier !== 'off' && (tier === 'baseline' || degraded || governanceFailure);
+  const busy = scanning || rescanner || merging || rollingBack || deciding !== null || adding;
   const failure = snapshot.status === 'failed' ? snapshot : undefined;
   const refused = snapshot.status === 'refused' ? snapshot : undefined;
   return <div className="project-intelligence__entries" data-intelligence-part="rules"
@@ -445,7 +605,16 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
     {!local && <p className="project-intelligence__status" role="status" data-intelligence-part="rulesUnsupportedRemote">
       {t('intelligence.unsupportedRemote')}
     </p>}
-    {local && <>
+    {local && remote && <>
+      {/* A remote workspace is refused by every command here, so the block says it once with the
+          code instead of paying a round trip per read that can only come back refused. */}
+      <p className="project-intelligence__status" role="status" data-intelligence-part="rulesRemoteUnsupported"
+        data-refusal-code="remote_workspace_unsupported">
+        <span>{t('intelligence.rules.refusal.remote_workspace_unsupported')}</span>
+        <code className="project-intelligence__code">remote_workspace_unsupported</code>
+      </p>
+    </>}
+    {local && !remote && <>
       <p className="project-intelligence__empty" data-intelligence-part="rulesDescription">
         {t('intelligence.rules.description')}
       </p>
@@ -455,15 +624,54 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
       <p className="project-intelligence__empty" data-intelligence-part="rulesNoBackgroundLearning">
         {t('intelligence.rules.noBackgroundLearning')}
       </p>
-      <div className="project-intelligence__status">
-        <Button variant="primary" size="sm" loading={scanning} disabled={busy}
-          data-intelligence-part="scan" onClick={() => void scan()}>{t('intelligence.rules.scan')}</Button>
-        <Button variant="secondary" size="sm" loading={rescanner} disabled={busy}
-          data-intelligence-part="rescan" onClick={() => void rescan()}>{t('intelligence.rules.rescan')}</Button>
+      {/* Learning and injection are two thresholds: this line names the one that is missing and
+          the rules that keep working without it, so the block never reads as "nothing works". */}
+      {aiUnavailable && <p className="project-intelligence__status" role="status"
+        data-intelligence-part="aiUnavailable">
+        {t('intelligence.rules.aiUnavailable')}
+      </p>}
+      {learningAvailable && <>
+        <div className="project-intelligence__status">
+          <Button variant="primary" size="sm" loading={scanning} disabled={busy}
+            data-intelligence-part="scan" onClick={() => void scan()}>{t('intelligence.rules.scan')}</Button>
+          <Button variant="secondary" size="sm" loading={rescanner} disabled={busy}
+            data-intelligence-part="rescan" onClick={() => void rescan()}>{t('intelligence.rules.rescan')}</Button>
+        </div>
+        <p className="project-intelligence__empty" data-intelligence-part="rescanHint">
+          {t('intelligence.rules.rescanHint')}
+        </p>
+      </>}
+      {/* The composer: one field, one submit, and no model anywhere behind it. It stays available
+          while learning is unavailable because a written rule needs nothing else to take effect. */}
+      <div className="project-intelligence__status" data-intelligence-part="humanRule">
+        <Input size="sm" value={draft} disabled={adding}
+          aria-label={t('intelligence.rules.human.inputLabel')}
+          placeholder={t('intelligence.rules.human.placeholder')}
+          onValueChange={setDraft}
+          onKeyDown={event => { if (event.key === 'Enter' && draft.trim()) void addRule(); }} />
+        <Button variant="primary" size="sm" loading={adding} disabled={busy || !draft.trim()}
+          data-intelligence-part="humanAdd" onClick={() => void addRule()}>
+          {t('intelligence.rules.human.add')}
+        </Button>
       </div>
-      <p className="project-intelligence__empty" data-intelligence-part="rescanHint">
-        {t('intelligence.rules.rescanHint')}
+      <p className="project-intelligence__empty" data-intelligence-part="humanHint">
+        {t('intelligence.rules.human.hint')}
       </p>
+      {humanAnswer !== null && (humanAnswer === HUMAN_ADDED_CODE
+        ? <p className="project-intelligence__status" role="status" data-intelligence-part="humanAnswer"
+          data-human-code={humanAnswer}>
+          {t('intelligence.rules.human.added')}
+        </p>
+        : <p className="project-intelligence__status" role="status" data-intelligence-part="humanAnswer"
+          data-human-code={humanAnswer}>
+          <span>{HUMAN_ANSWER_KEYS[humanAnswer]
+            ? t(HUMAN_ANSWER_KEYS[humanAnswer])
+            : t('intelligence.rules.human.otherCode', { code: humanAnswer })}</span>
+          {/* The stable code stays visible, so a refusal a user reports is traceable. */}
+          <code className="project-intelligence__code" data-intelligence-part="humanAnswerCode">
+            {humanAnswer}
+          </code>
+        </p>)}
       {outcome?.kind === 'scan' && <dl className="project-intelligence__facts" data-intelligence-part="scanReport"
         data-scan-code={outcome.report.code}>
         <div><dt>{t('intelligence.rules.scanReport')}</dt>
@@ -521,12 +729,23 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
       </p>}
       {outcome?.kind === 'refused' && <p className="project-intelligence__status" role="status"
         data-intelligence-part="rulesRefusal" data-refusal-code={outcome.code}>
-        {t(PLAIN_REFUSAL_KEYS[outcome.code])}
+        <span data-intelligence-part="refusalText">{t(refusalKey(outcome.code, tier))}</span>
+        {/* The stable code stays visible beside the sentence, so a refusal a user reports is
+            traceable without opening anything. */}
+        <code className="project-intelligence__code" data-intelligence-part="refusalCode">
+          {outcome.code}
+        </code>
       </p>}
       {outcome?.kind === 'failed' && <>
         <div className="project-resources__load" role="alert" data-intelligence-part="rulesFailure">
           <span>{t('intelligence.unavailable', { reason: outcome.reason })}</span>
         </div>
+        {outcome.code === 'model_unresolvable' && <p className="project-intelligence__status"
+          data-intelligence-part="rulesDegraded">
+          {/* An intelligent workspace whose governance model stopped resolving is degraded, not
+              unlearned: the reference is kept, and the sentence says which of the two applies. */}
+          {t('intelligence.rules.failure.modelUnresolvable')}
+        </p>}
         {outcome.message && <details className="project-intelligence__details" data-intelligence-part="refusalDetails">
           <summary>{t('intelligence.technicalDetails')}</summary>
           <dl className="project-intelligence__facts">
@@ -541,7 +760,12 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
         <Spinner size="sm" /><span>{t('loading')}</span>
       </div>}
       {refused && <p className="project-intelligence__status" role="status" data-intelligence-part="listRefusal"
-        data-refusal-code={refused.code}>{t(PLAIN_REFUSAL_KEYS[refused.code])}</p>}
+        data-refusal-code={refused.code}>
+        <span data-intelligence-part="refusalText">{t(refusalKey(refused.code, tier))}</span>
+        <code className="project-intelligence__code" data-intelligence-part="refusalCode">
+          {refused.code}
+        </code>
+      </p>}
       {failure && <>
         <div className="project-resources__load" role="alert" data-intelligence-part="listFailure">
           <span data-intelligence-part="listUnavailableReason">{failure.kind === 'unsupported_remote'
@@ -598,16 +822,19 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
           </ul>}
         {/* The explicit merge: the one action here that applies more than one proposal, so it
             states what it does before the user presses it and what it did afterwards. Nothing
-            starts it but this button, and it never removes an approved rule. */}
-        <div className="project-intelligence__status">
-          <Button variant="secondary" size="sm" loading={merging} disabled={busy}
-            data-intelligence-part="merge" onClick={() => void mergePending()}>
-            {t('intelligence.rules.merge.action')}
-          </Button>
-        </div>
-        <p className="project-intelligence__empty" data-intelligence-part="mergeHint">
-          {t('intelligence.rules.merge.hint')}
-        </p>
+            starts it but this button, and it never removes an approved rule. It is a learning
+            action, so a baseline workspace does not offer it. */}
+        {learningAvailable && <>
+          <div className="project-intelligence__status">
+            <Button variant="secondary" size="sm" loading={merging} disabled={busy}
+              data-intelligence-part="merge" onClick={() => void mergePending()}>
+              {t('intelligence.rules.merge.action')}
+            </Button>
+          </div>
+          <p className="project-intelligence__empty" data-intelligence-part="mergeHint">
+            {t('intelligence.rules.merge.hint')}
+          </p>
+        </>}
         {outcome?.kind === 'offlineMerge' && <div className="project-intelligence__statuses"
           data-intelligence-part="mergeResult" data-merge-code={outcome.merge.code}
           data-merge-rolled-back={outcome.merge.rolledBack ? 'true' : 'false'}>
@@ -684,30 +911,35 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
             </ul>
           </>}
         </div>}
-        {snapshot.candidates.effective.length > 0 && <>
+        {effectiveRows.length > 0 && <>
           {/* The only group that offers a revoke: these are the rules that are in force, so
               withdrawing one is the only way any of them stops being in force. */}
           <p className="project-intelligence__entries-title" data-intelligence-part="effectiveTitle">
             {t('intelligence.rules.effectiveTitle', {
-              count: formatNumber(snapshot.candidates.effective.length),
+              count: formatNumber(effectiveRows.length),
             })}
           </p>
           <ul className="project-intelligence__entry-list">
-            {snapshot.candidates.effective.map(candidate => {
+            {effectiveRows.map(candidate => {
               const sending = deciding?.candidateId === candidate.candidateId ? deciding.decision : undefined;
+              const origin = originOf(candidate);
               return <li className="project-intelligence__entry" key={candidate.candidateId}
                 data-intelligence-part="effectiveRule" data-candidate-id={candidate.candidateId}
-                data-source-kind={candidate.sourceKind}>
+                data-source-kind={candidate.sourceKind} data-origin={origin}>
                 <span className="project-intelligence__entry-statement" data-intelligence-part="effectiveRuleText">
                   {candidate.ruleText}
                 </span>
                 <span className="project-intelligence__entry-meta">
-                  <StatusPill tone="info" data-intelligence-part="effectiveRuleSource">
-                    {label(SOURCE_KIND_KEYS, candidate.sourceKind)}
+                  {/* Who wrote it is the fact this row carries: a rule a human wrote has no model
+                      and no source kind to name, so it says "written by you" and nothing else. */}
+                  <StatusPill tone={origin === 'human' ? 'info' : 'neutral'}
+                    data-intelligence-part="effectiveRuleOrigin">
+                    {label(ORIGIN_KEYS, origin)}
                   </StatusPill>
-                  <span className="project-intelligence__code" data-intelligence-part="effectiveRuleModel">
+                  {origin === 'ai' && <span className="project-intelligence__code"
+                    data-intelligence-part="effectiveRuleModel">
                     {t('intelligence.rules.modelValue', { model: candidate.modelId })}
-                  </span>
+                  </span>}
                 </span>
                 <Button className="project-intelligence__entry-delete" variant="text" size="sm" tone="danger"
                   disabled={busy} loading={sending === 'revoke'} data-intelligence-part="revoke"
@@ -797,16 +1029,21 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive }: {
           <ul className="project-intelligence__entry-list">
             {revokedRows.map(candidate => {
               const revision = candidate.decidedAtRevision ?? null;
+              const origin = originOf(candidate);
               return <li className="project-intelligence__entry" key={candidate.candidateId}
                 data-intelligence-part="revokedRule" data-candidate-id={candidate.candidateId}
-                data-source-kind={candidate.sourceKind}
+                data-source-kind={candidate.sourceKind} data-origin={origin}
                 data-decided-at-revision={revision === null ? undefined : String(revision)}>
                 <span className="project-intelligence__entry-statement" data-intelligence-part="revokedRuleText">
                   {candidate.ruleText}
                 </span>
                 <span className="project-intelligence__entry-meta">
-                  <StatusPill tone="neutral" data-intelligence-part="revokedSource">
-                    {label(SOURCE_KIND_KEYS, candidate.sourceKind)}
+                  {/* A rule a human wrote has no source kind to name, so this history row says
+                      who wrote it instead. */}
+                  <StatusPill tone={origin === 'human' ? 'info' : 'neutral'}
+                    data-intelligence-part="revokedSource">
+                    {label(origin === 'human' ? ORIGIN_KEYS : SOURCE_KIND_KEYS,
+                      origin === 'human' ? origin : candidate.sourceKind)}
                   </StatusPill>
                   <span className="project-intelligence__code" data-intelligence-part="revokedRevision">
                     {revision === null

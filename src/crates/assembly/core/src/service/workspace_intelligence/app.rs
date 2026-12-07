@@ -199,6 +199,76 @@ pub struct WorkspaceIntelligenceScopeStatus {
     /// is deliberately not the closed policy: reporting an unreadable record as "every
     /// domain off" would tell a surface that a configured workspace is switched off.
     pub policy: Option<SavedPolicyReport>,
+    /// The workspace model this scope binds right now, when it binds one.
+    ///
+    /// `None` means no model is in force: an `off` or `baseline` tier consumes no reference,
+    /// and neither does an unreadable record. It is never a fallback value and never a default
+    /// slot - the row reports the reference the derived mode consumed, or nothing.
+    ///
+    /// The key is omitted from the wire while no model is in force, so a surface reads presence
+    /// to mean "a model is bound" and never has to tell `null` from absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<WorkspaceModelBindingView>,
+}
+
+/// The workspace model one scope binds, as a surface renders it.
+///
+/// It carries the id and the library's display name and nothing else: no credential, no
+/// endpoint, no provider key and no stored payload. A surface that had to reach configuration
+/// to render a model row would be reading the provider secrets this type deliberately cannot
+/// hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceModelBindingView {
+    /// Model id the control record binds, verbatim.
+    pub model_id: String,
+    /// Display name the library carries for that id, when it carries one.
+    ///
+    /// `None` means the library could not be read, the id no longer resolves, or it stores no
+    /// name for it. It is never guessed from the id and never a default label.
+    pub model_name: Option<String>,
+}
+
+/// One selectable entry of the workspace model library, as a picker renders it.
+///
+/// It carries the id, the display name and whether the library has the model switched on, and
+/// nothing else: no credential, no endpoint, no provider key and no stored payload. A surface that
+/// had to reach configuration to render a model list would be reading the provider secrets this
+/// type deliberately cannot hold.
+///
+/// A disabled entry is listed too, because a surface shows it as unavailable rather than hiding
+/// it; a duplicate id is listed twice, because the library stores two entries and only the bind
+/// refuses the ambiguity. The order is the library's own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceModelOptionView {
+    /// The stored model id, verbatim.
+    pub model_id: String,
+    /// The display name the library stores for it, verbatim. A blank name stays blank: it is
+    /// never derived from the id and never defaulted.
+    pub display_name: String,
+    /// Whether the library has this model switched on.
+    pub enabled: bool,
+}
+
+/// What one workspace model selection call produced.
+///
+/// Codes only, plus the reference the record now names and the display name the library gives
+/// it: no path, no scope string, no credential and no stored payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceModelSelectionReport {
+    /// `bound`, `cleared`, `nothing_selected`, `selection_unresolvable`,
+    /// `blank_model_reference`, `scope_busy`, or one existing control code
+    /// (`control_generation_conflict`, `control_unavailable`, a store fault).
+    pub code: String,
+    /// The reference the control record now names, when it names one.
+    ///
+    /// It is the stored value verbatim. Whether that reference is in force is the status
+    /// projection's answer (a switched-off scope consumes none), not this field's.
+    pub model_ref: Option<String>,
+    /// Display name the library carries for `model_ref`, when it carries one.
+    pub model_name: Option<String>,
 }
 
 /// Whether one exact scope currently holds a persisted cognition cursor.
@@ -491,6 +561,63 @@ pub struct RescanReport {
 /// rescan a remote workspace, and it must never quietly rescan the local stores instead.
 pub const REMOTE_WORKSPACE_UNSUPPORTED_CODE: &str = "remote_workspace_unsupported";
 
+/// Stable codes of one workspace model selection call.
+///
+/// They are the answer of [`WorkspaceIntelligenceApp::set_workspace_model`] and
+/// [`WorkspaceIntelligenceApp::clear_workspace_model`] beside the existing control codes
+/// (`control_generation_conflict`, `control_unavailable`, a store fault) and the admission's own
+/// (`scope_busy`, [`REMOTE_WORKSPACE_UNSUPPORTED_CODE`]).
+pub const MODEL_SELECTION_BOUND_CODE: &str = "bound";
+/// The reference was removed; the switch, the policy and the decision were not touched.
+pub const MODEL_SELECTION_CLEARED_CODE: &str = "cleared";
+/// Nothing was bound, so nothing was removed and no record was rewritten.
+pub const MODEL_SELECTION_NOTHING_SELECTED_CODE: &str = "nothing_selected";
+/// The id does not name one usable model in this build's library, so it was not stored.
+pub const MODEL_SELECTION_UNRESOLVABLE_CODE: &str = "selection_unresolvable";
+/// The submitted id was empty or blank; the control layer's own refusal is this same code.
+pub const MODEL_SELECTION_BLANK_CODE: &str = "blank_model_reference";
+
+/// The model library could not be read at all, so no selection or listing could be answered.
+///
+/// It is deliberately not an empty list: "this build stores no model" and "this build cannot read
+/// its configuration right now" are different facts, and a surface that saw an empty list for the
+/// second would offer nothing to pick from while a model is in fact configured.
+pub const MODEL_LIBRARY_UNAVAILABLE_CODE: &str = "model_library_unavailable";
+
+/// The `bound`, `cleared` and `refused` answers exist for the two selection entries, which are
+/// `agent-runtime` machinery: a host-only build has no writer that could construct one, so the
+/// constructors are gated with their callers instead of warning as dead code. The type itself is
+/// ungated, because a surface names it in its own response shape.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+impl WorkspaceModelSelectionReport {
+    /// A call that stored the reference, with the display name the library gave it.
+    fn bound(model_ref: String, model_name: Option<String>) -> Self {
+        Self {
+            code: MODEL_SELECTION_BOUND_CODE.to_owned(),
+            model_ref: Some(model_ref),
+            model_name,
+        }
+    }
+
+    /// A call that removed the reference.
+    fn cleared() -> Self {
+        Self {
+            code: MODEL_SELECTION_CLEARED_CODE.to_owned(),
+            model_ref: None,
+            model_name: None,
+        }
+    }
+
+    /// A call that wrote nothing, answered with its own code.
+    fn refused(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            model_ref: None,
+            model_name: None,
+        }
+    }
+}
+
 /// Why one app-facing call was refused.
 ///
 /// Every variant carries either nothing or one already-stable code, so a surface can
@@ -609,6 +736,29 @@ fn rescan_scope_refusal(refusal: &InitialEnableRefusal) -> AppRefusal {
     }
 }
 
+/// The picker's projection of one already loaded model library.
+///
+/// It classifies nothing: every stored entry becomes one row in the library's own order, because
+/// the fact a surface renders is what is configured, not what this build would currently accept.
+/// An unreadable library is the one refusal, and it is not the empty list.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+fn workspace_model_options(
+    library: Option<&crate::service::config::types::AIConfig>,
+) -> Result<Vec<WorkspaceModelOptionView>, AppRefusal> {
+    let library = library.ok_or_else(|| {
+        AppRefusal::Host(MODEL_LIBRARY_UNAVAILABLE_CODE.to_owned())
+    })?;
+    Ok(library
+        .models
+        .iter()
+        .map(|model| WorkspaceModelOptionView {
+            model_id: model.id.clone(),
+            display_name: model.name.clone(),
+            enabled: model.enabled,
+        })
+        .collect())
+}
+
 /// What one explicit rules scan did.
 ///
 /// It is codes and counters only: no prompt text, no answer text, no rule text, no candidate id and
@@ -669,8 +819,13 @@ pub struct CandidateView {
     pub candidate_id: String,
     /// The rule statement, exactly as it was recorded.
     pub rule_text: String,
-    /// `prompt` when the candidate rests on prompts, `answer` when it rests on an answer.
+    /// `prompt` when the candidate rests on prompts, `answer` when it rests on an answer and
+    /// `human` when a human typed the rule in the workspace.
     pub source_kind: String,
+    /// Who produced the rule: `ai` for a model-proposed candidate, `human` for a rule a human
+    /// wrote. A human rule is stored approved and is never retired, rewritten or withdrawn by a
+    /// classifier, a merge or a rollback - only a human revoke takes it out of force.
+    pub origin: String,
     /// The model that produced the statement; stored, never resolved here.
     pub model_id: String,
     /// The control generation the candidate was recorded under.
@@ -741,6 +896,61 @@ pub const CANDIDATE_REVOKED_CODE: &str = "revoked";
 pub const CANDIDATE_ALREADY_DECIDED_CODE: &str = "already_decided";
 /// The code of a decision value this tree does not have.
 pub const CANDIDATE_UNKNOWN_DECISION_CODE: &str = "unknown_candidate_decision";
+
+/// The code a human rule answers when this call recorded it.
+pub const RULE_ADDED_CODE: &str = "rule_added";
+/// The code a human rule answers when the identical text was already stored.
+///
+/// It is a replay, not a second rule: the id is content-addressed over the text, so the answer names
+/// the candidate that already exists and its stored state - which is how a surface learns that the
+/// text it just typed is a rule that was revoked rather than a new one in force.
+pub const RULE_ALREADY_ADDED_CODE: &str = "already_added";
+/// The code a rule entry answers for a workspace whose switch is not on.
+///
+/// Adding a rule is not learning: it needs no model and no `Intelligent` tier, but it does need the
+/// feature to be on for this workspace, because a rule of a workspace that is off is injected
+/// nowhere and the surface would be writing to a store nothing reads.
+pub const RULE_SCOPE_OFF_CODE: &str = "scope_off";
+
+/// What one human rule write did.
+///
+/// It carries the rule the call recorded - its id, its statement, its origin and its state - so a
+/// surface can render the row it just created without a second listing, and so a replayed call says
+/// which state the stored rule is really in. Every field but `code` is `None` for a refusal, and a
+/// refusal writes nothing, so a refused call has no id to render.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRuleAddView {
+    /// `rule_added`, `already_added`, `blank_rule`, `rule_too_long`, `human_rule_limit_reached`,
+    /// `scope_off`, `scope_busy`, or the store's / control's own fault code.
+    pub code: String,
+    /// Content-addressed id of the rule this call is about, `None` for a refusal.
+    pub candidate_id: Option<String>,
+    /// The statement exactly as it was stored - verbatim, never trimmed, `None` for a refusal.
+    pub rule_text: Option<String>,
+    /// Who produced the rule: `human` for every row this entry answers.
+    pub origin: Option<String>,
+    /// The state the rule holds after this call: `approved`, or `revoked` when the text is a rule a
+    /// human withdrew earlier and this call could only replay it.
+    pub state: Option<String>,
+    /// The file revision the store answered: the revision this call wrote, or the revision it
+    /// observed when the call was already satisfied and wrote nothing.
+    pub revision: Option<u64>,
+}
+
+impl WorkspaceRuleAddView {
+    /// A call that wrote nothing, with the code that says why.
+    fn refused(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            candidate_id: None,
+            rule_text: None,
+            origin: None,
+            state: None,
+            revision: None,
+        }
+    }
+}
 
 /// The code an offline merge answers when the scope holds no proposal to merge.
 ///
@@ -882,6 +1092,7 @@ impl CandidateView {
             candidate_id: candidate.candidate_id.clone(),
             rule_text: candidate.rule_text.clone(),
             source_kind: candidate.source_kind.code().to_owned(),
+            origin: candidate.origin.code().to_owned(),
             model_id: candidate.model_id.clone(),
             control_generation: candidate.control_generation,
             decided_at_revision: candidate.decided_at_revision,
@@ -1301,6 +1512,235 @@ impl WorkspaceIntelligenceApp {
         }
     }
 
+    /// Binds one concrete model as this workspace's governance model.
+    ///
+    /// This is the only product writer of the control record's `model_ref`, and it writes
+    /// nothing else: the switch, the policy and the stored migration decision keep their
+    /// values, and a scope this host does not govern is refused before any read - a remote
+    /// workspace answers [`REMOTE_WORKSPACE_UNSUPPORTED_CODE`] instead of binding a local one.
+    ///
+    /// The id must name one usable model right now (`exists`, `enabled` and unique in this
+    /// build's own library), so the decision is taken against the same fact the status
+    /// projection resolves against; a blank id is refused with the control layer's own code, an
+    /// unusable one with `selection_unresolvable`, and neither writes anything at all. Rebinding
+    /// an already bound scope stores the new id directly: no confirmation, no comparison and no
+    /// merge, because the value is one fact the human states.
+    ///
+    /// The write runs under this host's exclusive pass and against the control generation read
+    /// in the same call, so a record another writer moved is reported as
+    /// `control_generation_conflict` instead of being overwritten. Nothing here repairs,
+    /// re-derives or substitutes a reference: a bound id that stopped resolving stays exactly as
+    /// stored, degraded, until a human changes it.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn set_workspace_model(
+        &self,
+        workspace_id: &str,
+        model_id: &str,
+    ) -> Result<WorkspaceModelSelectionReport, AppRefusal> {
+        // One library read, and only for a call that could actually write: a blank id is
+        // refused before it, and the same snapshot answers the display name of a binding.
+        if model_id.trim().is_empty() {
+            return Ok(WorkspaceModelSelectionReport::refused(
+                MODEL_SELECTION_BLANK_CODE,
+            ));
+        }
+        let library = super::host::load_model_library().await;
+        self.set_workspace_model_with_library(workspace_id, model_id, library.as_ref())
+            .await
+    }
+
+    /// The same bind, with the model library its caller states.
+    ///
+    /// The seam exists for the same reason the merge and the pass have one: the decision of
+    /// "is this id usable" belongs to the model library, and a test that must prove the codes,
+    /// the fences and the write without a running configuration service states the library
+    /// instead. Nothing else differs - the admission, the tier, the pass, the generation
+    /// expectation and the write are the same code the public entry runs.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub(crate) async fn set_workspace_model_with_library(
+        &self,
+        workspace_id: &str,
+        model_id: &str,
+        library: Option<&crate::service::config::types::AIConfig>,
+    ) -> Result<WorkspaceModelSelectionReport, AppRefusal> {
+        if model_id.trim().is_empty() {
+            return Ok(WorkspaceModelSelectionReport::refused(
+                MODEL_SELECTION_BLANK_CODE,
+            ));
+        }
+        if !super::model_resolver::is_selectable_workspace_model(library, model_id) {
+            // Nothing is read and nothing is written: a selection this build cannot resolve
+            // would degrade the workspace on the very next projection.
+            return Ok(WorkspaceModelSelectionReport::refused(
+                MODEL_SELECTION_UNRESOLVABLE_CODE,
+            ));
+        }
+        let model_name = super::model_resolver::workspace_model_name(library, model_id);
+        self.mutate_workspace_model(
+            workspace_id,
+            super::control::ControlMutation::SetModelRef(super::control::ModelRefUpdate::Set(
+                model_id.to_owned(),
+            )),
+            Some((model_id.to_owned(), model_name)),
+        )
+        .await
+    }
+
+    /// Withdraws this workspace's governance model, and nothing else.
+    ///
+    /// The stored reference is what a rules pass resolves, so clearing it is how a human stops
+    /// the workspace from learning: the switch stays on, the policy and the decision stay
+    /// stored, and the derived tier returns to `baseline`. A scope that binds no reference
+    /// answers `nothing_selected` and is not rewritten for it.
+    ///
+    /// Like the bind, the write runs under this host's exclusive pass and against the control
+    /// generation read in the same call. A reference that no longer resolves is cleared exactly
+    /// like any other: this entry never judges, repairs or replaces what it was asked to remove.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn clear_workspace_model(
+        &self,
+        workspace_id: &str,
+    ) -> Result<WorkspaceModelSelectionReport, AppRefusal> {
+        self.mutate_workspace_model(
+            workspace_id,
+            super::control::ControlMutation::SetModelRef(super::control::ModelRefUpdate::Clear),
+            None,
+        )
+        .await
+    }
+    /// Lists every model this build's library stores, in the library's own order.
+    ///
+    /// This is the picker's read, so it is the counterpart of
+    /// [`Self::set_workspace_model`]: what it lists is what that entry can then accept, and
+    /// nothing else is projected. Disabled entries are listed (a surface shows them unavailable)
+    /// and a duplicate id is listed twice (only the bind refuses the ambiguity); no name is derived
+    /// from an id and no credential, endpoint or key enters the answer.
+    ///
+    /// The workspace is admitted first, so a remote workspace answers
+    /// [`REMOTE_WORKSPACE_UNSUPPORTED_CODE`] and an unknown one its own code, but the tier is
+    /// deliberately not consulted: an `off` or `baseline` scope lists its models, because choosing
+    /// one is how it stops being `baseline`. Nothing is written, no pass is taken and the library
+    /// is read once.
+    ///
+    /// A library that cannot be read is a failure ([`MODEL_LIBRARY_UNAVAILABLE_CODE`]), never an
+    /// empty list.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn list_workspace_models(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<WorkspaceModelOptionView>, AppRefusal> {
+        // The admission first, so a workspace this host does not govern costs no library read.
+        self.governed_scope(workspace_id).await?;
+        let library = super::host::load_model_library().await;
+        workspace_model_options(library.as_ref())
+    }
+
+    /// The one write path both model-selection entries share.
+    ///
+    /// The order is the contract: the host's exclusive pass first, so a selection never lands in
+    /// the middle of a pass of this host; then the admission, so a workspace this host does not
+    /// govern is refused before any read; then the control authority, read and written under the
+    /// generation expectation the same read produced.
+    ///
+    /// The pass is this host's one mutual exclusion fact and it is not reentrant, so a caller
+    /// that already holds it calls [`Self::mutate_workspace_model_under_pass`] instead of this
+    /// entry. Nothing here invents a second lock, and nothing here waits: a host that is
+    /// scanning answers `scope_busy` rather than queueing behind a pass that may reach a model.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    async fn mutate_workspace_model(
+        &self,
+        workspace_id: &str,
+        mutation: super::control::ControlMutation,
+        bound: Option<(String, Option<String>)>,
+    ) -> Result<WorkspaceModelSelectionReport, AppRefusal> {
+        let Some(_pass) = self.host.try_begin_exclusive_pass() else {
+            return Ok(WorkspaceModelSelectionReport::refused(
+                super::rescan::SCOPE_BUSY_CODE,
+            ));
+        };
+        self.mutate_workspace_model_under_pass(workspace_id, mutation, bound)
+            .await
+    }
+
+    /// The same write for a caller that already holds this host's exclusive pass.
+    ///
+    /// A record this build cannot decode is reported with its own stable fault and is never
+    /// overwritten, and a record that is not there at all is reported as `control_unavailable`
+    /// for a bind (this entry never creates a record) and as `nothing_selected` for a clear.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    async fn mutate_workspace_model_under_pass(
+        &self,
+        workspace_id: &str,
+        mutation: super::control::ControlMutation,
+        bound: Option<(String, Option<String>)>,
+    ) -> Result<WorkspaceModelSelectionReport, AppRefusal> {
+        use openbitfun_services_core::workspace_intelligence_store::ControlGenerationExpectation;
+
+        use super::control::{ControlAuthority, ControlMutationOutcome};
+        use super::mode::{CapabilityDelivery, WorkspaceModelResolution};
+
+        let clearing = bound.is_none();
+        let (control, scope) = self.governed_scope(workspace_id).await?;
+        // This path reads the switch and the generation only: it resolves no reference, so it
+        // must not read configuration for a resolution it cannot use.
+        let observed = control
+            .observe(&scope, CapabilityDelivery::Delivered, |_| {
+                WorkspaceModelResolution::Unresolvable
+            })
+            .await
+            .map_err(|error| {
+                AppRefusal::Host(super::host::mutation_error_code(&error).to_owned())
+            })?;
+        let generation = match observed.authority {
+            ControlAuthority::Observed { generation, .. } => generation,
+            ControlAuthority::NotObserved if clearing => {
+                return Ok(WorkspaceModelSelectionReport::refused(
+                    MODEL_SELECTION_NOTHING_SELECTED_CODE,
+                ))
+            }
+            // A bind never creates the record: the switch and the policy of a scope are the
+            // enable path's business, and a selection is a change to an existing authority.
+            ControlAuthority::NotObserved => {
+                return Ok(WorkspaceModelSelectionReport::refused(
+                    super::rules_pass::SCAN_CONTROL_UNAVAILABLE_CODE,
+                ))
+            }
+            ControlAuthority::Unavailable { fault } => {
+                return Ok(WorkspaceModelSelectionReport::refused(fault.code()))
+            }
+        };
+
+        match control
+            .apply(
+                &scope,
+                ControlGenerationExpectation::Exactly(generation),
+                mutation,
+            )
+            .await
+        {
+            // A clear that found nothing to remove: the store's own document comparison
+            // answered, and the generation did not move.
+            Ok(ControlMutationOutcome::Unchanged { .. }) if clearing => {
+                Ok(WorkspaceModelSelectionReport::refused(
+                    MODEL_SELECTION_NOTHING_SELECTED_CODE,
+                ))
+            }
+            // The reference the record now names is exactly the one this call named: a bind
+            // stores its id verbatim and a clear removes the key. Binding the id that is
+            // already stored is this same answer, because the record already holds it.
+            Ok(ControlMutationOutcome::Applied(_))
+            | Ok(ControlMutationOutcome::Unchanged { .. }) => match bound {
+                Some((model_id, model_name)) => {
+                    Ok(WorkspaceModelSelectionReport::bound(model_id, model_name))
+                }
+                None => Ok(WorkspaceModelSelectionReport::cleared()),
+            },
+            Err(error) => Ok(WorkspaceModelSelectionReport::refused(
+                super::host::mutation_error_code(&error),
+            )),
+        }
+    }
+
     /// Resets this workspace's learning progress, so its next scan starts from its first input.
     ///
     /// The admission is this app's own workspace resolution, decided before anything is
@@ -1520,6 +1960,141 @@ impl WorkspaceIntelligenceApp {
             outcome,
             &effective,
         ))
+    }
+
+    /// Adds one rule a human typed to this workspace.
+    ///
+    /// A human rule is effective the moment it is written: it lands approved in the candidate store
+    /// with `origin = human`, so it needs **no model**, no classification, no merge and no separate
+    /// approval. That is the point of the entry - the human's own statement is the authority - and it
+    /// is why this path resolves no model reference and reads no model library.
+    ///
+    /// The admission is the same workspace resolution as the sibling rule entries, decided before
+    /// anything is touched: a workspace this host does not govern is refused with its own code and no
+    /// store is opened - a remote/SSH scope above all, which answers
+    /// [`REMOTE_WORKSPACE_UNSUPPORTED_CODE`] rather than writing the local store as a substitute. The
+    /// switch must be on ([`RULE_SCOPE_OFF_CODE`] otherwise): a rule of a workspace that is off is
+    /// injected nowhere, so writing one would be a write nothing reads. The `Intelligent` tier is
+    /// deliberately **not** required here; that gate belongs to learning, and this entry learns
+    /// nothing.
+    ///
+    /// The write runs under this host's exclusive pass, so it never lands in the middle of a scan or
+    /// a merge of this host ([`SCOPE_BUSY_CODE`] rather than queueing), and the control generation
+    /// read in the same call is stored with the rule, so an audit reader can name the record it was
+    /// written under. The store itself is the compare-and-swap for the document it writes, under its
+    /// own cross-process lock and checkpoint; this call writes no control record and therefore has no
+    /// control generation of its own to compare against.
+    ///
+    /// The text is stored verbatim; only a blank text, a text over the byte caps or a scope already at
+    /// a human cap is refused (`blank_rule`, `rule_too_long`, `human_rule_limit_reached`) and every
+    /// refusal writes nothing. Writing the identical text again is `already_added` and writes nothing:
+    /// the id is content-addressed over the text, so the answer names the rule that already exists -
+    /// including a revoked one, which this call must not and cannot revive.
+    ///
+    /// This injects nothing, projects nothing, writes no repository file and records no merge.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub async fn add_workspace_rule(
+        &self,
+        workspace_id: &str,
+        rule_text: &str,
+    ) -> Result<WorkspaceRuleAddView, AppRefusal> {
+        // The admission first, the pass second. A workspace this host does not govern - a remote one
+        // above all - is refused with its own code, so it can never answer `scope_busy` instead, and
+        // a refused call never takes (and so never blocks) the host-wide pass another scope's scan
+        // needs. The store re-reads the document under its own lock after this, so resolving the
+        // scope before the pass costs nothing.
+        let governed = self.governed_scope(workspace_id).await?;
+        let Some(_pass) = self.host.try_begin_exclusive_pass() else {
+            return Ok(WorkspaceRuleAddView::refused(super::rescan::SCOPE_BUSY_CODE));
+        };
+        self.add_workspace_rule_under_pass(governed, workspace_id, rule_text)
+            .await
+    }
+
+    /// The write body, split out so a caller that already holds this host's exclusive pass can reach
+    /// it without taking the pass twice.
+    ///
+    /// The pass is this host's one mutual exclusion fact and it is not reentrant. This entry is
+    /// private and has exactly one caller today - [`Self::add_workspace_rule`], which resolves the
+    /// scope, takes the pass and calls it - so it exists as a seam rather than as a second entry
+    /// point: nothing else in this tree holds the pass and writes a rule. A caller that ever does
+    /// must pass the governed scope it already resolved (this entry runs no admission of its own) and
+    /// must not take the pass again.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    async fn add_workspace_rule_under_pass(
+        &self,
+        governed: (
+            super::control::WorkspaceIntelligenceControl,
+            super::scope::WorkspaceControlScope,
+        ),
+        workspace_id: &str,
+        rule_text: &str,
+    ) -> Result<WorkspaceRuleAddView, AppRefusal> {
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            append_human_rule, read_candidates, CandidatesOutcome,
+        };
+
+        use super::control::ControlAuthority;
+        use super::mode::{CapabilityDelivery, WorkspaceModelResolution};
+
+        let (control, scope) = governed;
+        // The switch and the generation only: this path resolves no reference, so it must not read
+        // configuration for a resolution it cannot use and must not require one either.
+        let observed = control
+            .observe(&scope, CapabilityDelivery::Delivered, |_| {
+                WorkspaceModelResolution::Unresolvable
+            })
+            .await
+            .map_err(|error| {
+                AppRefusal::Host(super::host::mutation_error_code(&error).to_owned())
+            })?;
+        let generation = match observed.authority {
+            ControlAuthority::Observed { generation, .. } => generation,
+            // No record is a workspace that is not on, and nothing is written for it; an unreadable
+            // record reports its own fault instead of being treated as a fresh start.
+            ControlAuthority::NotObserved => {
+                return Ok(WorkspaceRuleAddView::refused(RULE_SCOPE_OFF_CODE))
+            }
+            ControlAuthority::Unavailable { fault } => {
+                return Ok(WorkspaceRuleAddView::refused(fault.code()))
+            }
+        };
+        if observed.mode.tier == WorkspaceIntelligenceTier::Off {
+            return Ok(WorkspaceRuleAddView::refused(RULE_SCOPE_OFF_CODE));
+        }
+        let paths = self.host.paths();
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let scope_id = scope.as_str();
+        let (code, revision) =
+            match append_human_rule(&root, &scope_id, workspace_id, generation, rule_text)
+                .await
+                .map_err(candidate_document_refusal)?
+            {
+                CandidatesOutcome::Applied { revision } => (RULE_ADDED_CODE, revision),
+                CandidatesOutcome::Replayed { revision } => (RULE_ALREADY_ADDED_CODE, revision),
+                CandidatesOutcome::Rejected(refusal) => {
+                    return Ok(WorkspaceRuleAddView::refused(refusal.code()))
+                }
+            };
+        // The row is read back rather than reconstructed: its id, its stored text and its state are
+        // the store's answers, and a replay has to report the state that is really stored (a revoked
+        // rule stays revoked).
+        let stored = read_candidates(&root, &scope_id, workspace_id)
+            .await
+            .map_err(candidate_document_refusal)?
+            .map(|snapshot| snapshot.candidates)
+            .unwrap_or_default();
+        let row = stored
+            .iter()
+            .find(|candidate| candidate.origin.is_human() && candidate.rule_text == rule_text);
+        Ok(WorkspaceRuleAddView {
+            code: code.to_owned(),
+            candidate_id: row.map(|candidate| candidate.candidate_id.clone()),
+            rule_text: row.map(|candidate| candidate.rule_text.clone()),
+            origin: row.map(|candidate| candidate.origin.code().to_owned()),
+            state: row.map(|candidate| candidate.state.code().to_owned()),
+            revision: Some(revision),
+        })
     }
 
     /// Merges one workspace's pending proposals with the offline dedup merge.
@@ -1820,6 +2395,27 @@ struct ProjectedRecord {
     degraded: bool,
     generation: Option<u64>,
     migration: Option<MigrationReport>,
+    model: Option<WorkspaceModelBindingView>,
+}
+
+/// The model row of one observation, when the derived tier consumed a reference.
+///
+/// The reference comes from the derived mode, so a tier that binds no model reports nothing
+/// without a second read: `derive_mode` never carries a reference for `off` or `baseline`. The
+/// name travels from the one library snapshot the same projection resolved against.
+#[cfg(feature = "workspace-intelligence-host")]
+fn model_view(
+    observation: &super::control::ControlObservation,
+    model_name: Option<String>,
+) -> Option<WorkspaceModelBindingView> {
+    observation
+        .mode
+        .model_ref
+        .as_ref()
+        .map(|reference| WorkspaceModelBindingView {
+            model_id: reference.as_str().to_owned(),
+            model_name,
+        })
 }
 
 /// Projects one scope from its host disposition and its control record.
@@ -1864,6 +2460,7 @@ fn scope_projection(
                 degraded: false,
                 generation: None,
                 migration: None,
+                model: None,
             },
             // No scope can be named, so no partition can hold a cursor for it, and the
             // saved configuration is the closed one a fresh record would carry.
@@ -1886,6 +2483,7 @@ fn scope_projection(
                 degraded: false,
                 generation: None,
                 migration: None,
+                model: None,
             },
             PersistedCursorReport {
                 state: "unavailable".to_owned(),
@@ -1909,6 +2507,7 @@ fn scope_projection(
                             degraded: false,
                             generation: None,
                             migration: None,
+                            model: None,
                         },
                         cursor,
                         None,
@@ -1921,6 +2520,7 @@ fn scope_projection(
                             degraded: observation.mode.is_degraded(),
                             generation: None,
                             migration: None,
+                            model: model_view(observation, readout.model_name.clone()),
                         },
                         cursor,
                         Some(project_saved_policy(&observation.policy)),
@@ -1937,6 +2537,7 @@ fn scope_projection(
                                 .and_then(|payload| decode_migration(payload).ok())
                                 .as_ref()
                                 .map(migration_report),
+                            model: model_view(observation, readout.model_name.clone()),
                         },
                         cursor,
                         Some(project_saved_policy(&observation.policy)),
@@ -1953,6 +2554,7 @@ fn scope_projection(
                         degraded: false,
                         generation: None,
                         migration: None,
+                        model: None,
                     },
                     cursor,
                     None,
@@ -1974,6 +2576,7 @@ fn scope_projection(
         generation: projected.generation,
         cursor,
         policy,
+        model: projected.model,
     }
 }
 
@@ -2401,6 +3004,9 @@ mod tests {
                         fault: None,
                     },
                 }),
+                // A baseline row binds no model, so the model column is absent from the wire
+                // rather than reported as an empty one.
+                model: None,
             }],
             profiles: p3_profile_declarations(RuntimeDeployment::Embedded),
         };
@@ -2409,6 +3015,10 @@ mod tests {
         assert!(json.contains("\"surfaceAvailable\":true"), "{json}");
         assert!(json.contains("\"bindingReviewRequired\":false"), "{json}");
         assert!(json.contains("\"controlFault\":null"), "{json}");
+        assert!(
+            !json.contains("\"model\""),
+            "a row that binds no model carries no model key at all: {json}"
+        );
         assert!(json.contains("\"assignmentCounts\":{"), "{json}");
         assert!(json.contains("\"keepShared\":1"), "{json}");
         assert!(json.contains("\"generation\":2"), "{json}");
@@ -2868,7 +3478,7 @@ mod tests {
         state: CandidateState,
     ) -> StoredCandidate {
         use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
-            CandidateProvenance, CandidateSourceKind,
+            CandidateOrigin, CandidateProvenance, CandidateSourceKind,
         };
         StoredCandidate {
             candidate_id: candidate_id.to_owned(),
@@ -2881,6 +3491,7 @@ mod tests {
                 "a".repeat(64),
             )],
             source_kind: CandidateSourceKind::Prompt,
+            origin: CandidateOrigin::Ai,
             conflict_target_ids: Vec::new(),
             control_generation: 7,
             model_id: "model-1".to_owned(),
@@ -3497,8 +4108,279 @@ mod tests {
         assert!(!conflicted.effective);
     }
 
+    /// A workspace this host does not govern is refused by the admission, not by the host-wide
+    /// pass: the pass is taken only for a scope that can actually be written, so a remote workspace
+    /// answers its own refusal instead of `scope_busy`, and a refused call never blocks another
+    /// scope's scan.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn a_rule_entry_refuses_a_foreign_scope_before_it_takes_the_host_pass() {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{
+            enable_workspace, seed_assistant_workspace, seed_local_workspace, seed_remote_workspace,
+            test_path_manager,
+        };
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        const WORKSPACE_ID: &str = "workspace-pass-local";
+        const REMOTE_ID: &str = "workspace-pass-remote";
+        const ASSISTANT_ID: &str = "workspace-pass-assistant";
+
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_local_workspace(&paths, WORKSPACE_ID, &temp.path().join("workspace"))
+            .await
+            .expect("seed one local workspace");
+        // The anchor and the control record are what make this scope governed, so it is the one
+        // scope whose write can reach the pass.
+        enable_workspace(&paths, WORKSPACE_ID)
+            .await
+            .expect("the local scope enables");
+        seed_remote_workspace(&paths, REMOTE_ID).await;
+        seed_assistant_workspace(&paths, ASSISTANT_ID, &temp.path().join("assistant"))
+            .await
+            .expect("seed one assistant workspace");
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let app = host.app();
+
+        // Another scope's pass is running: a governed write would answer `scope_busy`, and that is
+        // exactly the answer these three scopes must NOT give, because their admission decides first.
+        let pass = host
+            .try_begin_exclusive_pass()
+            .expect("the pass is free before this test takes it");
+
+        assert_eq!(
+            app.add_workspace_rule(REMOTE_ID, "prefer unit tests")
+                .await
+                .expect_err("a remote workspace is refused")
+                .code(),
+            "remote_workspace_unsupported",
+            "the remote refusal is not preempted by the pass"
+        );
+        assert_eq!(
+            app.add_workspace_rule("workspace-pass-absent", "prefer unit tests")
+                .await
+                .expect_err("an unknown workspace is refused")
+                .code(),
+            "workspace_not_found",
+            "a scope this catalogue does not hold never reaches the pass either"
+        );
+        let assistant = app
+            .add_workspace_rule(ASSISTANT_ID, "prefer unit tests")
+            .await
+            .expect_err("an assistant workspace is refused");
+        assert_ne!(
+            assistant.code(),
+            "scope_busy",
+            "a scope of another class answers its own refusal, never the pass's code"
+        );
+
+        // And the pass is still usable: a governed write answers `scope_busy` while it is held, so
+        // the assertions above were not passing because the pass was somehow free.
+        assert_eq!(
+            app.add_workspace_rule(WORKSPACE_ID, "prefer unit tests")
+                .await
+                .expect("a busy host answers, it does not fail")
+                .code,
+            "scope_busy"
+        );
+        drop(pass);
+    }
+
     /// The workspace every merge case runs against.
     const MERGE_WORKSPACE_ID: &str = "workspace-merge";
+
+    /// A human rule is in force with no model, no classification and no approval step - and the
+    /// learning threshold is untouched by that: scanning and merging this baseline scope still
+    /// answer `scope_not_intelligent`.
+    ///
+    /// The real catalogue, the real anchor, the real control record and the real candidate store:
+    /// adding a rule reaches no model, so nothing here needs a double.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn a_human_rule_is_effective_at_once_and_writes_exactly_one_document_write() {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{
+            enable_workspace, seed_local_workspace, test_path_manager,
+        };
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        const WORKSPACE_ID: &str = "workspace-human-rule";
+
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_local_workspace(&paths, WORKSPACE_ID, &temp.path().join("workspace"))
+            .await
+            .expect("seed one local workspace");
+        // On, and nothing else: no model reference anywhere, so this scope is `baseline`.
+        enable_workspace(&paths, WORKSPACE_ID)
+            .await
+            .expect("the scope enables");
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let app = host.app();
+
+        // The text is stored exactly as it was typed: no trim, no normalisation.
+        let text = "  never edit generated files by hand  ";
+        let added = app
+            .add_workspace_rule(WORKSPACE_ID, text)
+            .await
+            .expect("a human rule is written");
+        assert_eq!(added.code, "rule_added");
+        assert_eq!(added.origin.as_deref(), Some("human"));
+        assert_eq!(added.state.as_deref(), Some("approved"));
+        assert_eq!(added.rule_text.as_deref(), Some(text), "verbatim");
+        assert_eq!(added.revision, Some(1), "one generation, one write");
+        let candidate_id = added.candidate_id.clone().expect("the rule has an id");
+
+        let listed = app
+            .list_rule_candidates(WORKSPACE_ID)
+            .await
+            .expect("the listing reads");
+        assert!(listed.pending.is_empty(), "a human rule is not a proposal");
+        assert_eq!(listed.effective.len(), 1, "it is in force at once");
+        assert_eq!(listed.effective[0].candidate_id, candidate_id);
+        assert_eq!(listed.effective[0].origin, "human");
+        assert_eq!(listed.effective[0].source_kind, "human");
+        assert_eq!(listed.effective[0].rule_text, text);
+        assert_eq!(listed.effective[0].model_id, "", "no model produced it");
+
+        // The same text again is the same content-addressed rule: answered, not written.
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1;
+        let document = paths
+            .workspace_intelligence_rules_candidates_dir()
+            .join("rules-candidates")
+            .join(format!(
+                "{:x}.json",
+                <sha2::Sha256 as sha2::Digest>::digest(scope.as_str().as_bytes())
+            ));
+        let before = std::fs::read(&document).expect("the document reads");
+        let replayed = app
+            .add_workspace_rule(WORKSPACE_ID, text)
+            .await
+            .expect("a replay is answered");
+        assert_eq!(replayed.code, "already_added");
+        assert_eq!(replayed.candidate_id.as_deref(), Some(candidate_id.as_str()));
+        assert_eq!(replayed.state.as_deref(), Some("approved"));
+        assert_eq!(std::fs::read(&document).expect("the document reads"), before);
+
+        // A refusal writes nothing at all, not even a blank rule.
+        assert_eq!(
+            app.add_workspace_rule(WORKSPACE_ID, "   ")
+                .await
+                .expect("a blank rule is an answer, not a fault")
+                .code,
+            "blank_rule"
+        );
+        let over_long = "x".repeat(
+            openbitfun_services_core::workspace_intelligence_rules_candidate_store::MAX_HUMAN_RULE_BYTES
+                + 1,
+        );
+        let refused = app
+            .add_workspace_rule(WORKSPACE_ID, &over_long)
+            .await
+            .expect("an over-long rule is an answer, not a fault");
+        assert_eq!(refused.code, "rule_too_long");
+        assert_eq!(refused.candidate_id, None, "a refusal has no row");
+        assert_eq!(std::fs::read(&document).expect("the document reads"), before);
+
+        // Learning is untouched by any of this: a baseline scope still cannot scan or merge.
+        assert_eq!(
+            app.scan_rules(WORKSPACE_ID)
+                .await
+                .expect_err("a baseline scope does not scan")
+                .code(),
+            "scope_not_intelligent"
+        );
+        assert_eq!(
+            app.merge_pending_rules(WORKSPACE_ID)
+                .await
+                .expect_err("a baseline scope does not merge")
+                .code(),
+            "scope_not_intelligent"
+        );
+    }
+
+    /// An off workspace is injected nothing, so a rule written into it would be a write nothing
+    /// reads: the entry answers `scope_off` and touches no store. A remote workspace is refused
+    /// before any work, so a rule is never written into the local store as a substitute.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn a_rule_entry_gates_on_the_switch_and_refuses_a_remote_workspace() {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{
+            disable_workspace, seed_local_workspace, seed_remote_workspace, test_path_manager,
+        };
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        const WORKSPACE_ID: &str = "workspace-rule-off";
+        const REMOTE_ID: &str = "workspace-rule-remote";
+
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_local_workspace(&paths, WORKSPACE_ID, &temp.path().join("workspace"))
+            .await
+            .expect("seed one local workspace");
+        disable_workspace(&paths, WORKSPACE_ID, None)
+            .await
+            .expect("seed one off record");
+        seed_remote_workspace(&paths, REMOTE_ID).await;
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let app = host.app();
+
+        let off = app
+            .add_workspace_rule(WORKSPACE_ID, "prefer unit tests")
+            .await
+            .expect("an off scope is an answer, not a fault");
+        assert_eq!(off.code, "scope_off");
+        assert_eq!(off.candidate_id, None);
+        assert!(
+            !paths
+                .workspace_intelligence_rules_candidates_dir()
+                .exists(),
+            "an off scope's rule write creates no store"
+        );
+
+        assert_eq!(
+            app.add_workspace_rule(REMOTE_ID, "prefer unit tests")
+                .await
+                .expect_err("a remote workspace is refused")
+                .code(),
+            "remote_workspace_unsupported"
+        );
+        assert!(
+            !paths
+                .workspace_intelligence_rules_candidates_dir()
+                .exists(),
+            "a refused remote workspace writes nothing locally"
+        );
+    }
 
     /// A host over one enabled workspace whose control record names one explicit model.
     ///
@@ -4476,5 +5358,759 @@ mod tests {
             second.merge_id, log[0].merge_id,
             "an existing recorded merge keeps its id"
         );
+    }
+
+    // -------------------------------------------------------------------------------------
+    // Workspace model selection: the one production writer of `SetModelRef`.
+    //
+    // The library a real call reads is the running configuration; these cases state the
+    // library instead, because the point is the write path, the codes and the fences. The
+    // reading half is asserted where the read happens, in `host::compiled::support`.
+    // -------------------------------------------------------------------------------------
+
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    const MODEL_WORKSPACE_ID: &str = "workspace-model-selection";
+
+    /// One host over one enabled scope whose control record binds no model.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    async fn model_fixture() -> (
+        tempfile::TempDir,
+        std::sync::Arc<crate::infrastructure::PathManager>,
+        WorkspaceIntelligenceApp,
+        String,
+    ) {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{
+            enable_workspace, seed_local_workspace, test_path_manager,
+        };
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_local_workspace(&paths, MODEL_WORKSPACE_ID, &temp.path().join("workspace"))
+            .await
+            .expect("seed one local workspace");
+        enable_workspace(&paths, MODEL_WORKSPACE_ID)
+            .await
+            .expect("the scope enables");
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, MODEL_WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1
+            .as_str()
+            .to_owned();
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        (temp, paths, host.app(), scope)
+    }
+
+    /// The one control document this fixture's root holds, as stored bytes.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    fn model_record_bytes(paths: &crate::infrastructure::PathManager) -> Vec<u8> {
+        let mut documents: Vec<std::path::PathBuf> =
+            std::fs::read_dir(paths.workspace_intelligence_control_dir())
+                .expect("the control root exists")
+                .map(|entry| entry.expect("a readable entry").path())
+                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
+                .collect();
+        documents.sort();
+        assert_eq!(documents.len(), 1, "the fixture holds one control record");
+        std::fs::read(&documents[0]).expect("the record reads")
+    }
+
+    /// The one control document this fixture's root holds, decoded.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    fn model_record_document(paths: &crate::infrastructure::PathManager) -> serde_json::Value {
+        serde_json::from_slice(&model_record_bytes(paths)).expect("the record decodes")
+    }
+
+    /// A library holding exactly the given `(id, enabled)` models.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    fn model_library(models: &[(&str, bool)]) -> crate::service::config::types::AIConfig {
+        use crate::service::config::types::{AIConfig, AIModelConfig};
+
+        AIConfig {
+            models: models
+                .iter()
+                .map(|(id, enabled)| AIModelConfig {
+                    id: (*id).to_owned(),
+                    name: format!("{id} display"),
+                    enabled: *enabled,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The tier the rules admission derives for this scope.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    async fn model_tier(
+        paths: &crate::infrastructure::PathManager,
+    ) -> super::super::mode::WorkspaceIntelligenceTier {
+        super::super::scoped_read_io::observe_local_tier(paths, MODEL_WORKSPACE_ID)
+            .await
+            .expect("the tier reads")
+    }
+
+    /// Binds the fixture's one active model through the stated library.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    async fn bind_a(
+        app: &WorkspaceIntelligenceApp,
+        library: &crate::service::config::types::AIConfig,
+    ) -> WorkspaceModelSelectionReport {
+        app.set_workspace_model_with_library(
+            MODEL_WORKSPACE_ID,
+            "workspace-model-a",
+            Some(library),
+        )
+        .await
+        .expect("the bind is answered")
+    }
+
+    /// Blocks a regression where the only way to bind a workspace model stays a mutation no
+    /// product caller names: a resolved id is stored verbatim, once, and the scope becomes
+    /// `intelligent` without the switch, the policy or the decision being touched.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn setting_an_active_model_binds_it_and_makes_the_scope_intelligent() {
+        use super::super::mode::WorkspaceIntelligenceTier;
+
+        let (_temp, paths, app, _scope) = model_fixture().await;
+        let before = model_record_document(&paths);
+        assert_eq!(
+            before.get("model_ref"),
+            None,
+            "the fixture binds no reference"
+        );
+        assert_eq!(
+            model_tier(&paths).await,
+            WorkspaceIntelligenceTier::Baseline,
+            "an enabled scope without a reference is the baseline"
+        );
+        let library = model_library(&[("workspace-model-a", true)]);
+
+        let report = bind_a(&app, &library).await;
+        assert_eq!(report.code, "bound");
+        assert_eq!(report.model_ref.as_deref(), Some("workspace-model-a"));
+        assert_eq!(
+            report.model_name.as_deref(),
+            Some("workspace-model-a display"),
+            "the name comes from the same library read"
+        );
+
+        let after = model_record_document(&paths);
+        assert_eq!(
+            after["model_ref"],
+            serde_json::json!("workspace-model-a"),
+            "the id is stored verbatim"
+        );
+        assert_eq!(
+            after["control_generation"].as_u64(),
+            before["control_generation"].as_u64().map(|value| value + 1),
+            "exactly one write advanced the generation once"
+        );
+        assert_eq!(after["enabled"], before["enabled"], "the switch is untouched");
+        assert_eq!(after["policy"], before["policy"], "the policy is untouched");
+        assert_eq!(
+            after["migration"], before["migration"],
+            "the decision is untouched"
+        );
+        assert_eq!(
+            model_tier(&paths).await,
+            WorkspaceIntelligenceTier::Intelligent,
+            "a bound scope derives the intelligent tier"
+        );
+    }
+
+    /// Blocks a regression where a model that cannot be used right now is stored anyway, and
+    /// where a refused call rewrites the record it was refused for.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn an_unselectable_model_is_refused_and_writes_nothing() {
+        let (_temp, paths, app, _scope) = model_fixture().await;
+        let stored = model_record_bytes(&paths);
+        let disabled = model_library(&[("workspace-model-a", false)]);
+        let deleted = model_library(&[("some-other-model", true)]);
+        let ambiguous = model_library(&[("workspace-model-a", true), ("workspace-model-a", true)]);
+
+        for (model_id, library, code) in [
+            ("workspace-model-a", Some(&disabled), "selection_unresolvable"),
+            ("workspace-model-a", Some(&deleted), "selection_unresolvable"),
+            ("workspace-model-a", Some(&ambiguous), "selection_unresolvable"),
+            ("workspace-model-a", None, "selection_unresolvable"),
+            ("", Some(&disabled), "blank_model_reference"),
+            ("   ", Some(&disabled), "blank_model_reference"),
+        ] {
+            let report = app
+                .set_workspace_model_with_library(MODEL_WORKSPACE_ID, model_id, library)
+                .await
+                .expect("the refusal is an answer, not an error");
+            assert_eq!(report.code, code, "{model_id:?}");
+            assert_eq!(report.model_ref, None);
+            assert_eq!(
+                model_record_bytes(&paths),
+                stored,
+                "a refused selection never writes, {model_id:?}"
+            );
+        }
+    }
+
+    /// Blocks a regression where changing the model of an already bound scope needs a second
+    /// step, a comparison or a confirmation: the new id simply replaces the old one.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn rebinding_overwrites_the_previous_reference_directly() {
+        let (_temp, paths, app, _scope) = model_fixture().await;
+        let library = model_library(&[("workspace-model-a", true), ("workspace-model-b", true)]);
+        bind_a(&app, &library).await;
+        let first_generation = model_record_document(&paths)["control_generation"]
+            .as_u64()
+            .expect("the record carries a generation");
+
+        let report = app
+            .set_workspace_model_with_library(
+                MODEL_WORKSPACE_ID,
+                "workspace-model-b",
+                Some(&library),
+            )
+            .await
+            .expect("the second bind is answered");
+
+        assert_eq!(report.code, "bound");
+        assert_eq!(report.model_ref.as_deref(), Some("workspace-model-b"));
+        let document = model_record_document(&paths);
+        assert_eq!(
+            document["model_ref"],
+            serde_json::json!("workspace-model-b"),
+            "the old reference is gone"
+        );
+        assert_eq!(
+            document["control_generation"].as_u64(),
+            Some(first_generation + 1),
+            "one write per bind"
+        );
+    }
+
+    /// Blocks a regression where clearing a model also clears the switch, the policy or the
+    /// decision, and where clearing an unbound scope writes a record.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn clearing_removes_only_the_reference() {
+        let (_temp, paths, app, _scope) = model_fixture().await;
+        let library = model_library(&[("workspace-model-a", true)]);
+        bind_a(&app, &library).await;
+        let bound = model_record_document(&paths);
+
+        let report = app
+            .clear_workspace_model(MODEL_WORKSPACE_ID)
+            .await
+            .expect("the clear is answered");
+
+        assert_eq!(report.code, "cleared");
+        assert_eq!(report.model_ref, None);
+        let cleared = model_record_document(&paths);
+        assert_eq!(
+            cleared.get("model_ref"),
+            None,
+            "the reference is removed, not blanked"
+        );
+        assert_eq!(cleared["enabled"], bound["enabled"]);
+        assert_eq!(cleared["policy"], bound["policy"]);
+        assert_eq!(cleared["migration"], bound["migration"]);
+        assert_eq!(
+            cleared["control_generation"].as_u64(),
+            bound["control_generation"].as_u64().map(|value| value + 1)
+        );
+
+        // Nothing is bound any more, so a second clear is an answer, not a write.
+        let stored = model_record_bytes(&paths);
+        let again = app
+            .clear_workspace_model(MODEL_WORKSPACE_ID)
+            .await
+            .expect("the second clear is answered");
+        assert_eq!(again.code, "nothing_selected");
+        assert_eq!(
+            model_record_bytes(&paths),
+            stored,
+            "clearing an unbound scope writes nothing"
+        );
+    }
+
+    /// Blocks a regression where the write path compares against a generation it guessed
+    /// instead of the one it read: the control owner refuses a stale expectation with the code
+    /// the facade reports, and the stored document is untouched.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_stale_generation_is_a_conflict_and_never_overwrites() {
+        use openbitfun_services_core::workspace_intelligence_store::ControlGenerationExpectation;
+
+        use super::super::control::{ControlError, ControlMutation, ModelRefUpdate};
+        use super::super::host::mutation_error_code;
+
+        let (_temp, paths, app, _scope) = model_fixture().await;
+        let library = model_library(&[("workspace-model-a", true)]);
+        bind_a(&app, &library).await;
+        let stored = model_record_bytes(&paths);
+        let generation = model_record_document(&paths)["control_generation"]
+            .as_u64()
+            .expect("the record carries a generation");
+        let (control, scope) = super::super::scoped_read_io::resolve_scope_handle(
+            &paths,
+            MODEL_WORKSPACE_ID,
+        )
+        .await
+        .expect("the scope resolves");
+
+        let error = control
+            .apply(
+                &scope,
+                ControlGenerationExpectation::Exactly(generation - 1),
+                ControlMutation::SetModelRef(ModelRefUpdate::Set("workspace-model-b".to_owned())),
+            )
+            .await
+            .expect_err("a stale expectation is refused");
+        assert!(matches!(error, ControlError::StaleGeneration { .. }));
+        assert_eq!(
+            mutation_error_code(&error),
+            "control_generation_conflict",
+            "the facade reports this refusal by this code"
+        );
+        assert_eq!(
+            model_record_bytes(&paths),
+            stored,
+            "a conflict never overwrites"
+        );
+
+        // The same owner answers a fresh expectation, so the refusal above is about the
+        // generation and not about the mutation.
+        let applied = control
+            .apply(
+                &scope,
+                ControlGenerationExpectation::Exactly(generation),
+                ControlMutation::SetModelRef(ModelRefUpdate::Set("workspace-model-b".to_owned())),
+            )
+            .await
+            .expect("a fresh expectation applies");
+        assert!(matches!(
+            applied,
+            super::super::control::ControlMutationOutcome::Applied(_)
+        ));
+    }
+
+    /// Blocks a regression where a bound reference that stopped resolving is "repaired" by
+    /// rewriting it: the tier stays intelligent and degraded with the same id, the record is
+    /// untouched, and the rules entry answers the existing unresolvable code.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn degradation_never_rewrites_the_record() {
+        let (_temp, paths, app, _scope) = model_fixture().await;
+        let library = model_library(&[("workspace-model-a", true)]);
+        bind_a(&app, &library).await;
+        let stored = model_record_bytes(&paths);
+
+        // This fixture runs without a configuration service, so the status projection resolves
+        // the bound id against an unreadable library: exactly the degraded shape a model that
+        // was disabled produces, and the id stays verbatim.
+        let degraded = app
+            .scope_status(MODEL_WORKSPACE_ID)
+            .await
+            .expect("the row reads");
+        assert_eq!(degraded.tier, "intelligent");
+        assert!(degraded.degraded, "an unresolvable reference degrades the row");
+        assert_eq!(degraded.availability, "model_ref_unresolved");
+        let model = degraded.model.expect("the row still names what it binds");
+        assert_eq!(model.model_id, "workspace-model-a");
+        assert_eq!(model.model_name, None, "no name is invented for it");
+        assert_eq!(
+            model_record_bytes(&paths),
+            stored,
+            "a degraded scope is never rewritten"
+        );
+
+        // The rules entry answers the existing unresolvable code and records nothing.
+        let refused = app
+            .scan_rules(MODEL_WORKSPACE_ID)
+            .await
+            .expect("the pass answers instead of failing");
+        assert_eq!(refused.code, "model_unresolvable");
+        assert_eq!(refused.candidates, 0, "nothing is recorded for it");
+        assert!(
+            !paths.workspace_intelligence_rules_candidates_dir().exists(),
+            "no candidate document is created"
+        );
+        assert_eq!(
+            model_record_bytes(&paths),
+            stored,
+            "the refused pass leaves the record alone"
+        );
+    }
+
+    /// Blocks a regression where the rules admission still refuses a scope whose model was
+    /// bound through the product: the same gate the scan and the merge run must pass.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_bound_scope_passes_the_rules_admission() {
+        let (_temp, _paths, app, _scope) = model_fixture().await;
+
+        let before = app
+            .merge_pending_rules(MODEL_WORKSPACE_ID)
+            .await
+            .expect_err("an unbound scope has nothing to learn from");
+        assert_eq!(before.code(), "scope_not_intelligent");
+
+        let library = model_library(&[("workspace-model-a", true)]);
+        bind_a(&app, &library).await;
+
+        let after = app
+            .merge_pending_rules(MODEL_WORKSPACE_ID)
+            .await
+            .expect("the admission now admits the scope");
+        assert_eq!(
+            after.code, "no_pending_candidates",
+            "the call reached the merge, which found nothing pending"
+        );
+    }
+
+    /// Blocks a regression where a record written before the reference field existed cannot be
+    /// bound: the legacy document stays readable, derives the baseline, and a bind adds the
+    /// reference without rewriting the field set it already carried.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_legacy_record_without_a_reference_reads_baseline_and_takes_a_bind() {
+        use super::super::mode::WorkspaceIntelligenceTier;
+
+        let (_temp, paths, app, _scope) = model_fixture().await;
+        // Overwrite the record the fixture enabled with the legacy shape: no schema version,
+        // no generation, no reference, and one key this build does not model.
+        let mut documents: Vec<std::path::PathBuf> =
+            std::fs::read_dir(paths.workspace_intelligence_control_dir())
+                .expect("the control root exists")
+                .map(|entry| entry.expect("a readable entry").path())
+                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
+                .collect();
+        documents.sort();
+        let legacy = serde_json::json!({
+            "enabled": true,
+            "policy": { "domains": { "memory": { "enabled": true } } },
+            "unknown_root": { "nested": [1, null] },
+        });
+        std::fs::write(&documents[0], serde_json::to_vec(&legacy).unwrap())
+            .expect("the legacy record is written");
+        assert_eq!(
+            model_tier(&paths).await,
+            WorkspaceIntelligenceTier::Baseline,
+            "a legacy record without a reference derives the baseline"
+        );
+
+        let library = model_library(&[("workspace-model-a", true)]);
+        let report = bind_a(&app, &library).await;
+        assert_eq!(report.code, "bound");
+
+        let after = model_record_document(&paths);
+        assert_eq!(after["model_ref"], serde_json::json!("workspace-model-a"));
+        assert_eq!(
+            after["control_generation"].as_u64(),
+            Some(1),
+            "a legacy record is not upgraded, it advances from its own generation"
+        );
+        assert_eq!(after["policy"], legacy["policy"], "the policy survives");
+        assert_eq!(
+            after["unknown_root"], legacy["unknown_root"],
+            "an unmodelled key survives"
+        );
+        assert_eq!(
+            after.get("schema_version"),
+            None,
+            "a legacy record keeps carrying no schema version"
+        );
+        assert_eq!(
+            model_tier(&paths).await,
+            WorkspaceIntelligenceTier::Intelligent
+        );
+    }
+
+    /// Blocks a regression where the status projection invents a model row: nothing is
+    /// reported for `off` or `baseline`, and an `intelligent` scope reports the id it binds.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn the_status_projection_reports_a_model_only_while_one_is_in_force() {
+        use super::super::host_fixture::disable_workspace;
+
+        let (_temp, _paths, app, _scope) = model_fixture().await;
+        let baseline = app
+            .scope_status(MODEL_WORKSPACE_ID)
+            .await
+            .expect("the row reads");
+        assert_eq!(baseline.tier, "baseline");
+        assert_eq!(baseline.model, None, "a baseline scope binds no model");
+        let baseline_wire =
+            serde_json::to_value(&baseline).expect("the baseline row serializes");
+        assert!(
+            baseline_wire.get("model").is_none(),
+            "a baseline row carries no model key at all, not a null one: {baseline_wire}"
+        );
+
+        let library = model_library(&[("workspace-model-a", true)]);
+        bind_a(&app, &library).await;
+        let intelligent = app
+            .scope_status(MODEL_WORKSPACE_ID)
+            .await
+            .expect("the row reads");
+        assert_eq!(intelligent.tier, "intelligent");
+        let model = intelligent
+            .model
+            .clone()
+            .expect("the row names the model it binds");
+        assert_eq!(model.model_id, "workspace-model-a");
+        assert_eq!(
+            model.model_name, None,
+            "no library is reachable in this fixture, so no name is invented"
+        );
+        let wire = serde_json::to_string(&model).expect("the view serializes");
+        assert_eq!(
+            wire, r#"{"modelId":"workspace-model-a","modelName":null}"#,
+            "the wire shape is camelCase and carries id and name only"
+        );
+        // A row that does bind a model carries the key, with the id it consumed.
+        let intelligent_wire =
+            serde_json::to_value(&intelligent).expect("the intelligent row serializes");
+        assert_eq!(
+            intelligent_wire["model"]["modelId"],
+            serde_json::json!("workspace-model-a"),
+            "an intelligent row names the bound model: {intelligent_wire}"
+        );
+        assert_eq!(
+            intelligent_wire["model"]["modelName"],
+            serde_json::Value::Null,
+            "the name is null when the library cannot be read, never a guess: {intelligent_wire}"
+        );
+
+        // Switching the scope off keeps the reference stored; only the tier stops consuming it.
+        disable_workspace(&_paths, MODEL_WORKSPACE_ID, Some("workspace-model-a"))
+            .await
+            .expect("the scope is switched off");
+        let off = app
+            .scope_status(MODEL_WORKSPACE_ID)
+            .await
+            .expect("the row reads");
+        assert_eq!(off.tier, "off");
+        assert_eq!(off.model, None, "an off scope reports no model");
+        let off_wire = serde_json::to_value(&off).expect("the off row serializes");
+        assert!(
+            off_wire.get("model").is_none(),
+            "an off row carries no model key either, even though the reference stays stored: \
+             {off_wire}"
+        );
+    }
+
+    /// Blocks a regression where the enable *fixture* starts writing a model reference.
+    ///
+    /// The scope here is the fixture's own enabled record (`host_fixture::enable_workspace`), not
+    /// the production confirmation: this test proves the record this fixture hands the model tests
+    /// carries no selection, so a later fixture change cannot make them pass for the wrong reason.
+    /// The production guarantee is pinned where it is decided - the control patch's field list and
+    /// `a_confirmed_enable_stores_no_model_reference` in
+    /// `host::tests::initial_enable_confirmation`, which drives the real confirm entry point.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn the_enable_fixture_stores_no_model_reference() {
+        use super::super::mode::WorkspaceIntelligenceTier;
+
+        let (_temp, paths, _app, _scope) = model_fixture().await;
+
+        let document = model_record_document(&paths);
+        assert_eq!(
+            document.get("model_ref"),
+            None,
+            "the fixture's enabled record stores no reference"
+        );
+        assert_eq!(document["enabled"], serde_json::json!(true));
+        assert_eq!(
+            model_tier(&paths).await,
+            WorkspaceIntelligenceTier::Baseline,
+            "the enabled scope stays on the baseline until a human binds a model"
+        );
+    }
+
+    /// Blocks a regression where the picker's list stops being the library verbatim: a filtered,
+    /// renamed or differently shaped row would let a surface offer a model the bind then refuses,
+    /// or hide one that is in fact configured.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[test]
+    fn the_model_picker_lists_the_library_verbatim() {
+        let library = model_library(&[("model-a", true), ("model-b", false)]);
+        let options = workspace_model_options(Some(&library)).expect("a readable library lists");
+        assert_eq!(options.len(), 2, "one row per stored model, in its own order");
+        assert_eq!(options[0].model_id, "model-a");
+        assert_eq!(options[0].display_name, "model-a display");
+        assert!(options[0].enabled);
+        assert_eq!(options[1].model_id, "model-b");
+        assert!(
+            !options[1].enabled,
+            "a disabled model is listed and marked off, not hidden"
+        );
+        assert_eq!(
+            serde_json::to_string(&options[0]).expect("the row serializes"),
+            r#"{"modelId":"model-a","displayName":"model-a display","enabled":true}"#,
+            "the wire shape is camelCase and carries no key, endpoint or provider field"
+        );
+
+        // A blank name stays blank: the id is never substituted for it.
+        let mut unnamed = model_library(&[("model-c", true)]);
+        unnamed.models[0].name = String::new();
+        let blank = workspace_model_options(Some(&unnamed)).expect("a readable library lists");
+        assert_eq!(blank[0].display_name, "");
+
+        // Two stored entries with one id are two rows: only the bind refuses the ambiguity.
+        let ambiguous = model_library(&[("model-a", true), ("model-a", true)]);
+        assert_eq!(
+            workspace_model_options(Some(&ambiguous))
+                .expect("a readable library lists")
+                .len(),
+            2
+        );
+
+        // An empty library is an empty list, and that is not a failure.
+        assert!(workspace_model_options(Some(&model_library(&[])))
+            .expect("a readable library lists")
+            .is_empty());
+    }
+
+    /// Blocks a regression where an unreadable model library is answered as "no models
+    /// configured", which would empty a picker while a model is in fact stored.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn an_unreadable_model_library_is_a_failure_not_an_empty_list() {
+        let error = workspace_model_options(None).expect_err("an unreadable library is refused");
+        assert_eq!(error.code(), MODEL_LIBRARY_UNAVAILABLE_CODE);
+        assert_eq!(error.code(), "model_library_unavailable");
+
+        // The real entry takes the same path: this test process holds no configuration service,
+        // so the library read fails and the answer is that failure, not `[]`.
+        let (_temp, _paths, app, _scope) = model_fixture().await;
+        let unreachable = app
+            .list_workspace_models(MODEL_WORKSPACE_ID)
+            .await
+            .expect_err("no library is reachable in this test process");
+        assert_eq!(unreachable.code(), "model_library_unavailable");
+    }
+
+    /// Blocks a regression where the picker's list is gated on the tier (a `baseline` scope could
+    /// never be given a model) or where it reads the library for a workspace this host does not
+    /// govern.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn a_baseline_scope_admits_the_listing_and_an_unknown_one_is_refused() {
+        use super::super::mode::WorkspaceIntelligenceTier;
+
+        let (_temp, paths, app, _scope) = model_fixture().await;
+        assert_eq!(
+            model_tier(&paths).await,
+            WorkspaceIntelligenceTier::Baseline,
+            "the fixture binds no reference"
+        );
+        // The listing is deliberately not gated on the tier: it passes the admission and reaches
+        // the library, where it fails in this fixture, not at the admission with
+        // `scope_not_intelligent`.
+        let reached = app
+            .list_workspace_models(MODEL_WORKSPACE_ID)
+            .await
+            .expect_err("no library is reachable in this test process");
+        assert_eq!(reached.code(), "model_library_unavailable");
+
+        // The admission still comes first for a workspace this host does not govern.
+        let unknown = app
+            .list_workspace_models("workspace-not-here")
+            .await
+            .expect_err("an unknown workspace is refused");
+        assert_eq!(unknown.code(), "workspace_not_found");
     }
 }

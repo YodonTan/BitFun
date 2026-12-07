@@ -89,6 +89,33 @@ describe('workspace intelligence command boundary', () => {
     expect(invoke).toHaveBeenLastCalledWith('rescan_rules', { request: { workspaceId: 'workspace-a' } });
   });
 
+  // The governance model is one workspace-scoped choice: the listing asks which models the
+  // host offers, the bind names exactly one model id, and the clear names no model at all.
+  it('lists the selectable models, binds one model and clears the bound one', async () => {
+    await workspaceIntelligenceAPI.listWorkspaceIntelligenceModels('workspace-a');
+    expect(invoke).toHaveBeenLastCalledWith('list_workspace_intelligence_models', {
+      request: { workspaceId: 'workspace-a' },
+    });
+    await workspaceIntelligenceAPI.setWorkspaceIntelligenceModel('workspace-a', 'model-1');
+    expect(invoke).toHaveBeenLastCalledWith('set_workspace_intelligence_model', {
+      request: { workspaceId: 'workspace-a', modelId: 'model-1' },
+    });
+    await workspaceIntelligenceAPI.clearWorkspaceIntelligenceModel('workspace-a');
+    expect(invoke).toHaveBeenLastCalledWith('clear_workspace_intelligence_model', {
+      request: { workspaceId: 'workspace-a' },
+    });
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
+  // A rule a human writes is one command with the text as typed: the host approves it on write,
+  // so there is no candidate id and no decision to send.
+  it('adds one rule a human typed as a workspace-scoped request', async () => {
+    await workspaceIntelligenceAPI.addWorkspaceIntelligenceRule('workspace-a', 'Always run the narrow suite.');
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('add_workspace_intelligence_rule', {
+      request: { workspaceId: 'workspace-a', text: 'Always run the narrow suite.' },
+    });
+  });
+
   it('lists one workspace candidates as a workspace-scoped request', async () => {
     await workspaceIntelligenceAPI.listRuleCandidates('workspace-a');
     expect(invoke).toHaveBeenCalledExactlyOnceWith('list_rule_candidates', {

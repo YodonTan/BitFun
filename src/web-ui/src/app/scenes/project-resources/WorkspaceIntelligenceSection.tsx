@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, Card, Icon, Spinner, StatusPill, captureConfirmationAnchor } from '@openbitfun/ui';
+import { Button, Card, Icon, Select, Spinner, StatusPill } from '@openbitfun/ui';
+import { captureConfirmationAnchor } from '@openbitfun/ui';
 import { confirmDialog } from '@/infrastructure/confirm-dialog';
 import { useI18n } from '@/infrastructure/i18n';
 import { isLocalSurface, type SurfaceScope } from '@/infrastructure/peer-device/deviceSurface';
 import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntelligenceRefusalKind,
+  type WorkspaceIntelligenceModelOptions,
+  type WorkspaceIntelligenceModelSelectionReport,
   type WorkspaceIntelligenceProfileDeclaration,
   type WorkspaceIntelligenceRefusalKind,
   type WorkspaceIntelligenceScopeStatus } from '@/infrastructure/api/service-api/WorkspaceIntelligenceAPI';
-import type { WorkspaceInfo } from '@/shared/types';
+import { isRemoteWorkspace, type WorkspaceInfo } from '@/shared/types';
 import { ProjectResourceSectionHeader } from './ProjectResourceSectionHeader';
 import { WorkspaceIntelligenceEntries } from './WorkspaceIntelligenceEntries';
 import { WorkspaceIntelligenceRules } from './WorkspaceIntelligenceRules';
@@ -76,6 +79,17 @@ type Snapshot =
 
 /** The one-line feedback an OFF attempt leaves beside the state card. */
 type Notice = 'disabled' | 'changed' | 'hostStopping' | 'stillStopping';
+
+/**
+ * The refusal a model action left, as the row renders it: the stable code a surface branches
+ * on, the same code with its detail for the disclosure, and the transport's own text when the
+ * rejection carried one. None of the three is ever inlined into localized copy.
+ */
+interface ModelFailure {
+  code: string;
+  reason: string;
+  message: string | null;
+}
 
 const NOTICE_KEYS: Record<Notice, string> = {
   disabled: 'intelligence.disable.notice.disabled',
@@ -166,6 +180,22 @@ const APPROVAL_KEYS: Record<string, string> = {
 const PROFILE_SUPPORTED = 'supported';
 
 /**
+ * The answer codes a bind or a clear may carry, one sentence each.
+ *
+ * Every one is an answer, not an error: a model this host cannot use, a clear that had nothing
+ * to clear and a workspace that is not enabled all carry their own code, so they read as lines
+ * about the selection instead of as a fault of the card. A code outside this table keeps its raw
+ * text inside one generic sentence.
+ */
+const MODEL_ANSWER_KEYS: Record<string, string> = {
+  bound: 'intelligence.model.code.bound',
+  cleared: 'intelligence.model.code.cleared',
+  nothing_selected: 'intelligence.model.code.nothing_selected',
+  selection_unresolvable: 'intelligence.model.code.selection_unresolvable',
+  blank_model_reference: 'intelligence.model.code.blank_model_reference',
+};
+
+/**
  * Whether this build delivers the AI governance capability an `intelligent` tier promises.
  *
  * The availability column never says this: the facade deliberately keeps `ai_not_delivered`
@@ -205,21 +235,40 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [disabling, setDisabling] = useState(false);
+  // The governance model row: the models the host offers, the last answer a bind or a clear
+  // gave, the inline failure of a refused one, and the two in-flight flags.
+  const [models, setModels] = useState<WorkspaceIntelligenceModelOptions | null>(null);
+  const [modelsFailure, setModelsFailure] = useState<string | null>(null);
+  const [modelAnswer, setModelAnswer] = useState<string | null>(null);
+  const [modelFailure, setModelFailure] = useState<ModelFailure | null>(null);
+  const [binding, setBinding] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  // Bumped whenever the model truth can have moved (a settled bind or clear, and every scope
+  // status re-read), so the one list read this card performs follows it instead of being cached
+  // for the life of the card.
+  const [modelListRevision, setModelListRevision] = useState(0);
   const workspaceId = workspace.id;
   const generation = useRef(0);
   const pending = useRef(false);
+  const modelPending = useRef(false);
   const mounted = useRef(true);
   const quietRead = useRef(false);
   const awaitingOff = useRef(false);
   const latest = useRef({ isActive, scope, workspaceId });
   latest.current = { isActive, scope, workspaceId };
   const local = isLocalSurface(scope.surfaceId);
+  const remote = isRemoteWorkspace(workspace);
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   // The OFF feedback describes one workspace's switch, so browsing another project starts
-  // this card without the previous project's line.
-  useEffect(() => { setNotice(null); }, [workspaceId]);
+  // this card without the previous project's line. The model row is one workspace's own
+  // selection, so its last answer and its refused line start over with it.
+  useEffect(() => {
+    setNotice(null);
+    setModelAnswer(null);
+    setModelFailure(null);
+  }, [workspaceId]);
 
   const stillCurrent = () => mounted.current && latest.current.isActive
     && latest.current.scope.isCurrent() && latest.current.workspaceId === workspaceId;
@@ -253,6 +302,11 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
         if (!current()) return;
         setSnapshot({ status: 'ready', hostState: status.hostState, scopeStatus,
           profiles: status.profiles ?? [] });
+        // A scope row this read just answered is also the moment the governance-model truth can
+        // have moved (another window bound a model, a model was disabled in Settings), so the
+        // model list is read again. It is a revision counter rather than a list here, so this
+        // read cannot trigger another status read and the pair cannot loop.
+        setModelListRevision(value => value + 1);
         if (awaitingOff.current) {
           // The OFF this card sent must read back as off. A tier that is not off means
           // the host is still releasing the scope, which is reported once here instead
@@ -285,6 +339,37 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
     })();
     return () => { generation.current = order + 1; };
   }, [isActive, scope, workspaceId, revision, reloadToken]);
+
+  // The governance model row reads the models this host offers for one workspace, and only
+  // where it can render a choice at all: a local surface, a workspace this host governs (not a
+  // remote one) and a scope that is not off. A Peer surface, a remote workspace and a card with
+  // no scope row read nothing, so no host is asked to refuse.
+  //
+  // The read follows `modelListRevision`, which moves after every settled bind or clear and
+  // after every scope status re-read, so the library a selector shows is never older than the
+  // last thing this card learned. The list is kept across a refetch on purpose: the options a
+  // host offered a moment ago are still the options it offered, and blanking them would make
+  // the selector disappear and come back. The remaining limitation is that a model added,
+  // removed or disabled in Settings is only visible once this panel re-reads — nothing here
+  // polls or stays subscribed.
+  const offersModelRow = snapshot.status === 'ready' && local && !remote
+    && snapshot.scopeStatus.tier !== 'off';
+  useEffect(() => {
+    if (!offersModelRow) { setModels(null); setModelsFailure(null); return; }
+    let cancelled = false;
+    setModelsFailure(null);
+    void (async () => {
+      try {
+        const listed = await workspaceIntelligenceAPI.listWorkspaceIntelligenceModels(workspaceId);
+        if (!cancelled) setModels(listed);
+      } catch (error) {
+        // The row keeps its own line with the stable code instead of blanking the card: the
+        // scope row this read failed beside is still what the host answered.
+        if (!cancelled) setModelsFailure(workspaceIntelligenceFailure(error).code);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [offersModelRow, workspaceId, modelListRevision]);
 
   if (snapshot.status === 'hidden') return null;
   const ready = snapshot.status === 'ready' ? snapshot : undefined;
@@ -343,6 +428,110 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
       setSnapshot({ status: 'failed', kind: workspaceIntelligenceRefusalKind(failure), reason, message: failure.message });
     } finally {
       pending.current = false;
+    }
+  };
+
+  // The governance model row: the selection the host holds, the models it offers, and the two
+  // actions this card may send. Every control is local-only and readable-control-only, because
+  // the bind writes into the scope's own control record. A remote workspace is not governed
+  // here at all, so its row degrades to one line instead of a round trip whose only answer
+  // would be a refusal.
+  //
+  // `model` is optional *and* nullable in the projection, and both mean "no model": a host
+  // that does not skip the field sends an explicit null for a row it never bound, so this
+  // normalizes the two instead of testing one of them.
+  const selection = row?.model ?? null;
+  const modelName = selection ? selection.modelName ?? selection.modelId : null;
+  // A remote workspace is refused by every one of these commands, so the row says so instead of
+  // sending a call that can only come back refused. The surface fence and the workspace fence
+  // are two facts: a local desktop UI can still be showing a workspace that lives elsewhere.
+  const showsModelRow = row !== undefined && local && !remote && row.tier !== 'off';
+  const modelReadable = showsModelRow && row.controlFault === null;
+  // A remote workspace keeps the line that says why this card will not touch its governance
+  // model, in the same place the row would be, but sends nothing to find out.
+  const showsModelRemoteRefusal = row !== undefined && local && remote && row.tier !== 'off';
+  const modelBusy = binding || clearing;
+  const modelOptionsListed = models?.models ?? [];
+  const modelSelectOptions = modelOptionsListed.map(option => ({
+    value: option.modelId,
+    // An unavailable model stays listed and unselectable, so a user sees it exists instead of
+    // wondering why the model they expect is missing.
+    label: option.enabled
+      ? option.displayName || option.modelId
+      : t('intelligence.model.unavailableSuffix', { model: option.displayName || option.modelId }),
+    disabled: !option.enabled,
+  }));
+  const applyModelAnswer = (report: WorkspaceIntelligenceModelSelectionReport) => {
+    // The answer carries the scope the host read after the write, so the row renders that and
+    // never the selection this card sent. Nothing is assumed about what the host stored.
+    setSnapshot(current => current.status === 'ready'
+      ? { ...current, scopeStatus: report.scope }
+      : current);
+    setModelAnswer(report.code);
+    // A write is the other moment the library can have moved (a model it just bound may have
+    // been disabled meanwhile), so the list follows the answer instead of staying as it was.
+    setModelListRevision(value => value + 1);
+  };
+  const modelFailed = (error: unknown) => {
+    const failure = workspaceIntelligenceFailure(error);
+    setModelFailure({
+      code: failure.code,
+      reason: failure.detail ? `${failure.code}: ${failure.detail}` : failure.code,
+      message: failure.message,
+    });
+  };
+
+  // One model, chosen by the user: nothing binds a model on its own and this action never
+  // picks one. Changing the binding needs no confirmation, so there is none here.
+  const chooseModel = async (modelId: string) => {
+    if (modelPending.current || !stillCurrent() || !local || remote || !modelId) return;
+    if (row === undefined || row.tier === 'off' || row.controlFault !== null) return;
+    modelPending.current = true;
+    setBinding(true);
+    setModelAnswer(null);
+    setModelFailure(null);
+    try {
+      const report = await workspaceIntelligenceAPI
+        .setWorkspaceIntelligenceModel(workspaceId, modelId);
+      if (!mounted.current) return;
+      applyModelAnswer(report);
+    } catch (error) {
+      if (mounted.current) modelFailed(error);
+    } finally {
+      modelPending.current = false;
+      if (mounted.current) setBinding(false);
+    }
+  };
+
+  // Clearing is the one action here that removes a governance decision, so it confirms first
+  // and names what stops: the rules this workspace would learn are not learned or injected
+  // until a model is selected again, and the approved rules it already stores are kept.
+  const clearModel = async (trigger?: HTMLElement) => {
+    if (modelPending.current || !stillCurrent() || !local || remote) return;
+    if (row === undefined || row.tier === 'off' || row.controlFault !== null) return;
+    if (selection === null) return;
+    modelPending.current = true;
+    try {
+      const confirmed = await confirmDialog({
+        anchor: captureConfirmationAnchor(trigger),
+        title: t('intelligence.model.clearTitle'),
+        message: t('intelligence.model.clearMessage', { model: modelName ?? selection.modelId }),
+        type: 'warning',
+        confirmDanger: true,
+        confirmText: t('intelligence.model.clearConfirm'),
+      });
+      if (!confirmed || !stillCurrent()) return;
+      setClearing(true);
+      setModelAnswer(null);
+      setModelFailure(null);
+      const report = await workspaceIntelligenceAPI.clearWorkspaceIntelligenceModel(workspaceId);
+      if (!mounted.current) return;
+      applyModelAnswer(report);
+    } catch (error) {
+      if (mounted.current) modelFailed(error);
+    } finally {
+      modelPending.current = false;
+      if (mounted.current) setClearing(false);
     }
   };
 
@@ -487,6 +676,87 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
       {policyNotInEffect && <p className="project-intelligence__status" data-intelligence-part="policyNotInEffect">
         {t('intelligence.policy.notInEffect')}
       </p>}
+      {/* One workspace's governance model: what the host holds, the models it offers, and the
+          two actions that change it. Nothing here selects a model on the user's behalf, and a
+          reference that stopped resolving is displayed unchanged. */}
+      {showsModelRemoteRefusal && <p className="project-intelligence__status"
+        data-intelligence-part="modelRemoteUnsupported">
+        {t('intelligence.model.remoteUnsupported')}
+      </p>}
+      {showsModelRow && <div className="project-intelligence__model"
+        data-intelligence-part="modelRow"
+        data-model-bound={selection === null ? 'false' : 'true'}
+        data-model-degraded={selection !== null && row.degraded ? 'true' : 'false'}>
+        <p className="project-intelligence__status">
+          <span data-intelligence-part="modelLabel">{t('intelligence.model.label')}</span>
+          {selection === null
+            ? <span data-intelligence-part="modelValue">{row.tier === 'baseline'
+              ? t('intelligence.model.noneSelected')
+              : t('intelligence.model.notReported')}</span>
+            : <span data-intelligence-part="modelValue" data-model-id={selection.modelId}>
+              {selection.modelName ?? selection.modelId}
+            </span>}
+          {selection !== null && <StatusPill tone={row.degraded ? 'warning' : 'info'}
+            data-intelligence-part="modelBound">{t('intelligence.model.bound')}</StatusPill>}
+        </p>
+        {selection !== null && row.degraded && <p className="project-intelligence__status"
+          data-intelligence-part="modelDegraded">
+          {t('intelligence.model.degraded')}
+        </p>}
+        {modelReadable && modelOptionsListed.length > 0
+          && <span className="project-intelligence__status" data-intelligence-part="modelSelect">
+            <Select size="sm" width="content" disabled={modelBusy}
+              aria-label={t('intelligence.model.selectLabel')}
+              placeholder={t('intelligence.model.placeholder')}
+              value={selection?.modelId ?? ''}
+              options={modelSelectOptions}
+              onValueChange={value => void chooseModel(String(value))} />
+          </span>}
+        {modelReadable && models !== null && modelOptionsListed.length === 0
+          && <p className="project-intelligence__status" data-intelligence-part="modelNoOptions">
+            {t('intelligence.model.noOptions')}
+          </p>}
+        {modelsFailure !== null && <p className="project-intelligence__status"
+          data-intelligence-part="modelOptionsFailure">
+          {t('intelligence.model.optionsFailed', { reason: modelsFailure })}
+        </p>}
+        {modelReadable && selection !== null
+          && <Button className="project-intelligence__entry-delete"
+            variant="text" size="sm" tone="danger" disabled={modelBusy} loading={clearing}
+            data-intelligence-part="modelClear"
+            aria-label={t('intelligence.model.clearAria', { model: modelName ?? selection.modelId })}
+            onClick={event => void clearModel(event.currentTarget)}>
+            {t('intelligence.model.clear')}
+          </Button>}
+        {modelAnswer !== null && <p className="project-intelligence__status" role="status"
+          data-intelligence-part="modelNotice" data-model-code={modelAnswer}>
+          {MODEL_ANSWER_KEYS[modelAnswer]
+            ? t(MODEL_ANSWER_KEYS[modelAnswer])
+            : t('intelligence.model.code.other', { code: modelAnswer })}
+        </p>}
+        {modelFailure !== null && <div className="project-intelligence__entry-failure" role="alert"
+          data-intelligence-part="modelFailure">
+          <span data-intelligence-part="modelFailureReason">{MODEL_ANSWER_KEYS[modelFailure.code]
+            ? t(MODEL_ANSWER_KEYS[modelFailure.code])
+            : t('intelligence.model.failed', { reason: modelFailure.code })}</span>
+          <details className="project-intelligence__details"
+            data-intelligence-part="modelFailureDetails">
+            <summary>{t('intelligence.technicalDetails')}</summary>
+            <dl className="project-intelligence__facts">
+              <div>
+                <dt>{t('intelligence.model.failureCode')}</dt>
+                <dd><code data-intelligence-part="modelFailureCode">
+                  {modelFailure.reason}
+                </code></dd>
+              </div>
+              {modelFailure.message && <div>
+                <dt>{t('intelligence.refusalMessage')}</dt>
+                <dd><code>{modelFailure.message}</code></dd>
+              </div>}
+            </dl>
+          </details>
+        </div>}
+      </div>}
       {(baselineNote || aiNotDelivered || blocked || disableBlocked || notice !== null || partitionNotice || row.bindingReviewRequired || row.migration)
         && <div className="project-intelligence__statuses">
         {baselineNote && <p className="project-intelligence__status" data-intelligence-part="baselineNote">
@@ -535,7 +805,8 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
         </dl>
       </details>
       <WorkspaceIntelligenceEntries workspaceId={workspaceId} scope={scope} isActive={isActive} />
-      <WorkspaceIntelligenceRules workspaceId={workspaceId} scope={scope} isActive={isActive} />
+      <WorkspaceIntelligenceRules workspaceId={workspaceId} scope={scope} isActive={isActive}
+        tier={row.tier} degraded={row.degraded} remote={remote} />
     </Card>}
   </section>;
 }

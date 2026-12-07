@@ -755,6 +755,10 @@ mod compiled {
         control_directory_has_entries, read_persisted_host_id, read_persisted_host_id_state,
         PersistedHostId,
     };
+    // The workspace model selection entry's two facts: the one library read and the one table
+    // that turns a control failure into a stable code. Re-exported again below, at the host
+    // module level, because that is where the facade reaches this host.
+    pub(crate) use self::support::{load_model_library, mutation_error_code};
     pub(crate) use self::tenure::WorkspaceCatalogSource;
     #[cfg(test)]
     pub(crate) use self::test_hooks::HostPause;
@@ -1121,6 +1125,12 @@ pub(crate) use compiled::control_directory_has_entries;
 /// only, so a caller can render or log it without any path, scope or payload.
 #[cfg(feature = "workspace-intelligence-host")]
 pub(crate) use compiled::ScopeDisableOutcome;
+/// The one model-library read and the one control-failure code table, re-exported for the
+/// workspace model selection entry: the facade writes a selection through the control
+/// authority, so it must not spell either of them a second time.
+#[allow(unused_imports)] // The only consumer, the facade entry, requires `agent-runtime`.
+#[cfg(feature = "workspace-intelligence-host")]
+pub(crate) use compiled::{load_model_library, mutation_error_code};
 /// Why one crate-internal enable-path call was refused. Only the app facade maps it,
 /// and only into its own stable codes, so no path, scope or payload crosses a
 /// boundary with it.

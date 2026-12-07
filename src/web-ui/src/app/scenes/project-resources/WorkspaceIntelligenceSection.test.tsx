@@ -5,13 +5,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { activateSurface, getActiveSurfaceScope, resetDeviceSurfaceForTest } from '@/infrastructure/peer-device/deviceSurface';
 import { WorkspaceKind, WorkspaceType, type WorkspaceInfo } from '@/shared/types';
 import type { WorkspaceIntelligenceEntryReport,
+  WorkspaceIntelligenceModelOptions,
   WorkspaceIntelligenceSavedPolicy,
   WorkspaceIntelligenceScopeStatus } from '@/infrastructure/api/service-api/WorkspaceIntelligenceAPI';
 import { WorkspaceIntelligenceSection } from './WorkspaceIntelligenceSection';
 
 const mocks = vi.hoisted(() => ({ status: vi.fn(), scopeStatus: vi.fn(), listEntries: vi.fn(), deleteEntry: vi.fn(),
   disable: vi.fn(), confirm: vi.fn(), scanRules: vi.fn(), rescanRules: vi.fn(), listRuleCandidates: vi.fn(),
-  decideRuleCandidate: vi.fn() }));
+  decideRuleCandidate: vi.fn(), listModels: vi.fn(), setModel: vi.fn(), clearModel: vi.fn() }));
 vi.mock('@/infrastructure/i18n', () => ({
   useI18n: () => ({
     t: (key: string, options?: Record<string, unknown>) => options ? `${key}(${Object.values(options).join('|')})` : key,
@@ -25,7 +26,9 @@ vi.mock('@/infrastructure/api/service-api/WorkspaceIntelligenceAPI', async impor
   return { ...actual, workspaceIntelligenceAPI: { getStatus: mocks.status, getScopeStatus: mocks.scopeStatus,
     listEntries: mocks.listEntries, deleteEntry: mocks.deleteEntry, disable: mocks.disable,
     scanRules: mocks.scanRules, rescanRules: mocks.rescanRules,
-    listRuleCandidates: mocks.listRuleCandidates, decideRuleCandidate: mocks.decideRuleCandidate } };
+    listRuleCandidates: mocks.listRuleCandidates, decideRuleCandidate: mocks.decideRuleCandidate,
+    listWorkspaceIntelligenceModels: mocks.listModels, setWorkspaceIntelligenceModel: mocks.setModel,
+    clearWorkspaceIntelligenceModel: mocks.clearModel } };
 });
 
 const workspace: WorkspaceInfo = { id: 'project-a', name: 'Project A', rootPath: '/a', workspaceKind: WorkspaceKind.Normal,
@@ -47,6 +50,17 @@ const entry = (overrides: Partial<WorkspaceIntelligenceEntryReport> = {}): Works
   entryId: 'entry-1', kind: 'goal', state: 'active', revision: 1,
   statement: 'ship the scoped read', observedAtUnixMs: 1_700_000_000_000, ...overrides,
 });
+/** The models one host offers: one usable, one this build must show as unavailable. */
+const models = (overrides: Partial<WorkspaceIntelligenceModelOptions> = {}): WorkspaceIntelligenceModelOptions => ({
+  models: [
+    { modelId: 'model-1', displayName: 'Model One', enabled: true },
+    { modelId: 'model-2', displayName: 'Model Two', enabled: false },
+  ],
+  ...overrides,
+});
+/** The scope a bind answers: the same row, carrying the model the host now holds. */
+const boundModel = (modelId: string, modelName: string | null): WorkspaceIntelligenceScopeStatus =>
+  ({ ...switchable, tier: 'intelligent', model: { modelId, modelName } });
 let container: HTMLDivElement;
 let root: Root;
 const enableRequested = vi.fn();
@@ -73,6 +87,9 @@ beforeEach(() => {
   mocks.scopeStatus.mockResolvedValue(row);
   mocks.listEntries.mockResolvedValue([]);
   mocks.listRuleCandidates.mockResolvedValue({ pending: [], effective: [], retired: [] });
+  mocks.listModels.mockResolvedValue(models());
+  mocks.setModel.mockResolvedValue({ code: 'bound', scope: boundModel('model-1', 'Model One') });
+  mocks.clearModel.mockResolvedValue({ code: 'cleared', scope: { ...switchable, tier: 'baseline' } });
   mocks.deleteEntry.mockResolvedValue(undefined);
   mocks.disable.mockResolvedValue({ generation: 6, changed: true });
   mocks.confirm.mockResolvedValue(true);
@@ -170,6 +187,260 @@ it('keeps the baseline explanation out of a card that is loading, refused or hid
   await render();
   expect(container.textContent).toBe('');
   expect(part('baselineNote')).toBeNull();
+});
+
+// The governance model row is one explicit choice per workspace: a baseline row offers the
+// selector and says nothing is selected, an intelligent row shows what the host holds, and a
+// degraded row keeps that reference visible while saying it does not resolve right now.
+it('offers the model selector for a baseline row and says no model is selected', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'baseline' }] }));
+  await render();
+  expect(part('modelValue')?.textContent).toBe('intelligence.model.noneSelected');
+  const select = part('modelSelect');
+  expect(select).not.toBeNull();
+  expect(mocks.listModels).toHaveBeenCalledExactlyOnceWith('project-a');
+  const options = [...select!.querySelectorAll('option')];
+  // The trigger opens on the "select a model" entry, which is not a model and cannot be sent.
+  expect(options[0].textContent).toBe('intelligence.model.placeholder');
+  expect(options[0].disabled).toBe(true);
+  expect(options[0].value).toBe('');
+  // Only the models the host reports enabled are offered; the disabled one stays visible and
+  // unavailable, so a user sees the model exists instead of wondering why it is missing.
+  expect(options.slice(1).map(option => option.textContent))
+    .toEqual(['Model One', 'intelligence.model.unavailableSuffix(Model Two)']);
+  expect(options[1].disabled).toBe(false);
+  expect(options[2].disabled).toBe(true);
+  // Nothing is bound, so there is nothing to clear.
+  expect(part('modelClear')).toBeNull();
+  expect(part('modelDegraded')).toBeNull();
+  expect(mocks.setModel).not.toHaveBeenCalled();
+  expect(mocks.clearModel).not.toHaveBeenCalled();
+});
+
+it('binds the model the user picked and renders the scope the host answered', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'baseline' }] }));
+  await render();
+  const native = part('modelSelect')!.querySelector('select')!;
+  native.value = 'model-1';
+  await act(async () => { native.dispatchEvent(new Event('change', { bubbles: true })); });
+  await flush();
+  // The bind names the workspace and exactly one model id, and nothing else.
+  expect(mocks.setModel).toHaveBeenCalledExactlyOnceWith('project-a', 'model-1');
+  // The row reads the answer's own scope rather than a selection this card invented.
+  expect(part('modelValue')?.textContent).toBe('Model One');
+  expect(part('tier')?.textContent).toBe('intelligence.tier.intelligent');
+  expect(part('modelNotice')?.getAttribute('data-model-code')).toBe('bound');
+  // A bound model can be cleared, and clearing is the only action that confirms.
+  expect(part('modelClear')).not.toBeNull();
+  expect(mocks.confirm).not.toHaveBeenCalled();
+});
+
+it('names a bound model by its id when the host reports no display name', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [boundModel('model-9', null)] }));
+  await render();
+  expect(part('modelValue')?.textContent).toBe('model-9');
+  expect(part('modelClear')).not.toBeNull();
+});
+
+it('keeps the bound model visible on a degraded row and still offers the change', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...boundModel('model-1', 'Model One'), degraded: true,
+    availability: 'model_ref_unresolved' }] }));
+  await render();
+  // The reference is never rewritten: the row keeps naming the model the host stored.
+  expect(part('modelValue')?.textContent).toBe('Model One');
+  expect(part('modelDegraded')?.textContent).toBe('intelligence.model.degraded');
+  expect(part('modelSelect')).not.toBeNull();
+  expect((part('modelSelect')!.querySelector('select') as HTMLSelectElement).disabled).toBe(false);
+});
+
+it('clears the bound model only after the confirmation names what stops', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [boundModel('model-1', 'Model One')] }));
+  await render();
+  await click(part('modelClear'));
+  expect(mocks.confirm).toHaveBeenCalledTimes(1);
+  expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
+    title: 'intelligence.model.clearTitle',
+    message: 'intelligence.model.clearMessage(Model One)',
+    type: 'warning',
+    confirmDanger: true,
+    confirmText: 'intelligence.model.clearConfirm',
+  }));
+  expect(mocks.clearModel).toHaveBeenCalledExactlyOnceWith('project-a');
+  // The answered scope says the workspace is back on the baseline tier with no selection.
+  expect(part('modelValue')?.textContent).toBe('intelligence.model.noneSelected');
+  expect(part('modelClear')).toBeNull();
+  expect(part('modelNotice')?.getAttribute('data-model-code')).toBe('cleared');
+});
+
+it('sends no clear when the confirmation is declined', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [boundModel('model-1', 'Model One')] }));
+  mocks.confirm.mockResolvedValue(false);
+  await render();
+  await click(part('modelClear'));
+  expect(mocks.confirm).toHaveBeenCalledTimes(1);
+  expect(mocks.clearModel).not.toHaveBeenCalled();
+  expect(part('modelValue')?.textContent).toBe('Model One');
+});
+
+it('reads a refused selection as its own line and keeps the row and the selector', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'baseline' }] }));
+  mocks.setModel.mockRejectedValue({ code: 'selection_unresolvable', detail: null });
+  await render();
+  const native = part('modelSelect')!.querySelector('select')!;
+  native.value = 'model-1';
+  await act(async () => { native.dispatchEvent(new Event('change', { bubbles: true })); });
+  await flush();
+  const failure = part('modelFailure');
+  expect(failure?.getAttribute('role')).toBe('alert');
+  // The refusal names why the model cannot be used, and the stable code stays visible.
+  expect(failure?.textContent).toContain('intelligence.model.code.selection_unresolvable');
+  expect(part('modelFailureCode')?.textContent).toBe('selection_unresolvable');
+  expect(part('modelValue')?.textContent).toBe('intelligence.model.noneSelected');
+  expect(part('modelSelect')).not.toBeNull();
+  expect(part('tier')).not.toBeNull();
+});
+
+it('disables the model control while a bind is in flight and sends nothing twice', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'baseline' }] }));
+  let settle!: (value: unknown) => void;
+  mocks.setModel.mockReturnValue(new Promise(resolve => { settle = resolve; }));
+  await render();
+  const native = part('modelSelect')!.querySelector('select')!;
+  native.value = 'model-1';
+  await act(async () => { native.dispatchEvent(new Event('change', { bubbles: true })); });
+  await flush();
+  expect((part('modelSelect')!.querySelector('select') as HTMLSelectElement).disabled).toBe(true);
+  native.value = 'model-1';
+  await act(async () => { native.dispatchEvent(new Event('change', { bubbles: true })); });
+  await flush();
+  expect(mocks.setModel).toHaveBeenCalledTimes(1);
+  await act(async () => { settle({ code: 'bound', scope: boundModel('model-1', 'Model One') }); });
+  await flush();
+  expect((part('modelSelect')!.querySelector('select') as HTMLSelectElement).disabled).toBe(false);
+});
+
+it('never offers the governance model row off the tiers, the local surface or a readable status', async () => {
+  const remount = async (value: unknown) => {
+    await act(async () => { root.render(<span />); });
+    mocks.status.mockResolvedValue(value);
+    await render();
+  };
+  // An off scope has no governance to configure.
+  await remount(status({ scopes: [{ ...switchable, tier: 'off' }] }));
+  expect(part('modelRow')).toBeNull();
+  expect(part('modelSelect')).toBeNull();
+  expect(part('modelClear')).toBeNull();
+  expect(mocks.listModels).not.toHaveBeenCalled();
+
+  // A Peer surface never offers the three local-only commands behind this row.
+  await act(async () => { root.render(<span />); });
+  await act(async () => { activateSurface('peer:second'); });
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'baseline' }] }));
+  await render();
+  expect(part('modelRow')).toBeNull();
+  expect(part('modelSelect')).toBeNull();
+  expect(part('modelClear')).toBeNull();
+  expect(mocks.listModels).not.toHaveBeenCalled();
+  expect(mocks.setModel).not.toHaveBeenCalled();
+  expect(mocks.clearModel).not.toHaveBeenCalled();
+
+  // A status that could not be read paints its refusal and no row to configure.
+  await act(async () => { root.render(<span />); });
+  await act(async () => { activateSurface('local'); });
+  mocks.status.mockRejectedValue({ code: 'control_unavailable', detail: null });
+  await render();
+  expect(part('modelRow')).toBeNull();
+  expect(part('modelSelect')).toBeNull();
+  expect(mocks.listModels).not.toHaveBeenCalled();
+
+  // A host that holds no intelligence surface has no row either: the whole card is hidden.
+  await act(async () => { root.render(<span />); });
+  mocks.status.mockResolvedValue(status({ surfaceAvailable: false, hostState: 'unavailable',
+    unavailability: 'host_not_compiled', scopes: [] }));
+  await render();
+  expect(container.textContent).toBe('');
+  expect(part('modelRow')).toBeNull();
+  expect(part('modelSelect')).toBeNull();
+  expect(mocks.listModels).not.toHaveBeenCalled();
+});
+
+// A host that does not skip the field serializes an explicit null for a row with no bound
+// model, so absence and null must both read as "no model": neither may reach a bound branch
+// and dereference it.
+it('survives a host that serializes the bound model as null', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'baseline', model: null }] }));
+  await render();
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(part('tier')?.textContent).toBe('intelligence.tier.baseline');
+  expect(part('modelValue')?.textContent).toBe('intelligence.model.noneSelected');
+  expect(part('modelSelect')).not.toBeNull();
+  expect(part('modelClear')).toBeNull();
+
+  // An intelligent row with the same explicit null says the host reported no model instead of
+  // painting a selection nobody made.
+  await act(async () => { root.render(<span />); });
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'intelligent', model: null }] }));
+  await render();
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(part('modelValue')?.textContent).toBe('intelligence.model.notReported');
+});
+
+it('renders an answer code this build does not spell as its own raw code', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'baseline' }] }));
+  // A host that answers a code this build has no sentence for must still say what it answered
+  // instead of dropping the answer or inventing a meaning for it.
+  mocks.setModel.mockResolvedValue({ code: 'binding_deferred', scope: boundModel('model-1', 'Model One') });
+  await render();
+  const native = part('modelSelect')!.querySelector('select')!;
+  native.value = 'model-1';
+  await act(async () => { native.dispatchEvent(new Event('change', { bubbles: true })); });
+  await flush();
+  expect(part('modelNotice')?.getAttribute('data-model-code')).toBe('binding_deferred');
+  expect(part('modelNotice')?.textContent).toBe('intelligence.model.code.other(binding_deferred)');
+});
+
+// A remote workspace is not governed by this host at all, so the row degrades loudly instead
+// of paying a round trip whose only answer is a refusal.
+it('never calls a model command for a remote workspace and says why', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'baseline' }] }));
+  await act(async () => {
+    root.render(<WorkspaceIntelligenceSection workspace={{ ...workspace, workspaceKind: WorkspaceKind.Remote }}
+      scope={getActiveSurfaceScope()} isActive onEnableRequested={enableRequested} />);
+  });
+  await flush();
+  expect(part('modelRemoteUnsupported')?.textContent).toBe('intelligence.model.remoteUnsupported');
+  expect(part('modelRow')).toBeNull();
+  expect(part('modelSelect')).toBeNull();
+  expect(part('modelClear')).toBeNull();
+  expect(mocks.listModels).not.toHaveBeenCalled();
+  expect(mocks.setModel).not.toHaveBeenCalled();
+  expect(mocks.clearModel).not.toHaveBeenCalled();
+});
+
+it('reads the model list again after a bind, a clear and a scope re-read, once each', async () => {
+  mocks.status.mockResolvedValue(status({ scopes: [{ ...switchable, tier: 'baseline' }] }));
+  await render();
+  // One settled render reads the list once, and the re-renders it causes read nothing more.
+  await flush();
+  expect(mocks.listModels).toHaveBeenCalledTimes(1);
+
+  // A bind can change what the library offers for this workspace, so it is read again.
+  const native = part('modelSelect')!.querySelector('select')!;
+  native.value = 'model-1';
+  await act(async () => { native.dispatchEvent(new Event('change', { bubbles: true })); });
+  await flush();
+  expect(mocks.listModels).toHaveBeenCalledTimes(2);
+
+  // Clearing does the same, for the same reason.
+  await click(part('modelClear'));
+  expect(mocks.listModels).toHaveBeenCalledTimes(3);
+
+  // A re-read of the scope status (the existing refresh path) is the one other moment the
+  // truth can have moved, so it refreshes the list too.
+  await render(true, { reloadToken: 1 });
+  expect(mocks.listModels).toHaveBeenCalledTimes(4);
+  await flush();
+  expect(mocks.listModels).toHaveBeenCalledTimes(4);
 });
 
 it('says this version delivers no AI governance on an intelligent row, whatever availability reads', async () => {

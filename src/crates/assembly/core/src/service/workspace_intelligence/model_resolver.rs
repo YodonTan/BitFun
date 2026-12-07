@@ -58,8 +58,56 @@ pub(crate) fn resolve_workspace_model_reference(
     }
 }
 
-/// Re-projects one already observed mode through the loaded model library.
+/// True when `model_id` names one usable model in an already loaded library.
 ///
+/// This is the write-side twin of [`resolve_workspace_model_reference`]: the same
+/// owner fact — [`AIConfig::is_model_reference_active`], which requires an existing,
+/// enabled and unique id — asked about a value a caller is about to store instead of one
+/// already stored. It adds no second catalogue and no fallback: a blank id and an
+/// unreadable library are both `false`, so a caller refuses instead of storing something
+/// no reader could resolve.
+///
+/// It is gated like its one caller: the selection entry that stores a reference is
+/// `agent-runtime` machinery, so a host-only build has no reader for this question and does not
+/// compile it. The reading side of the same fact is
+/// [`resolve_workspace_model_reference`], which every build keeps.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(crate) fn is_selectable_workspace_model(library: Option<&AIConfig>, model_id: &str) -> bool {
+    if model_id.trim().is_empty() {
+        return false;
+    }
+    match library {
+        Some(library) => library.is_model_reference_active(model_id),
+        None => false,
+    }
+}
+
+/// Display name of one usable model, or `None`.
+///
+/// The name is the library's own label, read from the same snapshot the caller already
+/// holds, and only for a model that is usable right now: a disabled, deleted or
+/// ambiguous id has no name because it has no model. A blank stored name is `None`
+/// rather than an empty string, so a surface renders "no name" instead of a gap.
+pub(crate) fn workspace_model_name(library: Option<&AIConfig>, model_id: &str) -> Option<String> {
+    let library = library?;
+    if !library.is_model_reference_active(model_id) {
+        return None;
+    }
+    let name = library
+        .models
+        .iter()
+        .find(|model| model.id == model_id)?
+        .name
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Re-projects one already observed mode through the loaded model library.
 /// The status projection probes the reference first, because only `derive_mode`
 /// knows whether the derived tier binds a model, and then needs the same
 /// observation again with the library's answer. This function supplies that second

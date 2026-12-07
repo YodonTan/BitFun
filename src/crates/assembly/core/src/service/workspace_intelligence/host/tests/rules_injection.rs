@@ -6,21 +6,23 @@
 //!
 //! What these cases pin is the delivery contract: the template-built core stays byte-identical as
 //! the prefix, a later turn appends only what is new, a rule that left the effective set is
-//! invalidated by an appended line and never rewritten, an OFF or baseline scope injects nothing
-//! and reads no candidate document, a compaction rebuilds from the currently effective set alone,
-//! and the whole path writes no repository file.
+//! invalidated by an appended line and never rewritten, an OFF scope injects nothing and reads no
+//! candidate document while a baseline (`on`, no workspace model) and an intelligent scope both
+//! inject, a compaction rebuilds from the currently effective set alone, and the whole path writes
+//! no repository file.
 use super::*;
 
 use crate::service::workspace_intelligence::rules_injection::{
     append_rules_tail, note_compaction, system_prompt_with_rules, DeliveredRules, RulesTail,
-    MAX_TRACKED_SESSIONS, RULES_SCOPE_NOT_INTELLIGENT_CODE, RULES_STORE_REFUSED_CODE,
+    MAX_TRACKED_SESSIONS, RULES_SCOPE_OFF_CODE, RULES_STORE_REFUSED_CODE,
 };
 use crate::service::workspace_intelligence::rules_projection::{
-    APPENDED_CODE, NOTHING_TO_APPEND_CODE, PROJECTION_COMPLETE_CODE, RULES_SECTION_TITLE,
+    APPENDED_CODE, APPEND_BOUND_CODE, NOTHING_TO_APPEND_CODE, PROJECTION_COMPLETE_CODE,
+    PROJECTION_OVERFLOW_CODE, RULES_SECTION_TITLE,
 };
 use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
-    decide_candidate, record_pending_candidates, CandidateDecision, CandidateProvenance,
-    PendingCandidate, RULES_CANDIDATES_DIRECTORY,
+    append_human_rule, decide_candidate, record_pending_candidates, CandidateDecision,
+    CandidateProvenance, PendingCandidate, RULES_CANDIDATES_DIRECTORY,
 };
 
 /// The workspace every case delivers rules for.
@@ -36,6 +38,16 @@ const CORE: &str = "## System\n\nYou are OpenBitFun, an agent that edits code.\n
 struct Scope {
     fixture: Fixture,
     scope: String,
+}
+
+/// Boots one anchor and one control record with the switch on and no workspace model: the baseline
+/// tier, which injects the effective set without a model.
+async fn baseline() -> Scope {
+    let fixture = Fixture::new().await;
+    let host_id = fixture.anchor().await;
+    let scope = fixture.scope(&host_id, WORKSPACE);
+    fixture.seed_control(&scope, true, None).await;
+    Scope { fixture, scope }
 }
 
 /// Boots one anchor, one control record and its model reference: no host, no catalogue.
@@ -141,6 +153,13 @@ impl Scope {
         )
         .await
         .expect("the revoke is recorded");
+    }
+
+    /// Writes one human rule, which lands approved and effective with no model involved.
+    async fn add_human(&self, statement: &str) {
+        append_human_rule(&self.candidates_root(), &self.scope, WORKSPACE, 1, statement)
+            .await
+            .expect("the human rule is recorded");
     }
 
     /// Composes one turn's system prompt for this scope.
@@ -319,10 +338,239 @@ async fn a_retired_rule_is_invalidated_by_an_appended_line_and_never_rewritten()
     assert_eq!(third, second);
 }
 
-/// Blocks the regression where an OFF or baseline scope still reads its candidate document, or
-/// injects a section into a workspace that never enabled the feature.
+/// Blocks the regression where a rule added to a saturated session is approved, listed as in force
+/// and injected nowhere: an append that had to omit a rule leaves the session marked for a rebuild,
+/// so the next assembly re-projects from the front - where human rules lead - instead of appending
+/// forever to a tail that has no room.
 #[tokio::test]
-async fn an_off_or_baseline_scope_injects_nothing_and_reads_no_effective_set() {
+async fn a_rule_that_does_not_fit_a_saturated_tail_is_delivered_by_a_rebuild() {
+    let scope = intelligent().await;
+    // Two rules fill the projected bound and leave 166 bytes; a human rule's line is 1027.
+    scope.approve(&format!("wide-{}", "x".repeat(8187))).await;
+    scope
+        .approve(&format!("narrow-{}", "y".repeat(7993)))
+        .await;
+    let (first, first_tail) = scope.prompt("session-saturated", CORE).await;
+    assert_eq!(
+        first_tail.code, PROJECTION_COMPLETE_CODE,
+        "the whole effective set fitted the first delivery"
+    );
+    assert!(first.contains("wide-") && first.contains("narrow-"));
+
+    // The human rule is 1024 bytes: the largest a human rule may carry.
+    let human = format!("human-{}", "h".repeat(1018));
+    scope.add_human(&human).await;
+    let (saturated, saturated_tail) = scope.prompt("session-saturated", CORE).await;
+    assert_eq!(
+        saturated_tail.code, APPEND_BOUND_CODE,
+        "this turn's append omitted the rule rather than truncating it"
+    );
+    assert!(!saturated.contains("human-"), "it cannot ride this turn's tail");
+
+    let (rebuilt, rebuild_tail) = scope.prompt("session-saturated", CORE).await;
+    assert!(
+        rebuilt.contains("human-"),
+        "the rule that is in force is finally delivered, instead of staying injected nowhere"
+    );
+    assert_eq!(
+        rebuild_tail.appended, rebuild_tail.text,
+        "the answer is a whole section at the front, not another append"
+    );
+    assert!(
+        !rebuilt.contains("narrow-"),
+        "the AI rule that no longer fits leaves the prompt: a rule the user typed outranks one the \
+         model proposed"
+    );
+
+    // The effective set itself now overflows the section, so this front delivery could not carry
+    // everything either. A rebuild cannot deliver the rule that is missing, so the machine must
+    // settle: the same text, and one stable code, instead of alternating `projection_overflow` and
+    // `append_bound_reached` for the rest of the Session's life.
+    assert_eq!(
+        rebuild_tail.code, PROJECTION_OVERFLOW_CODE,
+        "the front delivery reports the shortfall of the set itself"
+    );
+    let (fourth, fourth_tail) = scope.prompt("session-saturated", CORE).await;
+    let (fifth, fifth_tail) = scope.prompt("session-saturated", CORE).await;
+    let (sixth, sixth_tail) = scope.prompt("session-saturated", CORE).await;
+
+    for text in [&fourth, &fifth, &sixth] {
+        assert_eq!(
+            text, &rebuilt,
+            "a stable workspace delivers a byte-identical projection on every later turn"
+        );
+        assert!(
+            text.contains("human-"),
+            "the rule that is in force is still delivered on every later turn"
+        );
+    }
+    let codes = [
+        rebuild_tail.code,
+        fourth_tail.code,
+        fifth_tail.code,
+        sixth_tail.code,
+    ];
+    assert_eq!(
+        codes[0], PROJECTION_OVERFLOW_CODE,
+        "the front delivery names the set's own shortfall"
+    );
+    assert_eq!(
+        &codes[1..],
+        [APPEND_BOUND_CODE; 3],
+        "every later turn on the same workspace answers one stable code: {codes:?}"
+    );
+}
+
+/// One Session whose delivered section is too tight for even one more human rule: three AI rules
+/// fill the bound exactly, and the human rule's front delivery leaves less than a human rule's line
+/// free behind it, so no later write can ride an append.
+///
+/// The arithmetic is the point of this fixture - a looser one cannot tell a rebuild from an append:
+/// the first front carries all three AI rules, `20 + 8195 + 7003 + 1153 = 16371` of the 16384 bound;
+/// the front that the human rule's arrival produces carries `20 + 1027 + 8195 + 7003 = 16245` and
+/// leaves `139` bytes, which is less than the `1027` bytes one 1024-byte human rule occupies. The
+/// assertion below pins that, so the fixture cannot drift back to a loose shape that would let an
+/// append deliver the next human rule and prove nothing about the rebuild.
+///
+/// Answers the human rule's statement and the wide AI rule's id.
+async fn overflowed(session: &str) -> (Scope, String, String) {
+    use crate::service::workspace_intelligence::rules_projection::MAX_PROJECTED_BYTES;
+    use openbitfun_services_core::workspace_intelligence_rules_candidate_store::MAX_HUMAN_RULE_BYTES;
+
+    let scope = intelligent().await;
+    let wide = scope.approve(&format!("wide-{}", "x".repeat(8187))).await;
+    scope
+        .approve(&format!("medium-{}", "m".repeat(6993)))
+        .await;
+    scope
+        .approve(&format!("narrow-{}", "y".repeat(1143)))
+        .await;
+    let _ = scope.prompt(session, CORE).await;
+    let human = format!("human-{}", "h".repeat(1018));
+    scope.add_human(&human).await;
+    let _ = scope.prompt(session, CORE).await;
+    let (_, front) = scope.prompt(session, CORE).await;
+    assert_eq!(
+        front.code, PROJECTION_OVERFLOW_CODE,
+        "the effective set itself does not fit the section"
+    );
+    let free = MAX_PROJECTED_BYTES - front.text.as_deref().unwrap_or_default().len();
+    assert!(
+        free < MAX_HUMAN_RULE_BYTES + 3,
+        "the fixture must leave less than one human rule's line free ({free} bytes left, a rule \
+         needs {}) or an append could deliver the next human rule and this Session would prove \
+         nothing about the rebuild",
+        MAX_HUMAN_RULE_BYTES + 3
+    );
+    (scope, human, wide)
+}
+
+/// A rule the user types into a Session whose delivered section has no room left is still
+/// delivered, and only a rebuild can deliver it.
+///
+/// The fixture is what makes this assertion mean something: `overflowed` leaves fewer free bytes
+/// than one human rule's line, so this turn's append provably cannot carry the new rule - it reports
+/// the omission, and the front is the only place the rule can appear. A machine that settles on
+/// "the front already fell short, so never rebuild again" would leave the rule approved, listed as
+/// in force and injected nowhere, which is the defect this test exists for. The earlier shape of
+/// this test used a loose fixture (14 KiB free behind the front) where the append itself delivered
+/// the rule, so neither the fix nor the rejected design could fail it.
+#[tokio::test]
+async fn a_human_rule_added_to_an_overflowed_session_is_delivered() {
+    let (scope, first_human, _) = overflowed("session-overflow-human").await;
+    let second_human = format!("late-{}", "L".repeat(1019));
+    scope.add_human(&second_human).await;
+
+    // The append has no room for it, and it is refused whole rather than truncated.
+    let (saturated, saturated_tail) = scope.prompt("session-overflow-human", CORE).await;
+    assert_eq!(
+        saturated_tail.code, APPEND_BOUND_CODE,
+        "the tail has no room for the rule the user just typed"
+    );
+    assert!(!saturated.contains("late-"));
+
+    // So one rebuild delivers it, from the front where human rules lead.
+    let (rebuilt, rebuild_tail) = scope.prompt("session-overflow-human", CORE).await;
+    assert!(
+        rebuilt.contains("late-"),
+        "the rule the user just typed is delivered even though no append could carry it"
+    );
+    assert!(
+        rebuilt.contains(&first_human),
+        "and the human rule that was already delivered is still there"
+    );
+    assert_eq!(
+        rebuild_tail.appended, rebuild_tail.text,
+        "the answer is a whole section at the front, not another append"
+    );
+
+    // And it settles there: the same text, and one stable code, on every later turn.
+    let (settled, settled_tail) = scope.prompt("session-overflow-human", CORE).await;
+    let (third, third_tail) = scope.prompt("session-overflow-human", CORE).await;
+    let (fourth, fourth_tail) = scope.prompt("session-overflow-human", CORE).await;
+    assert_eq!(settled, rebuilt, "the projection settles on the rebuilt text");
+    assert_eq!(third, settled);
+    assert_eq!(fourth, settled);
+    assert!(settled.contains("late-"), "the rule stays delivered from now on");
+    assert_eq!(
+        settled_tail.code, third_tail.code,
+        "a stable workspace answers one stable code instead of alternating"
+    );
+    assert_eq!(fourth_tail.code, third_tail.code);
+}
+
+/// A withdrawal whose invalidation does not fit the saturated tail is still delivered: the set it
+/// left has room at the front, so one rebuild drops the retired rule's line instead of leaving it in
+/// the prompt forever.
+#[tokio::test]
+async fn an_overflowed_session_delivers_an_invalidation_it_could_not_append() {
+    let (scope, _, wide) = overflowed("session-overflow-retire").await;
+    scope.revoke(&wide).await;
+
+    let (saturated, saturated_tail) = scope.prompt("session-overflow-retire", CORE).await;
+    assert_eq!(
+        saturated_tail.code, APPEND_BOUND_CODE,
+        "the invalidation directive does not fit the saturated tail"
+    );
+    assert!(saturated.contains("wide-"), "it is still in the delivered text");
+
+    let (rebuilt, rebuild_tail) = scope.prompt("session-overflow-retire", CORE).await;
+    assert_eq!(
+        rebuild_tail.appended, rebuild_tail.text,
+        "the answer is a whole section at the front"
+    );
+    assert!(
+        !rebuilt.contains("wide-"),
+        "the retired rule is dropped from the prompt instead of being repeated without an \
+         invalidation forever"
+    );
+    assert!(rebuilt.contains("human-"), "the rules in force are still delivered");
+}
+
+/// The projected section bound can hold a maximal human set - the drift guard for the three caps
+#[test]
+fn the_projected_bound_holds_a_maximal_human_set() {
+    use crate::service::workspace_intelligence::rules_projection::MAX_PROJECTED_BYTES;
+    use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+        MAX_HUMAN_RULES, MAX_HUMAN_RULES_BYTES,
+    };
+
+    // The section head is `## Workspace rules` plus its blank line, and every rule costs one
+    // `- ` prefix and one line break around its own text.
+    const SECTION_HEAD_BYTES: usize = 20;
+    const LINE_OVERHEAD_BYTES: usize = 3;
+    let worst_case =
+        MAX_HUMAN_RULES_BYTES + MAX_HUMAN_RULES * LINE_OVERHEAD_BYTES + SECTION_HEAD_BYTES;
+    assert!(
+        MAX_PROJECTED_BYTES >= worst_case,
+        "a maximal human set needs {worst_case} bytes of section but the bound is {MAX_PROJECTED_BYTES}"
+    );
+}
+
+/// Blocks the regression where an OFF scope still reads its candidate document, or injects a
+/// section into a workspace whose switch is off.
+#[tokio::test]
+async fn an_off_scope_injects_nothing_and_reads_no_effective_set() {
     let fixture = Fixture::new().await;
     let host_id = fixture.anchor().await;
     let scope_id = fixture.scope(&host_id, WORKSPACE);
@@ -341,7 +589,7 @@ async fn an_off_or_baseline_scope_injects_nothing_and_reads_no_effective_set() {
     let (prompt, tail) = scope.prompt("session-inject-off", CORE).await;
 
     assert_eq!(
-        tail.code, RULES_SCOPE_NOT_INTELLIGENT_CODE,
+        tail.code, RULES_SCOPE_OFF_CODE,
         "the tier decided, so no candidate document was read"
     );
     assert!(tail.is_empty(), "nothing is injected");
@@ -377,6 +625,93 @@ async fn an_off_or_baseline_scope_injects_nothing_and_reads_no_effective_set() {
     assert_eq!(
         enabled_tail.code, RULES_STORE_REFUSED_CODE,
         "an enabled scope does read the document, so the OFF case proved the absence of that read"
+    );
+}
+
+/// Blocks the regression where the injection path still requires the `Intelligent` tier: a scope
+/// with the switch on and no workspace model injects the rules that are already effective, and it
+/// still resolves no model to do it.
+#[tokio::test]
+async fn a_baseline_scope_injects_the_effective_set() {
+    let scope = baseline().await;
+    scope.approve("keep the focused test green").await;
+    scope.approve("prefer unit tests").await;
+
+    let (prompt, tail) = scope.prompt("session-inject-baseline", CORE).await;
+
+    assert_eq!(
+        tail.code, PROJECTION_COMPLETE_CODE,
+        "a baseline workspace carries its whole effective set"
+    );
+    assert_eq!(
+        prefix(&prompt, CORE),
+        CORE.as_bytes(),
+        "the template-built core is still byte-identical as the prefix"
+    );
+    assert_eq!(
+        prompt,
+        append_rules_tail(
+            CORE.to_owned(),
+            Some("## Workspace rules\n\n- keep the focused test green\n- prefer unit tests\n")
+        ),
+        "the injected context is the effective set, in recording order"
+    );
+}
+
+/// A rule a human wrote is injected at the baseline tier: it needs no model, no classification and
+/// no approval step, so the switch alone is enough for it to reach the prompt.
+#[tokio::test]
+async fn a_human_rule_is_injected_at_baseline() {
+    let scope = baseline().await;
+    scope.add_human("never edit generated files by hand").await;
+
+    let (prompt, tail) = scope.prompt("session-inject-human", CORE).await;
+
+    assert_eq!(tail.code, PROJECTION_COMPLETE_CODE);
+    assert_eq!(
+        prompt,
+        append_rules_tail(
+            CORE.to_owned(),
+            Some("## Workspace rules\n\n- never edit generated files by hand\n")
+        ),
+        "the human rule is injected at the baseline tier"
+    );
+}
+
+/// A compaction rebuilds from the effective set alone, so a rule retired before it appears nowhere
+/// afterwards - including when the rule that survives is one a human wrote.
+#[tokio::test]
+async fn a_compaction_rebuild_after_a_human_rule_keeps_only_what_is_effective() {
+    let scope = baseline().await;
+    scope.add_human("never edit generated files by hand").await;
+    let withdrawn = scope.approve("prefer unit tests").await;
+    let (before, _) = scope.prompt("session-inject-human-compact", CORE).await;
+    assert!(before.contains("prefer unit tests"));
+
+    scope.revoke(&withdrawn).await;
+    note_compaction("session-inject-human-compact");
+
+    let (after, tail) = scope.prompt("session-inject-human-compact", CORE).await;
+
+    assert_eq!(
+        tail.code, PROJECTION_COMPLETE_CODE,
+        "the rebuild is a whole section at the front"
+    );
+    assert_eq!(
+        after,
+        append_rules_tail(
+            CORE.to_owned(),
+            Some("## Workspace rules\n\n- never edit generated files by hand\n")
+        ),
+        "only the effective set survives the compaction"
+    );
+    assert!(
+        !after.contains("prefer unit tests"),
+        "a rule retired before the compaction appears nowhere afterwards"
+    );
+    assert!(
+        !after.contains("Invalidate"),
+        "a rebuild appends no directive: the earlier text is discarded, not corrected"
     );
 }
 

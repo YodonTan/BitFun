@@ -57,6 +57,14 @@ pub(crate) struct ScopeStatusReadout {
     /// for, so the projection has no state without one; the field is optional because
     /// the readout is the row-shaped value and not every row has an observation.
     pub(crate) observation: Option<ControlObservation>,
+    /// Display name of the model this scope binds, from the same library snapshot the
+    /// observation resolved against.
+    ///
+    /// `None` means the row binds no model (an `off` or `baseline` tier), the library could
+    /// not be read, the bound id no longer resolves, or the library stores no name for it.
+    /// It is never a guess, never a fallback label and never a credential: the model id stays
+    /// the authority, and this is the label that id happens to carry.
+    pub(crate) model_name: Option<String>,
     /// Whether this exact scope holds a persisted cognition cursor, as read here.
     pub(crate) cursor: PersistedCursorReport,
 }

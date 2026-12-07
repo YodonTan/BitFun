@@ -2120,8 +2120,12 @@ pub async fn run() {
         api::workspace_intelligence_api::scan_rules,
         api::workspace_intelligence_api::list_rule_candidates,
         api::workspace_intelligence_api::decide_rule_candidate,
+        api::workspace_intelligence_api::add_workspace_intelligence_rule,
         api::workspace_intelligence_api::merge_rule_candidates,
         api::workspace_intelligence_api::rollback_rule_merge,
+        api::workspace_intelligence_api::list_workspace_intelligence_models,
+        api::workspace_intelligence_api::set_workspace_intelligence_model,
+        api::workspace_intelligence_api::clear_workspace_intelligence_model,
         ])
         .build(desktop_context());
 

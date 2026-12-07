@@ -14,7 +14,7 @@ import { WorkspaceIntelligenceRules } from './WorkspaceIntelligenceRules';
 
 const mocks = vi.hoisted(() => ({ scanRules: vi.fn(), rescanRules: vi.fn(), listRuleCandidates: vi.fn(),
   decideRuleCandidate: vi.fn(), mergeRuleCandidates: vi.fn(), rollbackRuleMerge: vi.fn(),
-  confirm: vi.fn() }));
+  addWorkspaceIntelligenceRule: vi.fn(), confirm: vi.fn() }));
 vi.mock('@/infrastructure/i18n', () => ({
   useI18n: () => ({
     t: (key: string, options?: Record<string, unknown>) => options ? `${key}(${Object.values(options).join('|')})` : key,
@@ -27,7 +27,8 @@ vi.mock('@/infrastructure/api/service-api/WorkspaceIntelligenceAPI', async impor
   const actual = await importOriginal<typeof import('@/infrastructure/api/service-api/WorkspaceIntelligenceAPI')>();
   return { ...actual, workspaceIntelligenceAPI: { scanRules: mocks.scanRules, rescanRules: mocks.rescanRules,
     listRuleCandidates: mocks.listRuleCandidates, decideRuleCandidate: mocks.decideRuleCandidate,
-    mergeRuleCandidates: mocks.mergeRuleCandidates, rollbackRuleMerge: mocks.rollbackRuleMerge } };
+    mergeRuleCandidates: mocks.mergeRuleCandidates, rollbackRuleMerge: mocks.rollbackRuleMerge,
+    addWorkspaceIntelligenceRule: mocks.addWorkspaceIntelligenceRule } };
 });
 
 const candidate = (overrides: Partial<WorkspaceIntelligenceRuleCandidate> = {}): WorkspaceIntelligenceRuleCandidate => ({
@@ -62,16 +63,33 @@ let root: Root;
 const part = (name: string) => container.querySelector(`[data-intelligence-part="${name}"]`);
 const all = (name: string) => [...container.querySelectorAll(`[data-intelligence-part="${name}"]`)];
 const flush = () => act(async () => { for (let tick = 0; tick < 6; tick += 1) await Promise.resolve(); });
-async function render(isActive = true, workspaceId = 'project-a') {
+/** Render with any subset of the props a caller may pass, so a test reads as its own case. */
+async function renderWith(props: { isActive?: boolean; workspaceId?: string; tier?: string;
+  degraded?: boolean; remote?: boolean } = {}) {
   const scope = getActiveSurfaceScope();
   await act(async () => {
-    root.render(<WorkspaceIntelligenceRules workspaceId={workspaceId} scope={scope} isActive={isActive} />);
+    root.render(<WorkspaceIntelligenceRules workspaceId={props.workspaceId ?? 'project-a'} scope={scope}
+      isActive={props.isActive ?? true} tier={props.tier} degraded={props.degraded} remote={props.remote} />);
   });
   await flush();
+}
+async function render(isActive = true, workspaceId = 'project-a', tier?: string) {
+  await renderWith({ isActive, workspaceId, tier });
 }
 async function click(control: Element | null | undefined) {
   expect(control).toBeTruthy();
   await act(async () => { (control as HTMLElement).click(); });
+  await flush();
+}
+/** Type into a React-controlled field the way a user does: through the native value setter. */
+async function type(text: string) {
+  const input = part('humanRule')?.querySelector('input');
+  expect(input).toBeTruthy();
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => {
+    setter.call(input, text);
+    input!.dispatchEvent(new Event('input', { bubbles: true }));
+  });
   await flush();
 }
 
@@ -617,7 +635,8 @@ it('renders a merge refusal as a plain line', async () => {
   await click(part('merge'));
   const refusal = part('rulesRefusal');
   expect(refusal?.getAttribute('role')).toBe('status');
-  expect(refusal?.textContent).toBe('intelligence.rules.refusal.scope_not_intelligent');
+  expect(refusal?.querySelector('[data-intelligence-part="refusalText"]')?.textContent)
+    .toBe('intelligence.rules.refusal.scope_not_intelligent');
   expect(part('mergeResult')).toBeNull();
   expect(container.querySelector('[role="alert"]')).toBeNull();
 });
@@ -652,7 +671,8 @@ it('renders a product refusal as a plain line and never as a failure', async () 
   const refusal = part('rulesRefusal');
   expect(refusal?.getAttribute('role')).toBe('status');
   expect(refusal?.getAttribute('data-refusal-code')).toBe('scope_not_intelligent');
-  expect(refusal?.textContent).toBe('intelligence.rules.refusal.scope_not_intelligent');
+  expect(refusal?.querySelector('[data-intelligence-part="refusalText"]')?.textContent)
+    .toBe('intelligence.rules.refusal.scope_not_intelligent');
   expect(part('rulesFailure')).toBeNull();
   expect(container.querySelector('[role="alert"]')).toBeNull();
   expect(part('refusalDetails')).toBeNull();
@@ -663,9 +683,89 @@ it('renders a product refusal as a plain line and never as a failure', async () 
   await render();
   const refused = part('listRefusal');
   expect(refused?.getAttribute('role')).toBe('status');
-  expect(refused?.textContent).toBe('intelligence.rules.refusal.remote_workspace_unsupported');
+  expect(refused?.querySelector('[data-intelligence-part="refusalText"]')?.textContent)
+    .toBe('intelligence.rules.refusal.remote_workspace_unsupported');
   expect(container.querySelector('[role="alert"]')).toBeNull();
   expect(part('candidateListTitle')).toBeNull();
+});
+
+// The one refusal code that covers two different situations: an off workspace has nothing
+// running, while a baseline workspace is on and simply has no governance model selected yet.
+// The tier the section read is what decides which of the two a user is told.
+it('tells the not-intelligent refusal by the tier the section read', async () => {
+  // A learning action answers it on an off workspace, because that is a tier where a pass is
+  // offered and refused.
+  const refusalFor = async (tier?: string) => {
+    await act(async () => { root.render(<span />); });
+    mocks.listRuleCandidates.mockResolvedValue(list());
+    mocks.scanRules.mockRejectedValue({ code: 'scope_not_intelligent', detail: null });
+    await render(true, 'project-a', tier);
+    await click(part('scan'));
+    return part('rulesRefusal');
+  };
+
+  const off = await refusalFor('off');
+  expect(off?.querySelector('[data-intelligence-part="refusalText"]')?.textContent)
+    .toBe('intelligence.rules.refusal.scope_not_intelligent_off');
+  // The stable code stays visible in the same line, so the sentence is still traceable.
+  expect(off?.querySelector('[data-intelligence-part="refusalCode"]')?.textContent).toBe('scope_not_intelligent');
+
+  // A baseline workspace offers no pass at all, so the same code reaches the block through the
+  // list read instead — and reads as the baseline situation.
+  await act(async () => { root.render(<span />); });
+  mocks.listRuleCandidates.mockRejectedValue({ code: 'scope_not_intelligent', detail: null });
+  await render(true, 'project-a', 'baseline');
+  const baseline = part('listRefusal');
+  expect(baseline?.querySelector('[data-intelligence-part="refusalText"]')?.textContent)
+    .toBe('intelligence.rules.refusal.scope_not_intelligent_baseline');
+
+  // A host that reports no tier this block knows keeps the neutral sentence instead of guessing.
+  const unknown = await refusalFor(undefined);
+  expect(unknown?.querySelector('[data-intelligence-part="refusalText"]')?.textContent)
+    .toBe('intelligence.rules.refusal.scope_not_intelligent');
+
+  const rules = englishRules() as { refusal: Record<string, string> };
+  const text = (key: string) => rules.refusal[key];
+  // The three sentences say three different things, and none of them is a shared fallback.
+  expect(new Set([text('scope_not_intelligent_off'), text('scope_not_intelligent_baseline'),
+    text('scope_not_intelligent')]).size).toBe(3);
+  expect(text('scope_not_intelligent_off')).toMatch(/off|turn.+on|enabled/i);
+  expect(text('scope_not_intelligent_baseline')).toMatch(/model/i);
+  // Injection is the switch's decision, so neither sentence may claim that the rules in force
+  // stopped being in force: they say AI cannot learn, not that nothing works.
+  expect(text('scope_not_intelligent_baseline')).toMatch(/AI/i);
+  expect(text('scope_not_intelligent_baseline')).toMatch(/injected/i);
+  expect(text('scope_not_intelligent_off')).not.toMatch(/approved rule\b[^.]*\b(removed|withdrawn)\b/i);
+  expect(text('scope_not_intelligent_baseline')).not.toBe(text('scope_not_intelligent_off'));
+});
+
+it('reads an unresolvable model as a degraded model, not as an unlearned workspace', async () => {
+  // A pass over a workspace whose bound model no longer resolves answers that its own code.
+  mocks.scanRules.mockResolvedValue(scan({ code: 'model_unresolvable', modelId: null, candidates: 0 }));
+  await render(true, 'project-a', 'intelligent');
+  await click(part('scan'));
+  expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.model_unresolvable');
+
+  // A rejected pass of the same workspace keeps its stable code and adds the degraded sentence,
+  // which says the selected model is unavailable rather than that nothing is enabled.
+  await act(async () => { root.render(<span />); });
+  mocks.scanRules.mockRejectedValue({ code: 'model_unresolvable', detail: null });
+  await render(true, 'project-a', 'intelligent');
+  await click(part('scan'));
+  expect(part('rulesFailure')?.textContent).toBe('intelligence.unavailable(model_unresolvable)');
+  expect(part('rulesDegraded')?.textContent).toBe('intelligence.rules.failure.modelUnresolvable');
+
+  const rules = englishRules() as { code: Record<string, string>; refusal: Record<string, string>;
+    failure: Record<string, string> };
+  const degraded = [rules.code.model_unresolvable, rules.failure.modelUnresolvable];
+  for (const text of degraded) {
+    // The degradation is the selected model failing to resolve, and it says nothing about the
+    // workspace being switched off or not enabled.
+    expect(text).toMatch(/model/i);
+    expect(text).not.toMatch(/\bnot enabled\b|\bturned on\b|\bintelligence is off\b/i);
+    expect(text).not.toBe(rules.refusal.scope_not_intelligent_off);
+    expect(text).not.toBe(rules.refusal.scope_not_intelligent_baseline);
+  }
 });
 
 it('reports a refused list read as a failure, keeping the transport text out of the sentence', async () => {
@@ -748,6 +848,165 @@ it('disables every decision while one decision is in flight', async () => {
   expect(mocks.decideRuleCandidate).toHaveBeenCalledTimes(1);
 });
 
+// A rule a human writes needs no model and no approval step: the write itself puts it in force,
+// so the block offers one field and one submit, and the answer is the host's own stored row.
+it('adds a rule the user typed and renders it as an effective human rule', async () => {
+  const human = candidate({ candidateId: 'rule-human', ruleText: 'Always run the narrow suite.',
+    origin: 'human' });
+  mocks.addWorkspaceIntelligenceRule.mockResolvedValue({ code: 'rule_added', rule: human });
+  await render();
+  expect(part('humanHint')?.textContent).toBe('intelligence.rules.human.hint');
+  await type('Always run the narrow suite.');
+  await click(part('humanAdd'));
+  // The text goes as typed, for one workspace, and nothing else is sent.
+  expect(mocks.addWorkspaceIntelligenceRule).toHaveBeenCalledExactlyOnceWith('project-a',
+    'Always run the narrow suite.');
+  expect(mocks.scanRules).not.toHaveBeenCalled();
+  // The answered rule is in force now, and it is the host's own row rather than a local guess.
+  const row = all('effectiveRule').find(entry => entry.getAttribute('data-candidate-id') === 'rule-human');
+  expect(row?.getAttribute('data-origin')).toBe('human');
+  expect(row?.querySelector('[data-intelligence-part="effectiveRuleOrigin"]')?.textContent)
+    .toBe('intelligence.rules.origin.human');
+  expect(part('humanAnswer')?.getAttribute('data-human-code')).toBe('rule_added');
+  expect(part('humanAnswer')?.textContent).toBe('intelligence.rules.human.added');
+  // The field starts over, so the same rule is not submitted twice by accident.
+  expect((part('humanRule')!.querySelector('input') as HTMLInputElement).value).toBe('');
+});
+
+it('cannot submit a blank rule', async () => {
+  await render();
+  expect((part('humanAdd') as HTMLButtonElement).disabled).toBe(true);
+  await type('   ');
+  expect((part('humanAdd') as HTMLButtonElement).disabled).toBe(true);
+  await click(part('humanAdd'));
+  expect(mocks.addWorkspaceIntelligenceRule).not.toHaveBeenCalled();
+});
+
+it('keeps the list and names the code a refused rule answered', async () => {
+  const rows = list({ effective: [candidate({ candidateId: 'rule-1' })] });
+  let sent = 0;
+  for (const code of ['rule_too_long', 'human_rule_limit_reached', 'scope_off']) {
+    await act(async () => { root.render(<span />); });
+    mocks.listRuleCandidates.mockResolvedValue(rows);
+    mocks.addWorkspaceIntelligenceRule.mockResolvedValue({ code, rule: candidate() });
+    await render();
+    await type('Always run the narrow suite.');
+    await click(part('humanAdd'));
+    const answer = part('humanAnswer');
+    expect(answer?.getAttribute('data-human-code')).toBe(code);
+    expect(answer?.textContent).toContain(`intelligence.rules.human.${code === 'rule_too_long'
+      ? 'tooLong' : code === 'human_rule_limit_reached' ? 'limitReached' : 'off'}`);
+    // The stable code stays visible and the list this refusal did not change is still there.
+    expect(answer?.querySelector('[data-intelligence-part="humanAnswerCode"]')?.textContent).toBe(code);
+    expect(all('effectiveRule')).toHaveLength(1);
+    sent += 1;
+    expect(mocks.addWorkspaceIntelligenceRule).toHaveBeenCalledTimes(sent);
+  }
+  // Each refusal answered exactly one request, and no refusal triggers a second one.
+  expect(sent).toBe(3);
+});
+
+it('labels a learned rule as AI and an unreported origin as AI too', async () => {
+  mocks.listRuleCandidates.mockResolvedValue(list({ effective: [
+    candidate({ candidateId: 'rule-absent' }),
+    candidate({ candidateId: 'rule-ai', origin: 'ai' }),
+    candidate({ candidateId: 'rule-human', origin: 'human', ruleText: 'Always run the narrow suite.' }),
+  ] }));
+  await render();
+  const rowOf = (id: string) => all('effectiveRule').find(row => row.getAttribute('data-candidate-id') === id);
+  // An older host sends no origin, which means the AI learned this rule rather than "unknown".
+  expect(rowOf('rule-absent')?.getAttribute('data-origin')).toBe('ai');
+  expect(rowOf('rule-absent')?.querySelector('[data-intelligence-part="effectiveRuleOrigin"]')?.textContent)
+    .toBe('intelligence.rules.origin.ai');
+  expect(rowOf('rule-ai')?.getAttribute('data-origin')).toBe('ai');
+  expect(rowOf('rule-human')?.getAttribute('data-origin')).toBe('human');
+  // A rule a human wrote names no model, so the row does not invent one.
+  expect(rowOf('rule-human')?.querySelector('[data-intelligence-part="effectiveRuleModel"]')).toBeNull();
+  expect(rowOf('rule-absent')?.querySelector('[data-intelligence-part="effectiveRuleModel"]')?.textContent)
+    .toBe('intelligence.rules.modelValue(gpt-5)');
+});
+
+it('revokes a rule the user wrote only after the confirmation names it', async () => {
+  mocks.listRuleCandidates.mockResolvedValue(list({ effective: [
+    candidate({ candidateId: 'rule-human', ruleText: 'Always run the narrow suite.', origin: 'human' }),
+  ] }));
+  mocks.decideRuleCandidate.mockResolvedValue({ candidateId: 'rule-human', code: 'revoked',
+    state: 'revoked', revision: 4, effective: false });
+  await render();
+  await click(part('revoke'));
+  expect(mocks.confirm).toHaveBeenCalledTimes(1);
+  expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
+    title: 'intelligence.rules.revokeTitle',
+    message: 'intelligence.rules.revokeMessage(Always run the narrow suite.)',
+    confirmDanger: true,
+  }));
+  expect(mocks.decideRuleCandidate).toHaveBeenCalledExactlyOnceWith('project-a', 'rule-human', 'revoke');
+  expect(part('decision')?.getAttribute('data-decision-code')).toBe('revoked');
+});
+
+// Baseline means AI cannot learn, not that rules are inactive: the injection change makes the
+// rules already approved or written live exactly as an intelligent workspace does.
+it('says AI learning is unavailable while the rules in force still are', async () => {
+  await renderWith({ tier: 'baseline' });
+  expect(part('aiUnavailable')?.textContent).toBe('intelligence.rules.aiUnavailable');
+  // Learning still needs the intelligent tier, so the pass actions are not offered at all.
+  expect(part('scan')).toBeNull();
+  expect(part('rescan')).toBeNull();
+  expect(part('merge')).toBeNull();
+  // Writing a rule needs no model, so the field stays usable.
+  expect(part('humanRule')).not.toBeNull();
+  expect((part('humanRule')!.querySelector('input') as HTMLInputElement).disabled).toBe(false);
+  expect((part('humanAdd') as HTMLButtonElement).disabled).toBe(true);
+
+  // A model that stopped resolving is the same situation from this block's point of view.
+  await act(async () => { root.render(<span />); });
+  await renderWith({ tier: 'intelligent', degraded: true });
+  expect(part('aiUnavailable')?.textContent).toBe('intelligence.rules.aiUnavailable');
+  expect(part('scan')).not.toBeNull();
+
+  // A pass that could not resolve a model says the same thing beside its own failure.
+  await act(async () => { root.render(<span />); });
+  mocks.scanRules.mockRejectedValue({ code: 'model_unresolvable', detail: null });
+  await renderWith({ tier: 'intelligent' });
+  expect(part('aiUnavailable')).toBeNull();
+  await click(part('scan'));
+  expect(part('aiUnavailable')?.textContent).toBe('intelligence.rules.aiUnavailable');
+  expect(part('rulesDegraded')).not.toBeNull();
+
+  // A host whose own learning scope disagrees with the tier this block read is the same fact: the
+  // refusal names it and the line still pairs it with the rules that keep working.
+  await act(async () => { root.render(<span />); });
+  mocks.scanRules.mockRejectedValue({ code: 'scope_not_intelligent', detail: null });
+  await renderWith({ tier: 'intelligent' });
+  await click(part('scan'));
+  expect(part('aiUnavailable')?.textContent).toBe('intelligence.rules.aiUnavailable');
+  expect(part('rulesRefusal')).not.toBeNull();
+
+  // An off switch is not this case: there no rule is injected, and the refusal line says so.
+  await act(async () => { root.render(<span />); });
+  await renderWith({ tier: 'off' });
+  expect(part('aiUnavailable')).toBeNull();
+
+  // The sentence itself has to carry both halves: what is missing, and what keeps working anyway.
+  const unavailable = (englishRules() as { aiUnavailable: string }).aiUnavailable;
+  expect(unavailable).toMatch(/AI learning is unavailable/i);
+  expect(unavailable).toMatch(/approved or wrote/i);
+  expect(unavailable).toMatch(/still in force|still injected/i);
+  expect(unavailable).not.toMatch(/no rules?\b[^.]*\b(in force|injected)\b[^.]*nothing/i);
+});
+
+it('never calls a rule command for a remote workspace', async () => {
+  await renderWith({ remote: true });
+  const refusal = part('rulesRemoteUnsupported');
+  expect(refusal?.textContent).toContain('intelligence.rules.refusal.remote_workspace_unsupported');
+  expect(refusal?.querySelector('code')?.textContent).toBe('remote_workspace_unsupported');
+  expect(part('humanRule')).toBeNull();
+  expect(part('scan')).toBeNull();
+  expect(mocks.listRuleCandidates).not.toHaveBeenCalled();
+  expect(mocks.addWorkspaceIntelligenceRule).not.toHaveBeenCalled();
+  expect(mocks.decideRuleCandidate).not.toHaveBeenCalled();
+});
+
 it('never calls a rule command on a peer surface', async () => {
   await act(async () => { activateSurface('peer:second'); });
   await render();
@@ -756,6 +1015,8 @@ it('never calls a rule command on a peer surface', async () => {
   expect(part('scan')).toBeNull();
   expect(part('rescan')).toBeNull();
   expect(part('revoke')).toBeNull();
+  expect(part('humanRule')).toBeNull();
+  expect(mocks.addWorkspaceIntelligenceRule).not.toHaveBeenCalled();
 });
 
 it('sends nothing once the tab is no longer active', async () => {

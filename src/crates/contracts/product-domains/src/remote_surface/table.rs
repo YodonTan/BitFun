@@ -122,6 +122,14 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("acknowledge_external_ecosystems_command",                    Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),
     op("activate_session_goal",                                      Unaudited,   Proxied,          HANDLED),
     op("add_skill",                                                  Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
+    // A human rule is written into the rules store of the workspace it belongs to, beside the
+    // control record that says which model (if any) that workspace learns with. Both live on the
+    // owning machine, so this is the same `OperatorOnly` stance as the rest of the family (see the
+    // group comment at `workspace_intelligence_*`): peer hosts refuse it, and the controller never
+    // runs it locally against a peer's workspace - it forwards only to obtain the owner's explicit
+    // refusal, because a local run would answer a local reason instead. A remote workspace is still
+    // refused before any work starts.
+    op("add_workspace_intelligence_rule",                            Unsupported, OperatorOnly,     REFUSED),
     op("append_flow_chat_diagnostics",                               LocalOnly,   ControllerLocal,  REFUSED),
     op("apply_external_hook_import_command",                         Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),
     op("apply_external_mcp_import_command",                          Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),
@@ -170,6 +178,14 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("clear_project_permission_grants",                            Agnostic,    Proxied,          HANDLED),
     op("clear_session_thread_goal",                                  Unaudited,   Proxied,          HANDLED),
     op("clear_web_search_credential",                                Agnostic,    Proxied,          HANDLED),
+    // The workspace model selection is one control-record write whose answer belongs to the
+    // machine that owns the workspace: the record it edits, the storage tree beside it and the
+    // model library it resolves against all live there. `OperatorOnly`, like every other
+    // workspace-intelligence command: peer hosts refuse it, and the controller does not run it
+    // locally for a peer's workspace either, because a local run would answer a local reason
+    // ("not governed", "not found") instead of the owner's answer. A remote workspace is still
+    // refused before any work starts.
+    op("clear_workspace_intelligence_model",                         Unsupported, OperatorOnly,     REFUSED),
     op("close_workspace",                                            Routed,      Proxied,          CLI_NOT_IMPLEMENTED),
     op("compact_session",                                            Routed,      Proxied,          HANDLED),
     op("compile_workspace_latex",                                    Routed,      Proxied,          CLI_NOT_IMPLEMENTED),
@@ -472,6 +488,10 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("list_subscription_account_instances",                          LocalOnly,   Proxied,          CLI_NO_SUBSCRIPTION_ACCOUNTS),
     op("list_subscription_accounts",                                 LocalOnly,   Proxied,          CLI_NO_SUBSCRIPTION_ACCOUNTS),
     op("list_visible_subagents",                                     Routed,      Proxied,          HANDLED),
+    // The read half of the model selection: see clear_workspace_intelligence_model. It is
+    // `OperatorOnly` for the same reason - the library it lists is the owner's, and this host
+    // would otherwise answer with its own library.
+    op("list_workspace_intelligence_models",                         Unsupported, OperatorOnly,     REFUSED),
     op("load_acp_json_config",                                       Unaudited,   Proxied,          CLI_NO_ACP_CLIENT_HOST),
     op("load_agent_companion_pet_spritesheet",                       LocalOnly,   ControllerLocal,  REFUSED),
     op("load_git_repo_history",                                      Unaudited,   Proxied,          CLI_NOT_IMPLEMENTED),
@@ -726,6 +746,9 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("set_subscription_account_enabled",                             LocalOnly,   Proxied,          CLI_NO_SUBSCRIPTION_ACCOUNTS),
     op("set_tray_unread_count",                                      LocalOnly,   ControllerLocal,  REFUSED),
     op("set_workspace_icon",                                         Agnostic,    Proxied,          HANDLED),
+    // The write half of the model selection: see clear_workspace_intelligence_model. It is
+    // `OperatorOnly` for the same reason - the record it writes is the owner's.
+    op("set_workspace_intelligence_model",                           Unsupported, OperatorOnly,     REFUSED),
     op("show_agent_companion_desktop_pet",                           LocalOnly,   ControllerLocal,  REFUSED),
     op("show_main_window",                                           LocalOnly,   ControllerLocal,  REFUSED),
     op("speech_append_audio_chunk",                                  LocalOnly,   ControllerLocal,  REFUSED),
@@ -827,8 +850,18 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("workspace_file_upload",                                     Routed,    Proxied,          HANDLED),
     // Workspace intelligence settings operate on the workspace intelligence host this
     // process installed, which is a per-process owner with no remote or peer counterpart
-    // in this delivery: the remote workspace stance and both peer stances answer the
+    // in this delivery: the remote workspace stance and the peer stance answer the
     // explicit refusal, and P6 promotes them by negotiated capability.
+    //
+    // One uniform rule covers the whole family - every workspace-intelligence command,
+    // including the governance-model trio elsewhere in this table that sets and clears the
+    // workspace model - and it is `OperatorOnly`. Each of these commands is meaningful only on
+    // the host that owns that workspace's control record, its storage tree and its model
+    // library: reading or writing them anywhere else would answer a locally-derived reason
+    // ("not governed", "not found", this host's own model list) instead of the owner's answer.
+    // So the controller does not run them locally for a peer's workspace; it forwards only to
+    // obtain the owner's explicit refusal, and every peer host refuses before dispatch. The
+    // refusal therefore always comes from the owner, never from the wrong machine.
     op("workspace_intelligence_cancel_enable",                       Unsupported, OperatorOnly,     REFUSED),
     op("workspace_intelligence_confirm_enable",                      Unsupported, OperatorOnly,     REFUSED),
     op("workspace_intelligence_delete_entry",                        Unsupported, OperatorOnly,     REFUSED),

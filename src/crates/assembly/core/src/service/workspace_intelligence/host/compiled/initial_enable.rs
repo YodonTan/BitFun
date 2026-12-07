@@ -58,7 +58,7 @@ use super::super::{
 use super::support::{confirm_refusal_of, control_error_code, promoted_generation};
 use super::support::{
     anchor_error_code, anchor_root, binding_describes, expected_scope, load_model_library,
-    mutation_error_code, observe_status, redacted_marker, reserve_error_code,
+    mutation_error_code, observe_status_with_model_name, redacted_marker, reserve_error_code,
     resolution_not_consulted, status_delivery, StatusModelLibrary,
 };
 use super::tenure::{HostCore, InFlight, ScopeFacts, ScopeLookup, Tenancy};
@@ -922,11 +922,12 @@ impl WorkspaceIntelligenceHost {
     /// anchor answers `None` because no record can exist for a scope that has no
     /// storage namespace.
     ///
-    /// Delivery and model resolution come from [`status_delivery`] and [`observe_status`],
-    /// so this projection cannot claim a capability the rest of the tree does not have, and
-    /// the model library is read at most once and only for a workspace whose tier binds a
-    /// model reference. Delivery is the same fact the scoped read decision passes, and the
-    /// resolution here is the one the scoped read deliberately does not ask for.
+    /// Delivery and model resolution come from [`status_delivery`] and
+    /// [`observe_status_with_model_name`], so this projection cannot claim a capability the rest
+    /// of the tree does not have, and the model library is read at most once and only for a
+    /// workspace whose tier binds a model reference. Delivery is the same fact the scoped read
+    /// decision passes, and the resolution here is the one the scoped read deliberately does not
+    /// ask for.
     ///
     /// The returned readout carries the scope's persisted-cursor state beside the
     /// observation. It is one extra read-only read of one exact scope, taken after the
@@ -994,8 +995,8 @@ impl WorkspaceIntelligenceHost {
     /// This is the single read the two entry points above both use, so a batch and a
     /// single-workspace call cannot diverge in what they observe. The persisted-cursor
     /// state is read here, once, for the one scope that resolved: it runs after
-    /// `observe_status`, outside every book lock, reservation slot and enable path, so
-    /// neither a projection nor a slow record read can widen a critical section. A
+    /// `observe_status_with_model_name`, outside every book lock, reservation slot and enable
+    /// path, so neither a projection nor a slow record read can widen a critical section. A
     /// workspace this host cannot name a scope for answers `Ok(None)` and reads no
     /// cursor at all.
     async fn control_observation_of(
@@ -1013,16 +1014,18 @@ impl WorkspaceIntelligenceHost {
         // the host/scopes mismatch `observe` can report is unreachable here; the
         // mapping below keeps it fail-closed instead of unwrapping.
         let control = WorkspaceIntelligenceControl::for_host(&self.core.paths, host);
-        let observation = observe_status(&control, &scope, library, load_model_library)
-            .await
-            .map_err(|_| {
-                InitialEnableRefusal::Host(WorkspaceIntelligenceHostReason::ControlUnreadable)
-            })?;
+        let (observation, model_name) =
+            observe_status_with_model_name(&control, &scope, library, load_model_library)
+                .await
+                .map_err(|_| {
+                    InitialEnableRefusal::Host(WorkspaceIntelligenceHostReason::ControlUnreadable)
+                })?;
         // One exact-scope read of the persisted cursor, beside the record it belongs
         // to: state only, and never a value, a token or a path.
         let cursor = read_persisted_cursor(&self.core.paths, &scope).await;
         Ok(Some(ScopeStatusReadout {
             observation: Some(observation),
+            model_name,
             cursor,
         }))
     }

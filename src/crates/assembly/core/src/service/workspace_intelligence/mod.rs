@@ -534,7 +534,13 @@ pub use app::{
     MigrationDecisionInput, MigrationReport, OfflineMergeProposalView, OfflineMergeView,
     PersistedCursorReport, RescanReport, RescanStoreReport, SavedPolicyReport, ScanReport,
     WorkspaceIntelligenceApp, WorkspaceIntelligenceAppStatus, WorkspaceIntelligenceScopeStatus,
+    WorkspaceModelBindingView, WorkspaceModelOptionView, WorkspaceModelSelectionReport,
+    WorkspaceRuleAddView,
     MERGE_DEADLINE, MERGE_NO_PENDING_CODE,
+    MODEL_LIBRARY_UNAVAILABLE_CODE, MODEL_SELECTION_BLANK_CODE, MODEL_SELECTION_BOUND_CODE,
+    MODEL_SELECTION_CLEARED_CODE, MODEL_SELECTION_NOTHING_SELECTED_CODE,
+    MODEL_SELECTION_UNRESOLVABLE_CODE,
+    RULE_ADDED_CODE, RULE_ALREADY_ADDED_CODE, RULE_SCOPE_OFF_CODE,
 };
 
 #[cfg(test)]

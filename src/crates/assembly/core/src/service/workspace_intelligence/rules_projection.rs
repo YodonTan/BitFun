@@ -595,6 +595,44 @@ mod tests {
         );
     }
 
+    /// Blocks the regression where a saturated section silently swallows the next rule: the delivery
+    /// is complete, the append has room for nothing, and a 1 KiB statement - the largest a human rule
+    /// can be - is refused whole.
+    ///
+    /// This pins the projection half of the fact; what the injection path then does with an omission
+    /// is its own test.
+    #[test]
+    fn a_saturated_section_cannot_append_a_one_kibibyte_rule() {
+        // Two rules fill the bound and leave 166 bytes: head 20 + (8192 + 3) + (8000 + 3) = 16218.
+        let filled = vec![
+            (String::from("cand-wide"), format!("wide-{}", "x".repeat(8187))),
+            (
+                String::from("cand-narrow"),
+                format!("narrow-{}", "y".repeat(7993)),
+            ),
+        ];
+        let projection = project_current(&filled, 1);
+        assert!(projection.is_complete(), "the delivered section carries both rules");
+        let delivered = projection.section.expect("the section renders");
+        let free = MAX_PROJECTED_BYTES - delivered.text.len();
+        assert_eq!(free, 166, "the saturated section leaves less than one human rule");
+
+        // The largest statement a human rule may carry: MAX_HUMAN_RULE_BYTES = 1024, so its line is
+        // 1027 bytes and cannot fit the 166 that are left.
+        let mut saturated = filled.clone();
+        saturated.push((String::from("cand-human"), format!("human-{}", "h".repeat(1018))));
+        let tail = append_only_tail(Some(&delivered), &saturated, &[], 2);
+
+        assert_eq!(tail.omitted, 1, "the human rule does not fit the saturated tail");
+        assert_eq!(tail.text, None, "nothing at all can be appended");
+        assert!(tail.appended.is_empty());
+        assert_eq!(
+            tail.code(),
+            APPEND_BOUND_CODE,
+            "the tail reports its own shortfall instead of appearing to have delivered it"
+        );
+    }
+
     /// Blocks the regression where the rendering depends on hash iteration order or on anything
     /// else a second call would not reproduce.
     #[test]

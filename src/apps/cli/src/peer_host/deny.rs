@@ -166,4 +166,30 @@ mod tests {
             assert!(is_cli_unsupported_command(command), "{command}");
         }
     }
+
+    /// The governance-model commands are answered by the machine that owns the workspace, so a
+    /// CLI peer host refuses them like every other workspace-intelligence command: the registry's
+    /// `OperatorOnly` stance reaches this predicate, and "refused" is not "not implemented here".
+    ///
+    /// This is the stance change the registry rows made - they used to be `ControllerLocal`. The
+    /// refusal itself is unchanged, which is the point: both stances refuse, and only the reason
+    /// the controller does not run them locally differs.
+    #[test]
+    fn governance_model_commands_are_refused_on_the_peer() {
+        for command in [
+            "clear_workspace_intelligence_model",
+            "list_workspace_intelligence_models",
+            "set_workspace_intelligence_model",
+        ] {
+            assert!(
+                is_local_only_command(command),
+                "{command} is refused before dispatch on a peer host"
+            );
+            assert!(
+                !is_cli_unsupported_command(command),
+                "{command} is refused because it belongs to the owner, not because this host \
+                 lacks the capability"
+            );
+        }
+    }
 }

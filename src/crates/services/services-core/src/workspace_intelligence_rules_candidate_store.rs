@@ -19,6 +19,10 @@
 //!   candidate cites, each with its own `source_kind` so a prompt identity and an answer identity
 //!   stay distinguishable;
 //! - the candidate's own aggregate `source_kind` (see [`PendingCandidate::source_kind`]);
+//! - its `origin` - [`CandidateOrigin::Ai`] when a model proposed the rule, [`CandidateOrigin::Human`]
+//!   when a human typed it. The field is additive: a document written before it existed carries no
+//!   `origin` key and reads as `ai`, and an AI candidate is still written without the key, so an
+//!   AI-only document keeps exactly the bytes and the shape earlier builds wrote;
 //! - the acceptance facts a later approval has to check: `control_generation`, `model_id` and
 //!   `source_revision`, all stored and never interpreted here;
 //! - `state` - pending, approved or rejected - and the file revision the decision was taken at.
@@ -54,6 +58,25 @@
 //! [`CandidatesRefusal::DecisionConflict`] and zero write. Only a human revoke withdraws an
 //! approval: a dedup verdict never does, and it can retire a *proposal* only. Nothing here revives a
 //! rejected or revoked candidate, or lets a decision be "moved" to another revision.
+//!
+//! # Human-written rules
+//!
+//! [`append_human_rule`] is the one entry that records an effective rule without a model: the text
+//! lands [`CandidateState::Approved`] with `origin = `[`CandidateOrigin::Human`], so a rule a human
+//! typed needs no classification, no merge and no approval step. It is bounded so that the **front**
+//! projection can always carry it: at most [`MAX_HUMAN_RULES`] rules of at most
+//! [`MAX_HUMAN_RULE_BYTES`] bytes, totalling at most [`MAX_HUMAN_RULES_BYTES`], which is 8260 bytes
+//! of projected section including the head and the per-line markdown - comfortably inside the
+//! projection's 16 KiB budget. Exceeding a cap is a refusal, never a silent truncation, and human
+//! rules lead the effective set so that budget can only ever drop a model-proposed rule there. An
+//! append to an already saturated delivered section has no such room (it omits whole rules and says
+//! so); the injection path answers that with a front rebuild, which is where this guarantee holds.
+//!
+//! A rule a human wrote is immune to the learning path: a dedup verdict can retire a *proposal* that
+//! restates it (the human rule stays exactly as it is), an offline merge can only apply a pending
+//! proposal so it can never name a human rule, and a rollback skips human candidates explicitly.
+//! Only [`decide_candidate`] with [`CandidateDecision::Revoke`] takes one out of force, and that is
+//! terminal: the identical text written again is a replay of the revoked candidate, not a new rule.
 //!
 //! # Retention
 //!
@@ -134,7 +157,42 @@ pub const MAX_MERGE_REASON_BYTES: usize = 128;
 /// Most candidate ids one merge record may carry, applied and proposed together.
 pub const MAX_MERGE_ENTRIES: usize = 256;
 
+/// Longest accepted human-written rule statement in bytes.
+///
+/// It is far below [`MAX_RULE_TEXT_BYTES`] because a human rule reaches the projection directly:
+/// nothing classifies, merges or condenses it, so the statement itself must be a size a projected
+/// section can always carry.
+pub const MAX_HUMAN_RULE_BYTES: usize = 1024;
+
+/// Most human-written rules one scope may hold in force.
+pub const MAX_HUMAN_RULES: usize = 16;
+
+/// Total bytes of human-written rule text one scope may hold in force.
+///
+/// # Why these three numbers
+///
+/// The projection's section budget is 16 KiB and counts the section text: the `## Workspace rules`
+/// head (18 bytes) plus its two separating newlines, then one `- <text>\n` line per rule, so three
+/// bytes of markdown overhead per rule. A scope holding the maximum number of maximum-length human
+/// rules therefore projects `20 + 8192 + 16 * 3 = 8260` bytes, which leaves 8124 bytes of the
+/// budget for model-proposed rules. Exceeding any cap is
+/// [`CandidatesRefusal::HumanRuleLimitReached`] or [`CandidatesRefusal::HumanRuleTooLong`], never a
+/// silent truncation.
+///
+/// What the caps guarantee is the **front** projection - the one a first turn and a post-compaction
+/// rebuild render - where human rules lead the effective set, so this budget is spent on them first
+/// and they can never be the rules the bound drops. They do not, on their own, guarantee that a rule
+/// added to a *saturated* delivered section is appended: an append has only the bytes the delivered
+/// text left over, so it can omit a rule whole (it reports that as `append_bound_reached`). The
+/// injection path answers such an omission by marking the Session for a front rebuild, which is where
+/// the ordering guarantee applies again; nothing here relies on the append having room.
+pub const MAX_HUMAN_RULES_BYTES: usize = 8 * 1024;
+
 /// What kind of input one identity, or one candidate as a whole, comes from.
+///
+/// [`Self::Human`] is only ever the *aggregate* kind of a rule a human typed into the workspace: a
+/// provenance identity is a prompt or an answer and never a human rule, because a human rule cites
+/// no Session input at all. No code path produces a human identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateSourceKind {
@@ -142,6 +200,8 @@ pub enum CandidateSourceKind {
     Prompt,
     /// An answer the human gave to a question.
     Answer,
+    /// A rule the human typed in the workspace, resting on no Session input.
+    Human,
 }
 
 impl CandidateSourceKind {
@@ -150,7 +210,47 @@ impl CandidateSourceKind {
         match self {
             Self::Prompt => "prompt",
             Self::Answer => "answer",
+            Self::Human => "human",
         }
+    }
+}
+
+/// Who produced one rule.
+///
+/// The origin is a stored fact, not a write-time argument a reader re-derives: it decides whether a
+/// rule may be retired by a classifier, applied by an offline merge, or undone by a rollback. A
+/// document written before this field existed carries no origin, and its rules are [`Self::Ai`] —
+/// the historical meaning — so an upgrade never reinterprets a stored rule.
+///
+/// [`Self::Ai`] is the default *and* the serialization skip: an AI document is written without the
+/// field, so its bytes are exactly the shape older builds wrote and read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateOrigin {
+    /// A model proposed the rule from a Session's prompts or answers.
+    #[default]
+    Ai,
+    /// A human typed the rule into the workspace; no model took part.
+    Human,
+}
+
+impl CandidateOrigin {
+    /// Stable machine-readable code, safe for logs and diagnostics.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Ai => "ai",
+            Self::Human => "human",
+        }
+    }
+
+    /// Whether a model produced this rule.
+    pub fn is_ai(self) -> bool {
+        matches!(self, Self::Ai)
+    }
+
+    /// Whether a human wrote this rule.
+    pub fn is_human(self) -> bool {
+        matches!(self, Self::Human)
     }
 }
 
@@ -305,6 +405,13 @@ pub struct StoredCandidate {
     pub provenance: Vec<CandidateProvenance>,
     /// The kind of input this candidate as a whole comes from.
     pub source_kind: CandidateSourceKind,
+    /// Who produced this rule.
+    ///
+    /// An AI candidate omits the key, so an AI-only document keeps exactly the shape earlier builds
+    /// wrote and can still read; a human rule states `human` and an earlier build refuses the
+    /// document as one it does not know instead of misreading it.
+    #[serde(default, skip_serializing_if = "origin_is_ai")]
+    pub origin: CandidateOrigin,
     /// Existing rules this candidate conflicts with.
     pub conflict_target_ids: Vec<String>,
     /// Control generation the recording caller stated; stored, never interpreted here.
@@ -453,7 +560,8 @@ pub struct RetiredRule {
 /// The approved candidates of one scope, folded through the increment log.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffectiveRuleSet {
-    /// Rules a projection may carry, in recording order.
+    /// Rules a projection may carry: human-written rules first, then model-proposed ones, each
+    /// group in recording order.
     pub effective: Vec<EffectiveRule>,
     /// Proposals a verdict retired, in recording order. They stay pending.
     pub retired: Vec<RetiredRule>,
@@ -578,6 +686,12 @@ pub enum CandidatesRefusal {
     PlanConflict,
     /// The named record is already a rollback and cannot be rolled back again.
     RollbackNotAllowed,
+    /// A human rule is blank or whitespace only.
+    BlankRule,
+    /// A human rule exceeds [`MAX_HUMAN_RULE_BYTES`].
+    HumanRuleTooLong,
+    /// The scope already holds [`MAX_HUMAN_RULES`] rules, or [`MAX_HUMAN_RULES_BYTES`] of their text.
+    HumanRuleLimitReached,
 }
 
 impl CandidatesRefusal {
@@ -594,6 +708,9 @@ impl CandidatesRefusal {
             Self::MergeNotFound => "merge_not_found",
             Self::PlanConflict => "plan_conflict",
             Self::RollbackNotAllowed => "rollback_not_allowed",
+            Self::BlankRule => "blank_rule",
+            Self::HumanRuleTooLong => "rule_too_long",
+            Self::HumanRuleLimitReached => "human_rule_limit_reached",
         }
     }
 }
@@ -773,11 +890,12 @@ const INCREMENT_FIELDS: [&str; 6] = [
 ];
 
 /// The candidate field names this build knows.
-const CANDIDATE_FIELDS: [&str; 10] = [
+const CANDIDATE_FIELDS: [&str; 11] = [
     "candidate_id",
     "rule_text",
     "provenance",
     "source_kind",
+    "origin",
     "conflict_target_ids",
     "control_generation",
     "model_id",
@@ -875,6 +993,7 @@ pub async fn record_pending_candidates(
                 rule_text: pending.rule_text.clone(),
                 provenance: pending.provenance.clone(),
                 source_kind: pending.source_kind(),
+                origin: CandidateOrigin::Ai,
                 conflict_target_ids: pending.conflict_target_ids.clone(),
                 control_generation,
                 model_id: model_id.to_string(),
@@ -892,6 +1011,101 @@ pub async fn record_pending_candidates(
     document.candidates.extend(additions);
     document.control_generation = control_generation;
     let revision = write_document(&path, &mut document).await?;
+    Ok(CandidatesOutcome::Applied { revision })
+}
+
+/// Appends one rule a human typed, already in force.
+///
+/// This is the one entry that records an effective rule without a model, a classification or a
+/// decision: the human's own statement is the authority, so the rule lands
+/// [`CandidateState::Approved`] with `origin = `[`CandidateOrigin::Human`] and cites no Session
+/// input. Nothing here resolves a model, classifies, merges or injects.
+///
+/// - the text is stored **verbatim**: it is not trimmed, normalised or deduplicated against the
+///   rules already stored, because a human rule is the text the human wrote;
+/// - only a blank or whitespace-only text is refused, with [`CandidatesRefusal::BlankRule`]; a text
+///   longer than [`MAX_HUMAN_RULE_BYTES`] is [`CandidatesRefusal::HumanRuleTooLong`]; and a scope
+///   already holding [`MAX_HUMAN_RULES`] rules or [`MAX_HUMAN_RULES_BYTES`] of their text is
+///   [`CandidatesRefusal::HumanRuleLimitReached`]. Every refusal writes nothing at all;
+/// - the id is content-addressed over the text, so writing the identical rule again is a replay of
+///   the same candidate rather than a second copy of it. That is identity, not semantic dedup: two
+///   differently worded rules saying the same thing are two rules, because only a model may call
+///   them equivalent and a model never decides what a human wrote;
+/// - the caps count the rules currently *in force*, so a revoked human rule releases its slot while
+///   its record stays exactly as it was.
+///
+/// A rollback, a dedup verdict and an offline merge never touch a human rule: the first two can only
+/// act on approvals a merge made, and a merge can only apply a pending proposal. Only
+/// [`decide_candidate`] with [`CandidateDecision::Revoke`] takes a human rule out of force, and that
+/// is terminal.
+pub async fn append_human_rule(
+    root: &Path,
+    scope: &str,
+    workspace_id: &str,
+    control_generation: u64,
+    rule_text: &str,
+) -> Result<CandidatesOutcome, CandidatesError> {
+    let path = candidate_path(root, scope)?;
+    if rule_text.trim().is_empty() {
+        return Ok(CandidatesOutcome::Rejected(CandidatesRefusal::BlankRule));
+    }
+    if rule_text.len() > MAX_HUMAN_RULE_BYTES {
+        return Ok(CandidatesOutcome::Rejected(
+            CandidatesRefusal::HumanRuleTooLong,
+        ));
+    }
+    let candidate_id = content_digest(rule_text, &[]);
+    let _lock = JsonFileStore.acquire_cross_process_lock(&path).await?;
+    let mut document = match load(&path, scope, workspace_id).await? {
+        Some(document) => document,
+        None => new_document(scope, workspace_id, control_generation),
+    };
+    if document
+        .candidates
+        .iter()
+        .any(|stored| stored.candidate_id == candidate_id)
+    {
+        // The same text is the same candidate whatever state it is in: re-writing it writes nothing
+        // and never revives a revoked or rejected rule.
+        return Ok(CandidatesOutcome::Replayed {
+            revision: document.file_revision,
+        });
+    }
+    let in_force: Vec<&StoredCandidate> = document
+        .candidates
+        .iter()
+        .filter(|stored| stored.origin.is_human() && stored.state == CandidateState::Approved)
+        .collect();
+    let in_force_bytes: usize = in_force.iter().map(|stored| stored.rule_text.len()).sum();
+    let over_cap = in_force.len() >= MAX_HUMAN_RULES
+        || in_force_bytes + rule_text.len() > MAX_HUMAN_RULES_BYTES;
+    if over_cap {
+        return Ok(CandidatesOutcome::Rejected(
+            CandidatesRefusal::HumanRuleLimitReached,
+        ));
+    }
+    let decided_at_revision = document
+        .file_revision
+        .checked_add(1)
+        .ok_or_else(|| CandidatesError::CounterOverflow {
+            path: path.to_path_buf(),
+        })?;
+    document.candidates.push(StoredCandidate {
+        candidate_id,
+        rule_text: rule_text.to_string(),
+        provenance: Vec::new(),
+        source_kind: CandidateSourceKind::Human,
+        origin: CandidateOrigin::Human,
+        conflict_target_ids: Vec::new(),
+        control_generation,
+        model_id: String::new(),
+        source_revision: String::new(),
+        state: CandidateState::Approved,
+        decided_at_revision: Some(decided_at_revision),
+    });
+    document.control_generation = control_generation;
+    let revision = write_document(&path, &mut document).await?;
+    debug_assert_eq!(revision, decided_at_revision);
     Ok(CandidatesOutcome::Applied { revision })
 }
 
@@ -986,10 +1200,11 @@ pub async fn decide_candidate(
     Ok(CandidatesOutcome::Applied { revision })
 }
 
-/// Reads the approved candidates of one scope, in recording order.
+/// Reads the approved candidates of one scope.
 ///
 /// Only approvals are effective: a pending proposal and a rejected one are absent, so a projection
-/// built from this list can never carry something a human did not approve.
+/// built from this list can never carry something a human did not approve. A rule a human wrote
+/// comes first, then the model-proposed rules, each group in recording order.
 pub async fn read_effective(
     root: &Path,
     scope: &str,
@@ -1162,6 +1377,10 @@ pub async fn read_increments(
 /// 5. The walk is ordered and consults only the document, so the fold is deterministic for one
 ///    document and one log, and it never depends on the wall clock, on a revision or on the order
 ///    the increments arrived in beyond their own sequence.
+/// 6. A rule a human wrote leads the list, and each origin group keeps recording order. The
+///    projection counts its section's bytes and omits whole rules once the budget is spent, so the
+///    ordering is what keeps that bound from ever dropping a human rule in favour of a
+///    model-proposed one. The human caps bound what still fits (see [`MAX_HUMAN_RULES_BYTES`]).
 pub async fn read_effective_set(
     root: &Path,
     scope: &str,
@@ -1183,10 +1402,23 @@ pub async fn read_effective_set(
             verdicts.insert(increment.candidate_id.as_str(), increment);
         }
     }
-    // Rule 1 and 2: every approval is in force, in recording order, and no verdict removes one.
+    // Rule 1 and 2: every approval is in force, and no verdict removes one. A rule a human wrote
+    // comes first, and each group keeps recording order: the projection counts the section's bytes
+    // and omits whole rules when the budget runs out, so ordering the human rules in front is what
+    // guarantees the bound can only ever drop a model-proposed rule, never one the human typed.
     let mut set = EffectiveRuleSet::default();
     let mut effective: BTreeSet<&str> = BTreeSet::new();
-    for candidate in &document.candidates {
+    let human_first = document
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.origin.is_human())
+        .chain(
+            document
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.origin.is_ai()),
+        );
+    for candidate in human_first {
         if candidate.state != CandidateState::Approved {
             continue;
         }
@@ -1406,6 +1638,12 @@ pub async fn rollback_offline_merge(
                 path: path.to_path_buf(),
             });
         };
+        if candidate.origin.is_human() {
+            // A rollback undoes approvals a merge made. A rule a human typed was approved by the
+            // human, not by a merge, so no rollback record can take it out of force - even if one
+            // somehow named it.
+            continue;
+        }
         if candidate.state == CandidateState::Approved {
             // A rollback undoes a merge's own approval, never a decision a human took after it: a
             // revoked or rejected rule keeps its decision, because both are terminal here.
@@ -1606,6 +1844,14 @@ fn checkpoint(document: &CandidatesDocument) -> Result<String, CandidatesError> 
     let bytes = serde_json::to_vec(&body).map_err(CandidatesError::Encode)?;
     let digest = Sha256::digest(&bytes);
     Ok(format!("{digest:x}"))
+}
+
+/// Whether one stored origin is the default one, which is written without its key.
+///
+/// It takes a reference because serde's `skip_serializing_if` passes one, and it is a free function
+/// rather than a method on [`CandidateOrigin`] so the type itself stays a plain `Copy` value.
+fn origin_is_ai(origin: &CandidateOrigin) -> bool {
+    origin.is_ai()
 }
 
 /// The refusal one proposed candidate earns before it can be recorded, if any.
@@ -3570,5 +3816,465 @@ mod tests {
             .expect("an absent document is an empty map")
             .is_empty());
         assert!(!scoped_path(root.path(), SCOPE).exists(), "nothing is created");
+    }
+
+    // ---- Human-written rules --------------------------------------------------------------
+
+    async fn add_human(root: &Path, rule_text: &str) -> CandidatesOutcome {
+        append_human_rule(root, SCOPE, WORKSPACE, GENERATION, rule_text)
+            .await
+            .expect("append a human rule")
+    }
+
+    async fn revision_of(root: &Path) -> Value {
+        document(root, SCOPE).await["file_revision"].clone()
+    }
+
+    async fn candidate_of(root: &Path, candidate_id: &str) -> StoredCandidate {
+        stored(root)
+            .await
+            .candidates
+            .into_iter()
+            .find(|candidate| candidate.candidate_id == candidate_id)
+            .expect("the candidate is stored")
+    }
+
+    /// A human rule is effective the moment it is written: no approval, no model and no proposal
+    /// step stands between the human and the rule, and the text is kept exactly as typed.
+    #[tokio::test]
+    async fn a_human_rule_is_approved_and_effective_at_once() {
+        let root = temp_root();
+        let text = "  Always run the focused test first.  ";
+
+        let revision = applied(add_human(root.path(), text).await);
+
+        assert_eq!(revision, 1, "the first write is the first revision");
+        let snapshot = stored(root.path()).await;
+        assert_eq!(snapshot.candidates.len(), 1);
+        let stored_candidate = &snapshot.candidates[0];
+        assert_eq!(
+            stored_candidate.rule_text, text,
+            "the text is stored verbatim: no trimming, no normalisation"
+        );
+        assert_eq!(stored_candidate.origin, CandidateOrigin::Human);
+        assert_eq!(stored_candidate.source_kind, CandidateSourceKind::Human);
+        assert_eq!(stored_candidate.state, CandidateState::Approved);
+        assert_eq!(stored_candidate.decided_at_revision, Some(1));
+        assert!(
+            stored_candidate.provenance.is_empty(),
+            "a human rule cites no Session input"
+        );
+        assert_eq!(stored_candidate.model_id, "", "no model produced it");
+        assert_eq!(stored_candidate.candidate_id, content_digest(text, &[]));
+        assert_eq!(
+            effective(root.path()).await,
+            vec![(stored_candidate.candidate_id.clone(), text.to_string())]
+        );
+    }
+
+    /// One text is one rule: writing the identical rule again is a replay of the same
+    /// content-addressed candidate, never a second copy of the text.
+    #[tokio::test]
+    async fn an_identical_human_rule_is_a_replay() {
+        let root = temp_root();
+        let text = "prefer the smallest change that works";
+        let first = applied(add_human(root.path(), text).await);
+
+        let second = replayed(add_human(root.path(), text).await);
+
+        assert_eq!(second, first, "the replay answers the revision it observed");
+        let snapshot = stored(root.path()).await;
+        assert_eq!(snapshot.candidates.len(), 1, "one text, one candidate");
+        assert_eq!(snapshot.candidates[0].state, CandidateState::Approved);
+    }
+
+    /// A blank rule is not a rule: it is refused before any write, so a refusal never creates the
+    /// document let alone an approved rule inside it.
+    #[tokio::test]
+    async fn a_blank_human_rule_is_refused_and_nothing_is_created() {
+        let root = temp_root();
+        for text in ["", "   ", "\n\t ", " \r\n "] {
+            assert_eq!(
+                refusal(add_human(root.path(), text).await),
+                CandidatesRefusal::BlankRule,
+                "text {text:?} is blank"
+            );
+        }
+        assert!(
+            !scoped_path(root.path(), SCOPE).exists(),
+            "a refusal writes no document"
+        );
+    }
+
+    /// The length bound is inclusive and a refusal writes nothing at all.
+    #[tokio::test]
+    async fn an_over_long_human_rule_is_refused_and_writes_nothing() {
+        let root = temp_root();
+        applied(add_human(root.path(), "keep the suite focused").await);
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        let revision_before = revision_of(root.path()).await;
+
+        let over = "x".repeat(MAX_HUMAN_RULE_BYTES + 1);
+        assert_eq!(
+            refusal(add_human(root.path(), &over).await),
+            CandidatesRefusal::HumanRuleTooLong
+        );
+        assert_eq!(bytes(&path).await, before);
+        assert_eq!(revision_of(root.path()).await, revision_before);
+
+        let at_bound = "y".repeat(MAX_HUMAN_RULE_BYTES);
+        applied(add_human(root.path(), &at_bound).await);
+        assert_eq!(
+            candidate_of(root.path(), &content_digest(&at_bound, &[]))
+                .await
+                .rule_text
+                .len(),
+            MAX_HUMAN_RULE_BYTES,
+            "the bound is inclusive"
+        );
+    }
+
+    /// Both human caps refuse instead of truncating: a full set stays exactly as written and the
+    /// write that would exceed a cap changes no byte.
+    #[tokio::test]
+    async fn the_human_rule_caps_are_refusals_not_silent_truncation() {
+        let root = temp_root();
+        for index in 0..MAX_HUMAN_RULES {
+            applied(add_human(root.path(), &format!("rule {index}")).await);
+        }
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        assert_eq!(
+            refusal(add_human(root.path(), "one rule too many").await),
+            CandidatesRefusal::HumanRuleLimitReached
+        );
+        assert_eq!(bytes(&path).await, before, "a refusal at the cap writes nothing");
+        assert_eq!(
+            effective(root.path()).await.len(),
+            MAX_HUMAN_RULES,
+            "every rule the cap accepted is still effective"
+        );
+
+        // The byte cap binds before the count cap once the rules are long: the human set is bounded
+        // in bytes as well, because it is the projected section's budget that must hold.
+        let root = temp_root();
+        let fitting = MAX_HUMAN_RULES_BYTES / MAX_HUMAN_RULE_BYTES;
+        for index in 0..fitting {
+            let widest = format!("{index:0>4}{}", "z".repeat(MAX_HUMAN_RULE_BYTES - 4));
+            assert_eq!(widest.len(), MAX_HUMAN_RULE_BYTES);
+            applied(add_human(root.path(), &widest).await);
+        }
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        assert_eq!(
+            refusal(add_human(root.path(), "w").await),
+            CandidatesRefusal::HumanRuleLimitReached
+        );
+        assert_eq!(bytes(&path).await, before);
+        assert_eq!(effective(root.path()).await.len(), fitting);
+    }
+
+    /// The three caps are chosen so a full human set can never be evicted by the projection's
+    /// section budget: the section head, the whole human text and one line of per-rule markdown
+    /// overhead all fit inside the projection's 16 KiB projection bound.
+    #[test]
+    fn the_human_caps_fit_inside_the_projected_section_bound() {
+        const PROJECTED_SECTION_BYTES: usize = 16 * 1024;
+        const SECTION_HEAD_BYTES: usize = "## Workspace rules".len() + "\n\n".len();
+        const LINE_OVERHEAD_BYTES: usize = "- ".len() + "\n".len();
+        let worst_case = SECTION_HEAD_BYTES
+            + MAX_HUMAN_RULES_BYTES
+            + MAX_HUMAN_RULES * LINE_OVERHEAD_BYTES;
+        assert!(
+            worst_case <= PROJECTED_SECTION_BYTES,
+            "a full human set must project: {worst_case} > {PROJECTED_SECTION_BYTES}"
+        );
+        assert!(MAX_HUMAN_RULE_BYTES <= MAX_RULE_TEXT_BYTES);
+        assert!(MAX_HUMAN_RULES > 0);
+    }
+
+    /// A verdict can retire a proposal, never a rule a human wrote: the AI candidate restating the
+    /// human rule is what becomes a proposal, and the human rule keeps its text and its state.
+    #[tokio::test]
+    async fn a_dedup_verdict_retires_the_ai_proposal_and_leaves_the_human_rule_intact() {
+        let root = temp_root();
+        let text = "prefer the smallest change that works";
+        applied(add_human(root.path(), text).await);
+        let human_id = stored(root.path()).await.candidates[0].candidate_id.clone();
+        let proposal = candidate(text);
+        applied(record(root.path(), &[proposal.clone()]).await);
+
+        applied(
+            record_increments(
+                root.path(),
+                &[verdict_of(
+                    &proposal.candidate_id,
+                    DedupVerdict::DuplicateOf(human_id.clone()),
+                )],
+            )
+            .await,
+        );
+
+        let set = effective_set(root.path()).await;
+        assert_eq!(
+            set.effective,
+            vec![EffectiveRule {
+                candidate_id: human_id.clone(),
+                rule_text: text.to_string(),
+            }],
+            "the human rule is the one effective rule"
+        );
+        assert_eq!(set.retired.len(), 1);
+        assert_eq!(set.retired[0].candidate_id, proposal.candidate_id);
+        assert_eq!(set.retired[0].retired_to, human_id);
+        assert_eq!(set.retired[0].verdict.code(), "duplicate_of");
+
+        let human = candidate_of(root.path(), &set.effective[0].candidate_id).await;
+        assert_eq!(human.origin, CandidateOrigin::Human);
+        assert_eq!(human.state, CandidateState::Approved);
+        assert_eq!(human.rule_text, text);
+        let ai = candidate_of(root.path(), &proposal.candidate_id).await;
+        assert_eq!(ai.origin, CandidateOrigin::Ai);
+        assert_eq!(ai.state, CandidateState::Pending, "a proposal stays pending");
+    }
+
+    /// An offline merge approves proposals and cannot reach a rule a human wrote: naming one is a
+    /// decision conflict and writes nothing.
+    #[tokio::test]
+    async fn an_offline_merge_cannot_name_a_human_rule() {
+        let root = temp_root();
+        applied(add_human(root.path(), "prefer the smallest change").await);
+        let human_id = stored(root.path()).await.candidates[0].candidate_id.clone();
+        let proposal = candidate("keep the suite focused");
+        applied(record(root.path(), &[proposal.clone()]).await);
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+
+        assert_eq!(
+            refusal(
+                record_merge(
+                    root.path(),
+                    &plan(
+                        "merge-1",
+                        &[human_id.as_str(), proposal.candidate_id.as_str()],
+                        &[]
+                    )
+                )
+                .await
+            ),
+            CandidatesRefusal::DecisionConflict
+        );
+        assert_eq!(bytes(&path).await, before, "the refusal writes nothing");
+        assert_eq!(
+            candidate_of(root.path(), &human_id).await.state,
+            CandidateState::Approved
+        );
+    }
+
+    /// A rollback undoes a merge's own approvals and stops there: a rule a human wrote keeps its
+    /// approval even when it is named by the merge the rollback walks.
+    #[tokio::test]
+    async fn a_rollback_never_withdraws_a_human_rule() {
+        let root = temp_root();
+        applied(add_human(root.path(), "prefer the smallest change").await);
+        let human_id = stored(root.path()).await.candidates[0].candidate_id.clone();
+        let proposal = candidate("keep the suite focused");
+        applied(record(root.path(), &[proposal.clone()]).await);
+        applied(
+            record_merge(
+                root.path(),
+                &plan("merge-1", &[proposal.candidate_id.as_str()], &[]),
+            )
+            .await,
+        );
+
+        applied(
+            rollback_offline_merge(root.path(), SCOPE, WORKSPACE, "merge-1")
+                .await
+                .expect("rollback the merge"),
+        );
+
+        assert_eq!(
+            candidate_of(root.path(), &human_id).await.state,
+            CandidateState::Approved,
+            "the rollback never rewrites a human rule"
+        );
+        assert_eq!(
+            candidate_of(root.path(), &proposal.candidate_id).await.state,
+            CandidateState::Pending,
+            "the merge's own approval is undone"
+        );
+        assert_eq!(
+            effective(root.path()).await,
+            vec![(human_id, "prefer the smallest change".to_string())]
+        );
+    }
+
+    /// A revoke is terminal for a human rule too: it leaves the effective set and nothing revives
+    /// it, so an approval afterwards is a conflict that changes nothing.
+    #[tokio::test]
+    async fn a_revoked_human_rule_is_terminal() {
+        let root = temp_root();
+        let text = "prefer the smallest change";
+        applied(add_human(root.path(), text).await);
+        let human_id = stored(root.path()).await.candidates[0].candidate_id.clone();
+
+        applied(decide(root.path(), &human_id, CandidateDecision::Revoke).await);
+        assert!(effective(root.path()).await.is_empty());
+
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        assert_eq!(
+            refusal(decide(root.path(), &human_id, CandidateDecision::Approve).await),
+            CandidatesRefusal::DecisionConflict
+        );
+        assert_eq!(bytes(&path).await, before);
+        assert!(effective(root.path()).await.is_empty());
+        // Writing the same text again is the same candidate, so it is a replay of the revoked one
+        // and cannot mint a second, approved copy of it.
+        replayed(add_human(root.path(), text).await);
+        assert_eq!(
+            candidate_of(root.path(), &human_id).await.state,
+            CandidateState::Revoked,
+            "the revoked rule stays revoked"
+        );
+        assert!(effective(root.path()).await.is_empty());
+    }
+
+    /// Human rules lead the effective set, so the projection's byte bound can only ever drop a
+    /// model-proposed rule: a human rule is never silently squeezed out by a long AI set.
+    #[tokio::test]
+    async fn human_rules_lead_the_effective_set() {
+        let root = temp_root();
+        let proposal = candidate("ai rule written first");
+        applied(record(root.path(), &[proposal.clone()]).await);
+        applied(decide(root.path(), &proposal.candidate_id, CandidateDecision::Approve).await);
+        applied(add_human(root.path(), "human rule written second").await);
+
+        let set = effective_set(root.path()).await;
+        assert_eq!(
+            set.effective
+                .iter()
+                .map(|rule| rule.rule_text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["human rule written second", "ai rule written first"],
+            "the human rule is in front although it was written later"
+        );
+    }
+
+    /// An AI-only document keeps exactly today's shape: no `origin` key at all, so an existing
+    /// user's document reads unchanged and an older build still reads what this build writes.
+    #[tokio::test]
+    async fn an_ai_document_keeps_todays_shape_without_an_origin_key() {
+        let root = temp_root();
+        applied(record(root.path(), &[candidate("run the focused test first")]).await);
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+
+        let written = document(root.path(), SCOPE).await;
+        let keys: BTreeSet<&str> = written["candidates"][0]
+            .as_object()
+            .expect("a candidate object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let legacy: BTreeSet<&str> = [
+            "candidate_id",
+            "rule_text",
+            "provenance",
+            "source_kind",
+            "conflict_target_ids",
+            "control_generation",
+            "model_id",
+            "source_revision",
+            "state",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys, legacy, "a pending AI candidate carries no origin key");
+
+        // A read is not a rewrite: the shape a document was written in survives being read.
+        let candidate_id = stored(root.path()).await.candidates[0].candidate_id.clone();
+        assert_eq!(stored(root.path()).await.candidates[0].origin, CandidateOrigin::Ai);
+        assert_eq!(bytes(&path).await, before);
+
+        // A settled AI candidate states its decision revision and still no origin, so the field set
+        // of a decided candidate is exactly the one an earlier build wrote.
+        applied(decide(root.path(), &candidate_id, CandidateDecision::Approve).await);
+        let settled = document(root.path(), SCOPE).await;
+        let keys: BTreeSet<&str> = settled["candidates"][0]
+            .as_object()
+            .expect("a candidate object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, legacy.into_iter().chain(["decided_at_revision"]).collect());
+        assert_eq!(
+            effective(root.path()).await,
+            vec![(candidate_id, "run the focused test first".to_string())]
+        );
+    }
+
+    /// A candidate written before `origin` existed reads as an AI candidate: the field is additive,
+    /// its default is the historical meaning, and a rewrite does not announce it - so an upgrade
+    /// never reinterprets a stored rule and an older build still reads what this build writes.
+    #[tokio::test]
+    async fn a_document_without_an_origin_field_reads_as_ai() {
+        // The legacy record shape, verbatim: nine fields for a pending record (`origin` absent), and
+        // a decided one adds `decided_at_revision`.
+        let legacy = json!({
+            "candidate_id": "cand-legacy",
+            "rule_text": "run the focused test first",
+            "provenance": [],
+            "source_kind": "prompt",
+            "conflict_target_ids": [],
+            "control_generation": GENERATION,
+            "model_id": MODEL,
+            "source_revision": "source-revision-1",
+            "state": "approved",
+        });
+        let decoded: StoredCandidate =
+            serde_json::from_value(legacy).expect("a legacy candidate decodes");
+        assert_eq!(decoded.origin, CandidateOrigin::Ai);
+        assert_eq!(decoded.decided_at_revision, None);
+        let rewritten = serde_json::to_value(&decoded).expect("a legacy candidate encodes");
+        assert!(
+            rewritten.get("origin").is_none(),
+            "an AI candidate is rewritten without the field, so the shape is unchanged"
+        );
+
+        // The same fact at document level: a document holding only AI candidates carries no
+        // `origin` key anywhere, and reading it rewrites no byte.
+        let root = temp_root();
+        applied(record(root.path(), &[candidate("run the focused test first")]).await);
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        assert!(document(root.path(), SCOPE).await["candidates"][0]
+            .get("origin")
+            .is_none());
+        let snapshot = stored(root.path()).await;
+        assert_eq!(snapshot.candidates[0].origin, CandidateOrigin::Ai);
+        assert_eq!(bytes(&path).await, before, "reading rewrites nothing");
+    }
+
+    /// A human rule is the one candidate shape that states its origin, and it survives a rewrite:
+    /// a later decision keeps the field, so the origin is a stored fact rather than a write-time
+    /// argument.
+    #[tokio::test]
+    async fn a_human_rule_states_its_origin_on_disk_and_keeps_it_across_a_rewrite() {
+        let root = temp_root();
+        applied(add_human(root.path(), "prefer the smallest change").await);
+        let human_id = stored(root.path()).await.candidates[0].candidate_id.clone();
+        applied(record(root.path(), &[candidate("keep the suite focused")]).await);
+
+        let written = document(root.path(), SCOPE).await;
+        assert_eq!(written["candidates"][0]["origin"], json!("human"));
+        assert!(written["candidates"][1].get("origin").is_none());
+
+        applied(decide(root.path(), &human_id, CandidateDecision::Revoke).await);
+        let rewritten = document(root.path(), SCOPE).await;
+        assert_eq!(rewritten["candidates"][0]["origin"], json!("human"));
+        assert_eq!(rewritten["candidates"][0]["state"], json!("revoked"));
     }
 }

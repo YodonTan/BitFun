@@ -2,12 +2,12 @@
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
   "catalogDigest": "6a6de5f67359bdd2aead1692c4afd1b748e601045004dc140dd73b92342dd2bc",
-  "commandCount": 719,
+  "commandCount": 723,
   "coverage": {
-    "commandCount": 719,
+    "commandCount": 723,
     "documentedCommandCount": 638,
-    "implementationCommandCount": 81,
-    "implementationDigest": "991996e7661a4850625c7aa5bd511d458b1fc5bea44982af48c2bb63db24c4a0"
+    "implementationCommandCount": 85,
+    "implementationDigest": "3bcea381d351b250bcaa19a92d9af6dca9c6136b3c906666be662b973f2e7aa3"
   },
   "commands": [
     {
@@ -407,6 +407,18 @@
       "sourceFile": "src/apps/desktop/src/api/skill_api.rs",
       "signature": "fn add_skill( _state: State<'_, AppState>, source_path: String, level: String, workspace_id: Option<String>, workspace_path: Option<String>, source_key: Option<String>, target_name: Option<String>, expected_source_fingerprint: Option<String>, ) -> Result<String, String>",
       "remoteWorkspacePolicy": "LegacyUnaudited"
+    },
+    {
+      "id": "add_workspace_intelligence_rule",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::add_workspace_intelligence_rule",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn add_workspace_intelligence_rule( _state: State<'_, AppState>, request: AddWorkspaceRuleRequest, ) -> Result<WorkspaceRuleAddView, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
       "id": "append_flow_chat_diagnostics",
@@ -1183,6 +1195,18 @@
       "sourceFile": "src/apps/desktop/src/api/config_api.rs",
       "signature": "fn clear_web_search_credential( _state: State<'_, AppState>, request: openbitfun_core::service::web_search::ClearWebSearchCredentialRequest, ) -> Result<openbitfun_core::service::web_search::WebSearchCredentialStatus, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "clear_workspace_intelligence_model",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::clear_workspace_intelligence_model",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn clear_workspace_intelligence_model( _state: State<'_, AppState>, request: ClearWorkspaceModelRequest, ) -> Result<WorkspaceModelSelectionResponse, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
       "id": "close_workspace",
@@ -5631,6 +5655,18 @@
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
+      "id": "list_workspace_intelligence_models",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::list_workspace_intelligence_models",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn list_workspace_intelligence_models( _state: State<'_, AppState>, request: ListWorkspaceModelsRequest, ) -> Result<WorkspaceModelsResponse, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
+    },
+    {
       "id": "load_acp_json_config",
       "moduleId": "acp_client",
       "capabilityId": "setting.tools.acp",
@@ -9559,6 +9595,18 @@
       "sourceFile": "src/apps/desktop/src/api/commands.rs",
       "signature": "fn set_workspace_icon( state: State<'_, AppState>, request: openbitfun_core::service::workspace::SetWorkspaceIconRequest, ) -> Result<openbitfun_core::service::workspace::WorkspaceIconSnapshot, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "set_workspace_intelligence_model",
+      "moduleId": "workspace_intelligence",
+      "capabilityId": null,
+      "capabilityIds": [],
+      "documentedItemIds": [],
+      "visibility": "internal",
+      "rustPath": "api::workspace_intelligence_api::set_workspace_intelligence_model",
+      "sourceFile": "src/apps/desktop/src/api/workspace_intelligence_api.rs",
+      "signature": "fn set_workspace_intelligence_model( _state: State<'_, AppState>, request: SetWorkspaceModelRequest, ) -> Result<WorkspaceModelSelectionResponse, WorkspaceIntelligenceCommandError>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
       "id": "show_agent_companion_desktop_pet",

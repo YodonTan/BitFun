@@ -16,7 +16,7 @@
       "model_ref_unresolved": "模型參照未解析",
       "control_unreadable": "設定無法讀取"
     },
-    "baselineNote": "基礎模式已啟用；目前不執行 AI 治理任務。",
+    "baselineNote": "基礎模式已啟用：AI 學習處於關閉狀態，你已批准或自己撰寫的規則仍然會被注入。",
     "aiNotDelivered": "此版本尚未交付 AI 治理能力。",
     "degraded": "已降級",
     "bindingReviewRequired": "執行綁定待複核",
@@ -108,10 +108,39 @@
         "gap": "缺口"
       }
     },
+    "model": {
+      "label": "治理模型",
+      "noneSelected": "未選擇（無智慧）",
+      "notReported": "本次宿主未回報",
+      "bound": "已綁定",
+      "degraded": "已降級：此模型目前無法使用。模型參照會保留，在它恢復可用或你選擇另一個模型之前，AI 無法學習新規則。已生效的規則仍然會被注入。",
+      "remoteUnsupported": "此專案位於另一台機器上，此版本無法讀取或變更它的治理模型。",
+      "selectLabel": "選擇治理模型",
+      "placeholder": "選擇模型",
+      "unavailableSuffix": "{{model}}（無法使用）",
+      "noOptions": "本次宿主沒有可選擇的模型。",
+      "optionsFailed": "無法讀取模型清單（{{reason}}）。",
+      "clear": "清除模型",
+      "clearAria": "清除治理模型 {{model}}",
+      "clearTitle": "清除治理模型？",
+      "clearMessage": "此專案會保留你已批准或自己撰寫的規則，它們仍然生效並被注入。清除模型只會停止此專案的 AI 學習，直到重新選擇治理模型。",
+      "clearConfirm": "清除模型",
+      "failed": "無法變更模型（{{reason}}）。",
+      "failureCode": "代碼",
+      "code": {
+        "bound": "已選擇模型。現在 AI 可以為此專案學習規則。",
+        "cleared": "模型已清除。在重新選擇模型之前，此專案的 AI 學習處於關閉狀態，而已生效的規則仍然會被注入。",
+        "nothing_selected": "沒有已選擇的模型，因此無需清除。",
+        "selection_unresolvable": "此模型目前無法使用，因此沒有做任何變更。",
+        "blank_model_reference": "宿主沒有收到模型參照，因此沒有做任何變更。",
+        "other": "宿主回報了 {{code}}。"
+      }
+    },
     "rules": {
       "title": "已學習的規則",
-      "description": "掃描會讀取本專案的會話並提出規則。只有你批准的候選才會成為規則，此檢視不會發布或套用任何內容。",
-      "noBackgroundLearning": "只有你發起掃描或重新掃描時才會學習規則：不會定時掃描，不會在開啟工作區時掃描，也不會在你工作期間掃描；規則只有在你批准後才會生效。",
+      "description": "掃描會讀取本專案的會話並提出規則。只有你批准的候選才會成為規則。你自己撰寫的規則在加入後立即生效。",
+      "noBackgroundLearning": "只有你發起掃描或重新掃描時才會學習規則：不會定時掃描，不會在開啟工作區時掃描，也不會在你工作期間掃描；學習到的規則只有在你批准後才會生效。",
+      "aiUnavailable": "此專案目前無法進行 AI 學習：未選擇治理模型，或所選模型目前無法使用。你已批准或自己撰寫的規則仍然生效，並且仍在被注入。",
       "scan": "執行掃描",
       "rescan": "重新掃描",
       "rescanHint": "重新掃描只會丟棄本專案已累積的學習進度，已批准的規則和待確認的候選都會保留。",
@@ -135,6 +164,21 @@
       "sourceKind": {
         "prompt": "來自提問",
         "answer": "來自回答"
+      },
+      "origin": {
+        "human": "你撰寫的",
+        "ai": "AI 學習的"
+      },
+      "human": {
+        "inputLabel": "規則內容",
+        "placeholder": "撰寫一條規則",
+        "add": "加入規則",
+        "hint": "你撰寫的規則立即生效，且不需要模型。只要此專案開啟工作區智慧，它就會為此專案注入，與 AI 學習是否可用無關。",
+        "added": "規則已加入，現在已生效。",
+        "tooLong": "這條規則太長了，請縮短後重試。",
+        "limitReached": "此專案由你撰寫的規則已達到此版本允許的數量上限。",
+        "off": "此專案的工作區智慧已關閉，因此無法在此撰寫規則。請先開啟。",
+        "otherCode": "宿主回報了 {{code}}。"
       },
       "modelValue": "模型 {{model}}",
       "approve": "批准",
@@ -203,13 +247,18 @@
       },
       "refusal": {
         "remote_workspace_unsupported": "此專案位於另一台機器上，此版本無法為它掃描或學習規則。",
-        "scope_not_intelligent": "規則學習需要先為此專案開啟工作區智慧，目前為關閉狀態。"
+        "scope_not_intelligent": "AI 學習需要為此專案同時具備工作區智慧與治理模型，目前缺少其中之一。",
+        "scope_not_intelligent_off": "此專案未開啟工作區智慧，因此不會進行 AI 學習，也不會注入任何規則。請先開啟。",
+        "scope_not_intelligent_baseline": "此專案的工作區智慧已開啟，但尚未選擇治理模型，因此 AI 無法在此學習新規則。請先選擇模型；你已批准或自己撰寫的規則仍然會被注入。"
+      },
+      "failure": {
+        "modelUnresolvable": "為此專案選擇的治理模型目前無法使用，因此在它恢復可用或你選擇另一個模型之前不會學習規則。已批准的規則會保留。"
       },
       "code": {
         "generated": "已產生",
         "no_candidates": "未發現候選",
         "no_input": "沒有新的內容可讀取",
-        "model_unresolvable": "無法解析出模型",
+        "model_unresolvable": "治理模型目前無法使用",
         "scope_busy": "此專案正忙",
         "scope_not_intelligent": "此專案未開啟智慧",
         "invalid_reply": "模型的回覆無法使用",
