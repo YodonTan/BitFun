@@ -1316,6 +1316,7 @@ mod tests {
             gap: None,
             deferred: true,
             raw_limit_reached: false,
+            stores_no_turn: false,
         };
         assert_eq!(
             interval_failure(&read, &page),
@@ -1390,6 +1391,7 @@ mod tests {
             gap: None,
             deferred: false,
             raw_limit_reached: true,
+            stores_no_turn: false,
         };
         let page = paged_interval(
             &read,

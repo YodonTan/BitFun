@@ -28,7 +28,8 @@ use crate::service::workspace_intelligence::rules_pass::{
     GENERATOR_TIMEOUT_CODE, MAX_PASS_ITEMS, MAX_PASS_ITEM_BYTES, MAX_PASS_REQUEST_BYTES,
     MAX_PASS_TOTAL_BYTES, SCAN_ANSWER_UNPROJECTABLE_CODE, SCAN_GENERATED_CODE,
     SCAN_INVALID_REPLY_CODE, SCAN_MODEL_UNRESOLVABLE_CODE, SCAN_NO_CANDIDATES_CODE,
-    SCAN_NO_INPUT_CODE, SCAN_REQUEST_TOO_LARGE_CODE, SCAN_STORE_REFUSED_CODE,
+    SCAN_NO_INPUT_CODE, SCAN_REQUEST_TOO_LARGE_CODE, SCAN_SESSION_SOURCE_INCONSISTENT_CODE,
+    SCAN_SOURCE_UNREADABLE_CODE, SCAN_STORE_REFUSED_CODE,
 };
 use crate::service::workspace_intelligence::rules_candidates::RulesGenerationRaw;
 use crate::service::workspace_intelligence::rules_dedup::{
@@ -129,6 +130,36 @@ async fn write_session(
     workspace_id: &str,
     turns: &[DialogTurnData],
 ) {
+    write_session_with_catalog(root, session_id, workspace_id, turns, CatalogShape::Exact).await;
+}
+
+/// How the derived `turn-catalog.json` of a fixture Session relates to the turn files stored beside
+/// it.
+///
+/// The catalog is a cache the owner deletes and rebuilds; the turn files are the authority. A case
+/// states the shape it needs instead of assuming the two always agree.
+#[derive(Clone)]
+enum CatalogShape {
+    /// Names exactly the stored turns, as the owner writes it.
+    Exact,
+    /// Absent: what the product leaves behind after it deletes the cache.
+    Missing,
+    /// Present, readable, names its own Session and names no turn at all.
+    Empty,
+    /// Present, readable, marked incomplete and naming only the first stored turn.
+    Incomplete,
+    /// Present and naming these positions, which may disagree with the turn files.
+    Positions(Vec<usize>),
+}
+
+/// Writes one Session whose catalog is shaped as the case asks and whose turn files are `turns`.
+async fn write_session_with_catalog(
+    root: &Path,
+    session_id: &str,
+    workspace_id: &str,
+    turns: &[DialogTurnData],
+    catalog: CatalogShape,
+) {
     let layout = SessionStorageLayout::new(root);
     let mut metadata = SessionMetadata::new(
         session_id.to_owned(),
@@ -143,30 +174,40 @@ async fn write_session(
         .await
         .expect("the owner writes the fixture metadata and its index entry");
 
-    let catalog = SessionTurnCatalog {
-        schema_version: 1,
-        session_id: session_id.to_owned(),
-        revision: "rev-1".to_owned(),
-        total_turn_count: turns.len(),
-        complete: true,
-        entries: turns
-            .iter()
-            .enumerate()
-            .map(|(ordinal, turn)| SessionTurnCatalogEntry {
-                ordinal,
-                storage_turn_index: turn.turn_index,
-                turn_id: Some(turn.turn_id.clone()),
-                preview: None,
-                preview_truncated: false,
-                capsule_preview: None,
-            })
-            .collect(),
+    let stored: Vec<usize> = turns.iter().map(|turn| turn.turn_index).collect();
+    let (indices, complete, total) = match &catalog {
+        CatalogShape::Exact => (stored.clone(), true, stored.len()),
+        CatalogShape::Missing => (Vec::new(), true, 0),
+        CatalogShape::Empty => (Vec::new(), true, 0),
+        CatalogShape::Incomplete => (stored.iter().copied().take(1).collect(), false, stored.len()),
+        CatalogShape::Positions(indices) => (indices.clone(), true, indices.len()),
     };
-    std::fs::write(
-        layout.turn_catalog_path(session_id),
-        serde_json::to_vec(&catalog).expect("the fixture turn catalog serializes"),
-    )
-    .expect("write the fixture turn catalog");
+    if !matches!(catalog, CatalogShape::Missing) {
+        let document = SessionTurnCatalog {
+            schema_version: 1,
+            session_id: session_id.to_owned(),
+            revision: "rev-1".to_owned(),
+            total_turn_count: total,
+            complete,
+            entries: indices
+                .iter()
+                .enumerate()
+                .map(|(ordinal, storage_turn_index)| SessionTurnCatalogEntry {
+                    ordinal,
+                    storage_turn_index: *storage_turn_index,
+                    turn_id: Some(format!("{session_id}-turn-{storage_turn_index}")),
+                    preview: None,
+                    preview_truncated: false,
+                    capsule_preview: None,
+                })
+                .collect(),
+        };
+        std::fs::write(
+            layout.turn_catalog_path(session_id),
+            serde_json::to_vec(&document).expect("the fixture turn catalog serializes"),
+        )
+        .expect("write the fixture turn catalog");
+    }
     for turn in turns {
         let path = layout.turn_path(session_id, turn.turn_index);
         if let Some(parent) = path.parent() {
@@ -2294,4 +2335,254 @@ async fn a_generation_that_exceeds_the_deadline_releases_and_advances_nothing() 
     );
     assert_eq!(report.released, 2);
     assert_eq!(report.release_code, None);
+}
+
+/// Blocks the regression a real user hit: twelve Sessions of one workspace, each with a readable
+/// `metadata.json`, a `turn-catalog.json` that names its own Session and carries an empty `entries`
+/// list, and real turn files on disk. The derived catalog was treated as the authority for "does
+/// this Session have turns", so the pass answered `no_input` with `sessions_scanned == 0` and asked
+/// no model at all.
+#[tokio::test]
+async fn a_workspace_whose_catalogs_name_no_turn_is_read_from_the_turn_files() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let session_ids: Vec<String> = (0..12).map(|index| format!("session-{index:02}")).collect();
+    for session_id in &session_ids {
+        let turns = session_turns(session_id, 1);
+        write_session_with_catalog(
+            &host.sessions_root,
+            session_id,
+            WORKSPACE,
+            &turns,
+            CatalogShape::Empty,
+        )
+        .await;
+    }
+    let first = turn(&session_ids[0], 0, "prompt 0");
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&turn_identity(&first).message_id],
+        "run the focused test first",
+    ));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.sessions_listed, 12,
+        "every fixture Session belongs to the workspace"
+    );
+    assert_eq!(
+        report.code, SCAN_GENERATED_CODE,
+        "an empty catalog is not an empty Session"
+    );
+    assert_eq!(report.sessions_scanned, 12, "every Session's turns are read");
+    assert_eq!(report.prompts_examined, 12);
+    assert_eq!(report.prompts_sent, 12);
+    assert_eq!(generator.calls(), 1, "the model is asked exactly once");
+    assert_eq!(report.sessions_without_turns, 0);
+    assert_eq!(report.sessions_inconsistent, 0);
+    assert!(report.source_codes.is_empty());
+}
+
+/// The documents a Session may lose and regrow: the product deletes them as caches and rebuilds
+/// them, so none of them may ever be the evidence that a turn exists.
+///
+/// Any future `*_catalog`, `*_index` or `*_cache` document belongs on this list - that is the whole
+/// point of keeping it here rather than spelling the names inside the one case that reads it.
+const DERIVED_SESSION_DOCUMENTS: [&str; 1] = ["turn-catalog.json"];
+
+/// The behaviour nail for the twelve-Session defect: a fully populated Session still reads every one
+/// of its turns after every derived document is deleted.
+///
+/// Against the shipped code this is a characterization nail - it passes - and that is what makes it
+/// valuable: it states the property the defect violated in the one form that cannot be satisfied by
+/// accident. It would have caught the shipped defect (positions taken from the derived catalog
+/// alone: `no_input` with the turn files untouched), any future reader that re-derives existence
+/// from a cache, and any new derived document added to the list above that a reader starts to rely
+/// on.
+#[tokio::test]
+async fn deleting_every_derived_document_still_reads_every_turn() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session_with_catalog(
+        &host.sessions_root,
+        SESSION,
+        WORKSPACE,
+        &turns(3),
+        CatalogShape::Exact,
+    )
+    .await;
+    let session_dir = host.sessions_root.join(SESSION);
+    for document in DERIVED_SESSION_DOCUMENTS {
+        let path = session_dir.join(document);
+        std::fs::remove_file(&path)
+            .unwrap_or_else(|error| panic!("the fixture must hold {}: {error}", path.display()));
+        assert!(
+            !path.exists(),
+            "the derived document is gone before the pass runs"
+        );
+    }
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&identity(0).message_id],
+        "run the focused test first",
+    ));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_GENERATED_CODE,
+        "a Session whose caches are gone is still a Session with turns"
+    );
+    assert_eq!(report.sessions_listed, 1);
+    assert_eq!(report.sessions_scanned, 1);
+    assert_eq!(report.sessions_without_turns, 0);
+    assert_eq!(report.sessions_inconsistent, 0, "nothing faulted");
+    assert_eq!(
+        report.prompts_examined, 3,
+        "every stored turn is examined, not just the first"
+    );
+    assert_eq!(report.prompts_sent, 3);
+    let sent = generator
+        .prompts()
+        .into_iter()
+        .next()
+        .expect("the fixture sends one request");
+    for index in 0..3 {
+        assert!(
+            sent.user.contains(&identity(index).message_id),
+            "turn {index} is in the request itself, so \"every turn\" is really checked"
+        );
+    }
+    assert_eq!(
+        host.settled(SESSION).await,
+        Some(2),
+        "the interval settles on the last stored turn"
+    );
+}
+
+/// Blocks the regression where pruning a Session's turn files before its catalog is refreshed turns
+/// a lost record into an idle Session.
+///
+/// The owner deletes turn files first and refreshes the derived catalog afterwards, and a failed
+/// refresh only warns, so a Session can be left claiming turns no file holds. The pass must answer
+/// `source_unreadable` and count the Session as inconsistent, not report `no_input` with every
+/// diagnostic at zero.
+#[tokio::test]
+async fn an_emptied_turn_set_with_a_claiming_catalog_is_not_no_input() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session_with_catalog(
+        &host.sessions_root,
+        SESSION,
+        WORKSPACE,
+        &turns(1),
+        CatalogShape::Exact,
+    )
+    .await;
+    let turns_dir = SessionStorageLayout::new(&host.sessions_root).turns_dir(SESSION);
+    std::fs::remove_dir_all(&turns_dir).expect("prune the fixture turn files");
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_SOURCE_UNREADABLE_CODE,
+        "a claimed record that is gone is a read fault, not an idle workspace"
+    );
+    assert_eq!(report.sessions_inconsistent, 1);
+    assert_eq!(report.sessions_without_turns, 0);
+    assert_eq!(
+        report.source_codes,
+        vec![SCAN_SOURCE_UNREADABLE_CODE.to_owned()]
+    );
+    assert_eq!(generator.calls(), 0, "no model is asked without input");
+    assert_eq!(host.settled(SESSION).await, None, "nothing settles");
+}
+
+/// Blocks the regression where a Session whose `turns` directory cannot be enumerated is reported as
+/// an empty Session: the pass has to name the fault and answer with its own code instead of
+/// `no_input`.
+#[tokio::test]
+async fn an_inconsistent_session_is_named_instead_of_read_as_empty() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session_with_catalog(
+        &host.sessions_root,
+        SESSION,
+        WORKSPACE,
+        &turns(1),
+        CatalogShape::Exact,
+    )
+    .await;
+    let turns_dir = SessionStorageLayout::new(&host.sessions_root).turns_dir(SESSION);
+    std::fs::remove_dir_all(&turns_dir).expect("remove the fixture turns directory");
+    std::fs::write(&turns_dir, b"not a directory").expect("write a file where turns belong");
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_SESSION_SOURCE_INCONSISTENT_CODE,
+        "an unreadable turn set is a fault, not an idle workspace"
+    );
+    assert_eq!(report.sessions_listed, 1);
+    assert_eq!(report.sessions_inconsistent, 1);
+    assert_eq!(report.sessions_without_turns, 0);
+    assert_eq!(report.source_codes, vec![SCAN_SESSION_SOURCE_INCONSISTENT_CODE.to_owned()]);
+    assert_eq!(generator.calls(), 0, "no model is asked without input");
+    assert_eq!(host.settled(SESSION).await, None, "nothing settles");
+}
+
+/// The other half of the same distinction: a Session that genuinely stores no turn is counted as
+/// such and still answers `no_input`, so a pass can tell an empty workspace from a broken one.
+#[tokio::test]
+async fn a_workspace_that_genuinely_stores_no_turn_still_reports_no_input() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session_with_catalog(
+        &host.sessions_root,
+        SESSION,
+        WORKSPACE,
+        &[],
+        CatalogShape::Empty,
+    )
+    .await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_NO_INPUT_CODE);
+    assert_eq!(report.sessions_without_turns, 1, "the Session stores no turn");
+    assert_eq!(report.sessions_inconsistent, 0);
+    assert!(report.source_codes.is_empty());
+    assert_eq!(generator.calls(), 0);
+}
+
+/// Blocks the regression where the cache is believed over the files: a Session whose catalog is
+/// missing, stale or incomplete is still read, in the turn files' own ascending order.
+#[tokio::test]
+async fn a_degraded_catalog_does_not_hide_the_stored_turns() {
+    for (name, shape) in [
+        ("missing", CatalogShape::Missing),
+        ("incomplete", CatalogShape::Incomplete),
+        ("stale", CatalogShape::Positions(vec![0])),
+    ] {
+        let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+        write_session_with_catalog(
+            &host.sessions_root,
+            SESSION,
+            WORKSPACE,
+            &turns(3),
+            shape,
+        )
+        .await;
+        let generator = FakeGenerator::returning(reply_citing(
+            &[&identity(0).message_id],
+            "run the focused test first",
+        ));
+
+        let report = run(&host, &generator).await;
+
+        assert_eq!(
+            report.code, SCAN_GENERATED_CODE,
+            "a {name} catalog does not hide the turn files"
+        );
+        assert_eq!(report.prompts_examined, 3, "a {name} catalog skips no turn");
+        assert_eq!(report.sessions_scanned, 1);
+        assert_eq!(host.settled(SESSION).await, Some(2), "the interval settles");
+    }
 }

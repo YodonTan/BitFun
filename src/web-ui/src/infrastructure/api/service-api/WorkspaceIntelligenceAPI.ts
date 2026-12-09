@@ -451,9 +451,9 @@ export interface WorkspaceIntelligenceRuleCandidates {
  */
 export interface WorkspaceIntelligenceScanReport {
   /**
-   * Overall code: `generated`, `no_candidates`, `no_input`, `model_unresolvable`,
-   * `scope_busy`, `scope_not_intelligent`, `invalid_reply`, `store_refused`, or a
-   * generator or resolver code this build does not spell.
+   * Overall code: `generated`, `no_candidates`, `no_input`, `session_source_inconsistent`,
+   * `model_unresolvable`, `scope_busy`, `scope_not_intelligent`, `invalid_reply`, `store_refused`,
+   * or a generator or resolver code this build does not spell.
    */
   code: string;
   /** The explicit model reference the pass ran under, when it got that far. */
@@ -476,8 +476,28 @@ export interface WorkspaceIntelligenceScanReport {
   candidates: number;
   /** Sessions whose cursors advanced. */
   sessionsSettled: number;
-  /** Sessions left pending because a bound deferred them. */
+  /**
+   * Sessions left pending because a bound deferred them. A Session that stores no turn at all
+   * is not counted here any more; it has `sessionsWithoutTurns` of its own.
+   */
   sessionsPending: number;
+  /**
+   * Sessions that hold no turn at all, so a pass had nothing to learn from them. This is a
+   * fact about the workspace rather than a failure, and it is not the same as an unreadable
+   * source. Absent from a host built before the field existed.
+   */
+  sessionsWithoutTurns?: number;
+  /**
+   * Sessions whose source could not be read consistently, so the pass covered nothing from
+   * them and answered `session_source_inconsistent` for that part. Absent from an older host.
+   */
+  sessionsInconsistent?: number;
+  /**
+   * The source codes the pass saw, such as `session_source_inconsistent`, as the host spelled
+   * them. A surface localizes the values it knows and shows the rest as their raw text.
+   * Absent from an older host.
+   */
+  sourceCodes?: string[];
   /** Frozen bounds the pass gave back because it ended without an accepted batch. */
   released: number;
   /** The store's own code when a release could not be performed. */

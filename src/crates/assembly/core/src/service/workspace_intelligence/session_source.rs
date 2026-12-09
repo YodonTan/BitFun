@@ -91,23 +91,28 @@
 //! an existing Session's `metadata.json` or `turn-catalog.json`, and a write made by another
 //! process, are both invisible to a `stat` of the root and of the index.
 //!
-//! # Reading one Session interval, in catalog order
+//! # Reading one Session interval, in stored order
 //!
 //! [`read_session_interval`] is the read a rules pass performs for one Session. It answers the
 //! interval between two cursors - the position after the settled cursor, up to and including the
-//! frozen upper bound - in the catalog's own order: ascending `storage_turn_index`. The order is
-//! never a timestamp and never a "latest N" tail, and no window of this module bounds how much of
-//! a Session is reachable: a long Session is read interval by interval, so its older instructions
-//! stay learnable and a bounded batch is bounded by the interval, not by the history.
+//! frozen upper bound - in the order the turn files are stored in: ascending turn position. The
+//! order is never a timestamp and never a "latest N" tail, and no window of this module bounds how
+//! much of a Session is reachable: a long Session is read interval by interval, so its older
+//! instructions stay learnable and a bounded batch is bounded by the interval, not by the history.
+//!
+//! **The turn files are the authority for which turns exist.** `turn-catalog.json` is a derived
+//! cache: the owner deletes it and rebuilds it, and a rebuild can leave it empty, partial or stale,
+//! so it is used only as an accelerator that names each turn's id when its positions are exactly the
+//! ones on disk. Everything else about the interval comes from `turns/turn-<digits>.json` itself.
 //!
 //! Five things stop the walk, and each of them is a distinct answer:
 //!
 //! - the upper bound was covered;
-//! - a position inside the interval has no catalog entry: the read stops in front of it and names
-//!   that position in [`SessionIntervalRead::gap`], so a hole is never jumped;
-//! - the first catalog entry whose turn record cannot be read, decoded or attributed to this
-//!   Session: it is named in [`SessionIntervalRead::unreadable`] and the walk stops there, because
-//!   nothing after a position this read could not prove may be returned as if it had been read;
+//! - a position inside the interval has no turn file: the read stops in front of it and names that
+//!   position in [`SessionIntervalRead::gap`], so a hole is never jumped;
+//! - the first stored turn whose record cannot be read, decoded or attributed to this Session: it
+//!   is named in [`SessionIntervalRead::unreadable`] and the walk stops there, because nothing
+//!   after a position this read could not prove may be returned as if it had been read;
 //! - the caller's learning budget cannot take the next item the eligibility projection admits: the
 //!   read stops, reports [`SessionIntervalRead::deferred`], and the caller must not treat the
 //!   missing tail as a hole;
@@ -122,10 +127,13 @@
 //!
 //! A staged revert still hides turns: positions at or after the marker's boundary are not read at
 //! all, so a redo-only turn is never learned. A Session this read cannot attribute - a linked
-//! entry, an absent, unreadable or mismatched `metadata.json` or turn catalog, a revert marker
-//! this build cannot read, or provenance facts that belong to another Session - is refused whole as
-//! [`SourceReadError::SessionUnattributable`] instead of being guessed at. The read is pure: it
-//! writes nothing, creates nothing, repairs nothing and keeps no state of its own.
+//! entry, an absent or mismatched `metadata.json`, a turn catalog that is present but unreadable or
+//! names another Session, a revert marker this build cannot read, or provenance facts that belong to
+//! another Session - is refused whole as [`SourceReadError::SessionUnattributable`] instead of being
+//! guessed at. An attributable Session whose own `turns` storage cannot be enumerated is
+//! [`SourceReadError::SessionSourceInconsistent`], which is a named fault rather than an empty
+//! Session. The read is pure: it writes nothing, creates nothing, repairs nothing and keeps no state
+//! of its own.
 //!
 //! # Calling
 //!
@@ -155,6 +163,24 @@ use super::rules_input::project_turn;
 /// directory that holds more entries is reported as an incomplete observation rather than being
 /// silently truncated into a usable marker.
 pub(crate) const MAX_SESSIONS: usize = 10_000;
+
+/// Stable code of a Session whose own turn storage cannot be enumerated.
+///
+/// A `turns` entry that is a link, is not a directory, or cannot be read is a fault of the
+/// Session's own storage: the pass reports it per Session instead of reading the Session as one
+/// that stores no turn, because a broken turn set may be hiding turns it must not silently drop.
+pub(crate) const SESSION_SOURCE_INCONSISTENT_CODE: &str = "session_source_inconsistent";
+
+/// Turn positions one Session's `turns` directory may hold before this read refuses the Session.
+///
+/// The enumeration is one `read_dir` over names, then a read per position, so an unbounded directory
+/// would let one Session decide how much work a pass does. Exceeding this is
+/// [`SourceReadError::SessionSourceInconsistent`] - loud and per Session - rather than a truncated
+/// walk that would look like a complete one.
+///
+/// It is deliberately far above any real Session (the learning batch, the interval and the pass all
+/// bound themselves far below it) and its only job is to keep the enumeration finite.
+pub(crate) const MAX_STORED_TURNS: usize = 100_000;
 
 /// Largest single file one observation reads, in bytes.
 ///
@@ -323,14 +349,23 @@ pub(crate) enum SourceReadError {
     /// The root exists and is a directory, but it could not be enumerated.
     RootUnreadable,
     /// The one Session a caller named could not be attributed to a readable Session directory:
-    /// its entry is a link, its `metadata.json` or `turn-catalog.json` is absent, unreadable or
-    /// names another session, or its staged-revert marker is one this build cannot read.
+    /// its entry is a link, its `metadata.json` is absent, unreadable or names another session, its
+    /// `turn-catalog.json` is present but unreadable or names another session, or its staged-revert
+    /// marker is one this build cannot read. An **absent** catalog is not one of these: the product
+    /// treats that document as a derived cache and deletes it, so the turn files decide instead.
     ///
     /// No turn of that Session may be read, and the caller must not read it as an empty Session:
     /// the reason is deliberately one code, because the caller's answer - refuse this Session and
     /// report it - is the same for every one of them, while the per-entry reasons stay with the
     /// listing [`read_session_scope_facts`] performs.
     SessionUnattributable,
+    /// The one Session a caller named is attributable, but its own turn storage cannot be
+    /// enumerated: `turns` is a link, is not a directory, or cannot be read.
+    ///
+    /// This is deliberately not [`Self::SessionUnattributable`] and deliberately not an empty
+    /// read: the Session may hold turns this build must not silently drop, so the caller names the
+    /// fault instead of treating the Session as one that stores no turn.
+    SessionSourceInconsistent,
 }
 
 impl SourceReadError {
@@ -340,6 +375,7 @@ impl SourceReadError {
             Self::RootNotDirectory => "root_not_directory",
             Self::RootUnreadable => "root_unreadable",
             Self::SessionUnattributable => "session_unattributable",
+            Self::SessionSourceInconsistent => SESSION_SOURCE_INCONSISTENT_CODE,
         }
     }
 }
@@ -965,9 +1001,10 @@ fn read_revert_boundary(layout: &SessionStorageLayout, session_id: &str) -> Sess
 /// The Session facts one attributable Session directory proves.
 ///
 /// Reading them once is what lets the listing and the interval read share exactly one attribution
-/// rule: both require the metadata document and the turn catalog to name the Session the caller
-/// asked for, both refuse a linked entry without following it, and both refuse a Session whose
-/// revert marker this build cannot read.
+/// rule: both require the metadata document to name the Session the caller asked for, both refuse a
+/// linked entry without following it, and both refuse a Session whose revert marker this build
+/// cannot read. The turn catalog is carried only when it is present and readable; it is a derived
+/// cache, so its absence is normal and its content never decides which turns exist.
 struct SessionAttribution {
     /// The workspace this Session was written for, copied from its persisted metadata.
     workspace_id: Option<String>,
@@ -979,8 +1016,11 @@ struct SessionAttribution {
     has_parent_relationship: bool,
     /// Boundary of the staged revert marker, when the Session carries a readable one.
     revert_boundary: Option<usize>,
-    /// The Session's own turn catalog, as persisted.
-    catalog: SessionTurnCatalog,
+    /// The Session's own turn catalog, when it is present and readable.
+    ///
+    /// `None` is the product's normal state: `SessionTurnCatalog` is a derived cache the owner
+    /// deletes and rebuilds, and the turn files remain the authority for what the Session stores.
+    catalog: Option<SessionTurnCatalog>,
 }
 
 /// Reads and attributes one Session directory, or answers `None` when it is not attributable.
@@ -997,8 +1037,12 @@ struct SessionAttribution {
 /// 4. the revert marker has to be absent or readable: an unreadable one makes the visible turn
 ///    set unknowable, so the Session is refused whole instead of being read as if it had never
 ///    been reverted;
-/// 5. `turn-catalog.json` has to be readable inside the documented bound and has to name the same
-///    Session. A mismatch is refused instead of being resolved in favor of either side.
+/// 5. `turn-catalog.json`, when it is there at all, has to be readable inside the documented bound
+///    and has to name the same Session. A present catalog that cannot be read is refused instead of
+///    being ignored, because its claims are unknown and it may be the only account of turns the
+///    files no longer hold; an **absent** catalog is carried as `None` and the Session stays
+///    readable, because the product deletes that cache on purpose and the turn files are the
+///    authority.
 fn attribute_session(
     layout: &SessionStorageLayout,
     session_id: &str,
@@ -1025,14 +1069,22 @@ fn attribute_session(
         SessionRevertMarker::Boundary(boundary) => Some(boundary),
         SessionRevertMarker::Unreadable => return None,
     };
-    let catalog_bytes = match read_capped(&layout.turn_catalog_path(session_id), MAX_FILE_BYTES) {
-        FileRead::Bytes(bytes) => bytes,
+    let catalog = match read_capped(&layout.turn_catalog_path(session_id), MAX_FILE_BYTES) {
+        FileRead::Bytes(bytes) => {
+            let catalog: SessionTurnCatalog = serde_json::from_slice(&bytes).ok()?;
+            if catalog.session_id != session_id {
+                return None;
+            }
+            Some(catalog)
+        }
+        FileRead::Absent => None,
+        // Present but not readable inside the bound, a link this reader refuses, or bytes this
+        // build cannot decode: the Session is refused whole, because a catalog this build cannot
+        // read is a document whose claims are unknown - it may be the only account of turns the
+        // files no longer hold - and resolving that in favour of "no claims" would silently drop
+        // them. (A revert is a separate staged marker and is not part of this document.)
         _ => return None,
     };
-    let catalog: SessionTurnCatalog = serde_json::from_slice(&catalog_bytes).ok()?;
-    if catalog.session_id != session_id {
-        return None;
-    }
     Some(SessionAttribution {
         workspace_id: stored.metadata.workspace_id.clone(),
         project_workspace_id: stored.metadata.project_workspace_id.clone(),
@@ -1086,16 +1138,173 @@ impl SessionIntervalBounds {
     }
 }
 
+/// The stored turn positions of one Session, read from the turn files themselves.
+///
+/// This is the authority for "which turns does this Session have". Only the names the storage
+/// layout owns are positions: `turn-<digits>.json` inside `turns`, matched by name alone, so an
+/// unrelated file is ignored, a name that is not the layout's is never resolved, and a link is
+/// never followed. The answer is ascending and carries each position once.
+///
+/// A **missing** `turns` directory is a Session that stores no turn: the owner deletes turn files
+/// on a revert and a Session can legitimately be empty, so that is `Ok(vec![])` and the caller
+/// reads it as "nothing stored". A `turns` entry that exists but cannot be enumerated - a link, a
+/// plain file, or a directory the process cannot read - is a fault of the Session's own storage and
+/// is reported as [`SourceReadError::SessionSourceInconsistent`] instead, because treating it as an
+/// empty Session would drop every turn behind it without a word.
+///
+/// Nothing is created, repaired, marked or written, and no clock is read.
+fn session_turn_positions(
+    layout: &SessionStorageLayout,
+    session_id: &str,
+) -> Result<Vec<usize>, SourceReadError> {
+    session_turn_positions_up_to(layout, session_id, MAX_STORED_TURNS)
+}
+
+/// The same enumeration with the caller stating its own ceiling, so a test can prove the bound
+/// without materialising thousands of files.
+fn session_turn_positions_up_to(
+    layout: &SessionStorageLayout,
+    session_id: &str,
+    max_turns: usize,
+) -> Result<Vec<usize>, SourceReadError> {
+    let turns = layout.turns_dir(session_id);
+    let metadata = match std::fs::symlink_metadata(&turns) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(SourceReadError::SessionSourceInconsistent),
+    };
+    if entry_is_linked(&metadata) || !metadata.is_dir() {
+        return Err(SourceReadError::SessionSourceInconsistent);
+    }
+    let entries =
+        std::fs::read_dir(&turns).map_err(|_| SourceReadError::SessionSourceInconsistent)?;
+    let mut positions = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| SourceReadError::SessionSourceInconsistent)?;
+        if let Some(position) = turn_position_of_name(&entry.file_name()) {
+            positions.push(position);
+        }
+        if positions.len() > max_turns {
+            // A `turns` directory this large is not a Session this build can read in one interval,
+            // and truncating it would hide the rest of the Session behind an answer that looks
+            // complete. It is named per Session instead, so a caller sees the state rather than a
+            // partial walk.
+            return Err(SourceReadError::SessionSourceInconsistent);
+        }
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    Ok(positions)
+}
+
+/// The turn position a `turns` entry name states, when it is the exact name the layout owns.
+///
+/// The rule is stricter than [`SessionStorageLayout::list_indexed_turn_paths`], which is permissive
+/// because the owner may be repairing its own files: this read is synchronous and must name exactly
+/// the path it will then open, so only a name [`SessionStorageLayout::turn_path`] could have written
+/// is a position. That is `turn-` plus the zero-padded width of the value plus `.json`, so `0007`
+/// is position 7 while `7` and `007` are not: accepting them would name position 7 and then open
+/// `turn-0007.json`, and report a fabricated unreadable record for a file the owner never wrote.
+/// Anything else - empty stem, non-digits, another extension or prefix - is not a record.
+fn turn_position_of_name(name: &std::ffi::OsStr) -> Option<usize> {
+    let name = name.to_str()?;
+    let stem = name.strip_prefix("turn-")?.strip_suffix(".json")?;
+    if stem.is_empty() || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let position = stem.parse::<usize>().ok()?;
+    // `turn_path` writes `{:04}`, which widens past four digits on its own for larger positions.
+    (stem == format!("{position:04}")).then_some(position)
+}
+
+/// One position this Session stores, with the catalog's turn id when the catalog describes exactly
+/// this turn set.
+struct TurnPosition {
+    /// The absolute stored position the turn file name states.
+    index: usize,
+    /// The turn id the catalog names for this position, when the catalog agrees with the files.
+    turn_id: Option<String>,
+}
+
+/// The positions the Session's own catalog names, ascending, with the turn id it gives each.
+///
+/// The catalog is read for what it *claims*, never for what exists: this list can only add a turn id
+/// to a stored position, or say that a position the files no longer hold was claimed once. A second
+/// record at one position is dropped, because the first record of a position is the one that
+/// position means - the same rule the pager applies.
+fn catalog_positions(catalog: Option<&SessionTurnCatalog>) -> Vec<TurnPosition> {
+    let Some(catalog) = catalog else {
+        return Vec::new();
+    };
+    let mut entries: Vec<&SessionTurnCatalogEntry> = catalog.entries.iter().collect();
+    entries.sort_by_key(|entry| entry.storage_turn_index);
+    let mut positions: Vec<TurnPosition> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if positions
+            .last()
+            .is_some_and(|claimed| claimed.index == entry.storage_turn_index)
+        {
+            continue;
+        }
+        positions.push(TurnPosition {
+            index: entry.storage_turn_index,
+            turn_id: entry.turn_id.clone(),
+        });
+    }
+    positions
+}
+
+/// The first claimed position a readable revert does not hide, if there is one.
+///
+/// A position at or after the boundary is hidden by a staged revert: its record is not lost, it is
+/// simply not visible, so it must not be reported as an unreadable record.
+fn first_visible_claim(
+    claimed: &[TurnPosition],
+    revert_boundary: Option<usize>,
+) -> Option<&TurnPosition> {
+    claimed
+        .iter()
+        .find(|claimed| !revert_boundary.is_some_and(|boundary| claimed.index >= boundary))
+}
+
+/// Joins the enumerated positions with the catalog's turn ids, if the catalog describes them.
+///
+/// The catalog is an accelerator and never the authority: when its positions are exactly the
+/// enumerated ones it also names each turn, so the identity this read reports for an unreadable
+/// record carries an id; when it is empty, incomplete, stale or otherwise inconsistent, none of its
+/// ids is used and the walk stays with the turn files. Any disagreement - an extra entry, a missing
+/// one, another order - discards the whole catalog rather than mixing two accounts of one Session's
+/// turns.
+fn turn_positions_with_ids(
+    catalog: &[TurnPosition],
+    positions: Vec<usize>,
+) -> Vec<TurnPosition> {
+    let agreed = catalog
+        .iter()
+        .map(|claimed| claimed.index)
+        .eq(positions.iter().copied());
+    positions
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, index)| TurnPosition {
+            index,
+            turn_id: agreed
+                .then(|| catalog[ordinal].turn_id.clone())
+                .flatten(),
+        })
+        .collect()
+}
+
 /// What one interval read answered.
 ///
 /// Every field is a reason the read is not the whole interval: [`Self::turns`] is what it read in
-/// catalog order, [`Self::gap`] is the first position the catalog does not list,
+/// stored order, [`Self::gap`] is the first position the turn files do not hold,
 /// [`Self::unreadable`] names the record that stopped the read because it could not be proved,
 /// [`Self::deferred`] says the learning budget stopped it, and [`Self::raw_limit_reached`] says
 /// this read's own IO ceiling stopped it. Without one of these a caller must not page the interval.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionIntervalRead {
-    /// The readable turns of the interval, in ascending catalog order.
+    /// The readable turns of the interval, in ascending stored order.
     pub(crate) turns: Vec<DialogTurnData>,
     /// The identity of the first selected turn whose record could not be read, decoded or
     /// attributed to this Session, when the walk stopped there.
@@ -1105,7 +1314,7 @@ pub(crate) struct SessionIntervalRead {
     /// read refuses. The list is the contract - every unreadable position this read observed -
     /// not a promise of a count.
     pub(crate) unreadable: Vec<RulesItemIdentity>,
-    /// The identity of the first selected position the catalog does not list.
+    /// The identity of the first selected position the turn files do not hold.
     ///
     /// Only the position is known, so the turn id, the message id and the revision stay empty
     /// rather than being taken from a neighbour. The caller stops in front of it and never jumps
@@ -1124,16 +1333,30 @@ pub(crate) struct SessionIntervalRead {
     /// [`Self::deferred`] it is an explicit deferral: it is not a hole, it does not cover the
     /// upper bound, and the caller must not settle the part it got.
     pub(crate) raw_limit_reached: bool,
+    /// Whether this Session's own storage holds no turn record at all.
+    ///
+    /// It is `true` only when the `turns` directory is missing or holds no canonical turn file
+    /// **and** the Session's own catalog claims no record a readable revert does not hide: a claim
+    /// without a file is a record that was lost, which is
+    /// [`SourceReadError::SessionSourceInconsistent`] or an unreadable identity, never emptiness. A
+    /// `turns` entry that exists but cannot be enumerated is not emptiness either. A pass reads this
+    /// to tell an idle Session from a broken one: the first is `no_input`, the second must be named.
+    pub(crate) stores_no_turn: bool,
 }
 
-/// Reads the bounded interval between two cursors of one Session, in catalog order.
+/// Reads the bounded interval between two cursors of one Session, in stored turn order.
 ///
 /// The interval is exclusive at the settled position and inclusive at the frozen upper bound, and
-/// both are positions in the catalog's own `storage_turn_index` order - never a timestamp. A
-/// settled position continues at the next position, because the settled turn itself is already
-/// accepted; a Session with no settled position starts at its first stored turn, because there is
-/// no earlier record to be contiguous with. That is the same rule the pager's own walk applies,
-/// which is what keeps this read and the page over it naming one range.
+/// both are absolute stored positions - never a timestamp. A settled position continues at the next
+/// position, because the settled turn itself is already accepted; a Session with no settled position
+/// starts at its first stored turn, because there is no earlier record to be contiguous with. That
+/// is the same rule the pager's own walk applies, which is what keeps this read and the page over it
+/// naming one range.
+///
+/// Which positions exist comes from the turn files, never from `turn-catalog.json`: that document is
+/// a derived cache the owner deletes and rebuilds, so it is used only to name each turn's id when its
+/// positions match the files exactly. A Session whose catalog is empty, stale, incomplete or absent
+/// is read exactly like one whose catalog is perfect.
 ///
 /// The learning budget is charged by [`project_turn`], the very decision the page makes, and not by
 /// a shape predicate of this module: only an admitted item consumes an item slot and its
@@ -1143,7 +1366,7 @@ pub(crate) struct SessionIntervalRead {
 /// repeat the identical read forever, so the batch could never reach its upper bound.
 ///
 /// The walk stops at the first of these, and each is reported as its own field of
-/// [`SessionIntervalRead`]: the upper bound was covered; a position has no catalog entry; a record
+/// [`SessionIntervalRead`]: the upper bound was covered; a position has no stored turn; a record
 /// could not be read or attributed; the learning budget cannot take the next admitted item; or this
 /// read's own IO ceiling was reached. The last two are deferrals - the interval stays pending and
 /// must not be settled - while a hole and an unreadable record each stop the walk in front of a
@@ -1188,16 +1411,52 @@ pub(crate) fn read_session_interval(
     }
     let attribution = attribute_session(&layout, session_id)
         .ok_or(SourceReadError::SessionUnattributable)?;
-
-    let mut entries = attribution.catalog.entries;
-    // The catalog position is the only order this read may use. The owner writes the entries
-    // already ordered; sorting again is what makes this read independent of which writer's
-    // projection it read, and a stable sort keeps the first record of one position first.
-    entries.sort_by_key(|entry| entry.storage_turn_index);
-    let Some(mut position) = start_interval_position(settled, &entries) else {
-        // The Session stores no turn at all: there is nothing to be contiguous with, so this is
-        // an empty read and not a hole. A settled point in such a Session is the caller's own
-        // rebase fact, which it proves with the cursor codec, not a gap here.
+    // The turn files are the authority for which positions this Session stores; the catalog can
+    // only add each turn's id to them. A Session whose catalog is empty, stale or missing - which is
+    // the product's normal state, because that document is a derived cache the owner deletes and
+    // rebuilds - is therefore read exactly like one with a perfect catalog.
+    let stored = session_turn_positions(&layout, session_id)?;
+    // The catalog's claim is read *before* the emptiness of the turn files is answered: a Session
+    // whose files are gone and whose catalog still names a position lost that record, and answering
+    // "this Session stores no turn" there is the same silent emptiness this read exists to prevent.
+    let claimed = catalog_positions(attribution.catalog.as_ref());
+    if stored.is_empty() {
+        // The turn files hold no record at all. A claimed position the revert boundary does not
+        // hide is a record that existed and was lost - the owner prunes turn files before it
+        // refreshes the catalog - so it is named as unreadable and the caller answers for it. Only
+        // a Session whose claims are empty, or entirely hidden by a readable revert, stores nothing:
+        // a user who reverted every turn of a Session must not turn the whole pass into a fault.
+        let Some(lost) = first_visible_claim(&claimed, attribution.revert_boundary) else {
+            return Ok(SessionIntervalRead {
+                stores_no_turn: true,
+                ..Default::default()
+            });
+        };
+        return Ok(SessionIntervalRead {
+            unreadable: vec![unreadable_identity(
+                session_id,
+                lost.index,
+                lost.turn_id.as_deref(),
+            )],
+            ..Default::default()
+        });
+    }
+    let positions = turn_positions_with_ids(&claimed, stored);
+    // A position the Session's catalog names and no turn file holds is a record that was lost, not
+    // a hole in a contiguous run: it is named as unreadable below, so a caller answers for it
+    // instead of stalling on a gap that no later pass can ever cross.
+    let lost: Vec<&TurnPosition> = claimed
+        .iter()
+        .filter(|claimed| {
+            positions
+                .binary_search_by_key(&claimed.index, |stored| stored.index)
+                .is_err()
+        })
+        .collect();
+    // The position order is the turn files' own ascending order. The owner writes one file per
+    // position, so walking the names is independent of which writer's projection a catalog read
+    // would have shown.
+    let Some(mut position) = start_interval_position(settled, &positions) else {
         return Ok(SessionIntervalRead::default());
     };
 
@@ -1216,14 +1475,26 @@ pub(crate) fn read_session_interval(
             // record to retry and must not read this position as unreadable input either.
             break;
         }
-        let Some(entry) = entry_at_position(&entries, &mut cursor, position) else {
-            read.gap = Some(position_identity(session_id, position));
+        let Some(stored) = position_at(&positions, &mut cursor, position) else {
+            match lost.iter().find(|lost| lost.index == position) {
+                // The Session's own catalog names this position and no turn file holds it: a lost
+                // record, named with the identity the catalog can prove, exactly as a record that
+                // could not be read is.
+                Some(lost) => {
+                    read.unreadable.push(unreadable_identity(
+                        session_id,
+                        position,
+                        lost.turn_id.as_deref(),
+                    ));
+                }
+                None => read.gap = Some(position_identity(session_id, position)),
+            }
             break;
         };
         let turn = match read_interval_turn(
             &layout,
             session_id,
-            entry,
+            stored,
             attribution.revert_boundary,
         ) {
             Ok(turn) => turn,
@@ -1269,51 +1540,50 @@ pub(crate) fn read_session_interval(
 /// The first position one interval read may select, or `None` when there is none.
 fn start_interval_position(
     settled: Option<&RulesCursorPoint>,
-    entries: &[SessionTurnCatalogEntry],
+    positions: &[TurnPosition],
 ) -> Option<usize> {
     match settled {
         Some(point) => point.turn_index.checked_add(1),
-        None => entries.first().map(|entry| entry.storage_turn_index),
+        None => positions.first().map(|position| position.index),
     }
 }
 
-/// The catalog entry at one position, advancing one walk's cursor over the sorted entries.
+/// The stored position at one position, advancing one walk's cursor over the ascending positions.
 ///
-/// A second entry at a position the walk already consumed is not read: the first record of a
-/// position is the one that position means, which is the same rule the pager applies. Reading
-/// both would return two turns for one index.
-fn entry_at_position<'a>(
-    entries: &'a [SessionTurnCatalogEntry],
+/// A position the turn files do not hold is a hole the caller has to answer for, so the walk stops
+/// in front of it instead of skipping to the next stored turn.
+fn position_at<'a>(
+    positions: &'a [TurnPosition],
     cursor: &mut usize,
     position: usize,
-) -> Option<&'a SessionTurnCatalogEntry> {
-    while let Some(entry) = entries.get(*cursor) {
-        if entry.storage_turn_index >= position {
+) -> Option<&'a TurnPosition> {
+    while let Some(stored) = positions.get(*cursor) {
+        if stored.index >= position {
             break;
         }
         *cursor += 1;
     }
-    entries
+    positions
         .get(*cursor)
-        .filter(|entry| entry.storage_turn_index == position)
+        .filter(|stored| stored.index == position)
 }
 
 /// Reads one selected turn, or answers the identity it must be reported under.
 ///
 /// The file is read through the capped, link-refusing reader, so a missing, linked, oversize or
 /// unreadable file is a refusal rather than a panic or a partial read. The decoded record then
-/// has to name this Session and to carry the position its catalog entry names: a record that was
+/// has to name this Session and to carry the position its turn file names: a record that was
 /// moved, replaced or written under another index is refused instead of being admitted under the
 /// position that selected it. The revert boundary is checked on the record's own index as well as
-/// on the catalog position, so the rule that decides visibility is stated on the record itself.
+/// on the stored position, so the rule that decides visibility is stated on the record itself.
 fn read_interval_turn(
     layout: &SessionStorageLayout,
     session_id: &str,
-    entry: &SessionTurnCatalogEntry,
+    stored: &TurnPosition,
     revert_boundary: Option<usize>,
 ) -> Result<DialogTurnData, RulesItemIdentity> {
-    let position = entry.storage_turn_index;
-    let refuse = || unreadable_identity(session_id, position, entry.turn_id.as_deref());
+    let position = stored.index;
+    let refuse = || unreadable_identity(session_id, position, stored.turn_id.as_deref());
     let bytes = match read_capped(&layout.turn_path(session_id, position), MAX_FILE_BYTES) {
         FileRead::Bytes(bytes) => bytes,
         _ => return Err(refuse()),
@@ -1405,7 +1675,7 @@ pub(crate) struct SessionScopeSession {
 ///
 /// [`Self::sessions`] is ordered by Session identifier, so two reads of one root agree. The order
 /// of the turns *inside* one Session is not this listing's business and is not a time order: it
-/// is the order the Session's own turn catalog states, which [`read_session_interval`] applies.
+/// is the stored turn position order, which [`read_session_interval`] applies.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionScopeFacts {
     /// Sessions this read could attribute, ordered by Session identifier.
@@ -1422,8 +1692,8 @@ pub(crate) struct SessionScopeFacts {
 /// facts, so this read reuses the snapshot source's own rules instead of a second filesystem
 /// implementation: the index is the set authority, every file is read through the capped reader,
 /// a linked entry is never followed, no documented bound is exceeded, and nothing is created,
-/// repaired or written. The turn order inside a Session is not decided here; it comes from that
-/// Session's catalog and is applied by [`read_session_interval`].
+/// repaired or written. The turn order inside a Session is not decided here; it is the stored turn
+/// position order that [`read_session_interval`] applies.
 ///
 /// A root that does not exist is an empty read, exactly as it is an empty observation
 /// there. An index this read cannot trust yields no Session at all rather than falling back
@@ -1484,7 +1754,9 @@ pub(crate) fn read_session_scope_facts(
 /// [`read_session_interval`], so a Session listed here is exactly a Session the interval read can
 /// then walk. No turn body is read: this is the Session listing, and how long a Session is must
 /// not change what the listing states about it. The turns of one Session come from
-/// [`read_session_interval`], in that Session's catalog order.
+/// [`read_session_interval`], in stored turn position order. A Session whose turn catalog is absent
+/// is listed like any other, because that catalog is a derived cache: only the metadata, the entry
+/// type and the revert marker decide attribution here.
 fn read_scope_session(
     layout: &SessionStorageLayout,
     session_id: &str,
@@ -2560,6 +2832,16 @@ mod tests {
 
     /// The turn-catalog document that names these absolute turn indices for this Session.
     fn turn_catalog_document(session_id: &str, indices: &[usize]) -> Vec<u8> {
+        turn_catalog_document_with(session_id, indices, true, indices.len())
+    }
+
+    /// The same document with the completeness facts a degraded catalog can carry.
+    fn turn_catalog_document_with(
+        session_id: &str,
+        indices: &[usize],
+        complete: bool,
+        total_turn_count: usize,
+    ) -> Vec<u8> {
         use openbitfun_services_core::session::types::{
             SessionTurnCatalog, SessionTurnCatalogEntry,
         };
@@ -2568,8 +2850,8 @@ mod tests {
             schema_version: 1,
             session_id: session_id.to_owned(),
             revision: "rev-1".to_owned(),
-            total_turn_count: indices.len(),
-            complete: true,
+            total_turn_count,
+            complete,
             entries: indices
                 .iter()
                 .enumerate()
@@ -3172,13 +3454,19 @@ mod tests {
             .expect("remove the fixture metadata");
         assert_session_unattributable(&root, "session-a");
 
-        // The turn catalog is absent, so no position can be proven.
+        // The turn catalog is absent: that is the product's normal state, because the owner deletes
+        // it as a cache and rebuilds it, so the Session stays attributable and its turn files are
+        // the authority. (This case asserted the opposite before the fix, which was the defect.)
         let temp = temp_root();
         let root = root_path(&temp);
         write_scope_session(&root, "session-a", &[0]);
         std::fs::remove_file(root.join("session-a").join("turn-catalog.json"))
             .expect("remove the fixture turn catalog");
-        assert_session_unattributable(&root, "session-a");
+        let read = read_interval(&root, "session-a", None, 0, &interval_bounds(4));
+        assert_eq!(read_indices(&read), vec![0]);
+        let facts = read_session_scope_facts(&root).expect("the root is readable");
+        assert_eq!(facts.sessions.len(), 1, "the listing attributes it");
+        assert_eq!(facts.invalid_sessions, 0);
 
         // A revert marker this build cannot read, and the listing refuses the same Session.
         let temp = temp_root();
@@ -3319,6 +3607,415 @@ mod tests {
         );
         assert!(!read.deferred);
         assert_eq!(read.gap, None);
+    }
+
+    /// Blocks the regression a real user hit: a Session whose `turn-catalog.json` exists, names its
+    /// own Session and carries an empty `entries` list was read as "this Session stores no turn at
+    /// all", so a whole workspace of twelve such Sessions generated nothing while their turn files
+    /// sat on disk. The catalog is a derived cache; the turn files are the authority.
+    #[test]
+    fn a_session_whose_catalog_names_no_turn_is_read_from_its_turn_files() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &indices(3));
+        write_turn_catalog(&root, "session-a", &[]);
+
+        let before = tree_fingerprint(&root);
+        let read = read_interval(&root, "session-a", None, 2, &interval_bounds(64));
+
+        assert_eq!(read_indices(&read), vec![0, 1, 2]);
+        assert_eq!(read.gap, None, "the stored turns are contiguous");
+        assert!(read.unreadable.is_empty());
+        assert!(!read.deferred);
+        assert!(
+            !read.stores_no_turn,
+            "a Session with turn files does not store nothing"
+        );
+        assert_eq!(tree_fingerprint(&root), before, "the read writes nothing");
+    }
+
+    /// Blocks the same regression in the shape the product leaves behind on purpose: it deletes
+    /// `turn-catalog.json` as a cache and rebuilds it, so a Session with no catalog is normal and
+    /// its turns still have to be learnable.
+    #[test]
+    fn a_session_without_a_turn_catalog_is_read_from_its_turn_files() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &indices(2));
+        std::fs::remove_file(root.join("session-a").join("turn-catalog.json"))
+            .expect("remove the cached fixture turn catalog");
+
+        let read = read_interval(&root, "session-a", None, 1, &interval_bounds(64));
+
+        assert_eq!(read_indices(&read), vec![0, 1]);
+        assert_eq!(read.gap, None);
+        assert!(read.unreadable.is_empty());
+    }
+
+    /// Blocks the regression where a degraded catalog decides the interval: one marked incomplete,
+    /// or one whose total disagrees with what it lists, must not shorten what is read.
+    #[test]
+    fn an_incomplete_catalog_does_not_decide_the_interval() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &indices(3));
+        std::fs::write(
+            root.join("session-a").join("turn-catalog.json"),
+            turn_catalog_document_with("session-a", &[0], false, 3),
+        )
+        .expect("write the incomplete fixture catalog");
+
+        let read = read_interval(&root, "session-a", None, 2, &interval_bounds(64));
+
+        assert_eq!(
+            read_indices(&read),
+            vec![0, 1, 2],
+            "the turn files decide the interval, not an incomplete catalog"
+        );
+        assert_eq!(read.gap, None, "no position is skipped");
+        assert!(read.unreadable.is_empty());
+    }
+
+    /// Blocks the regression where a lost record in a Session whose `turns` directory is empty is
+    /// answered as "this Session stores no turn".
+    ///
+    /// The owner prunes turn files before it refreshes the derived catalog, and a failed refresh
+    /// only warns, so this state is reachable: the catalog still claims a record the files no longer
+    /// hold. Answering emptiness there reproduces the very defect this read exists for - an empty
+    /// answer with every diagnostic at zero - where the truth is `source_unreadable` with a named
+    /// identity.
+    #[test]
+    fn an_emptied_turn_set_is_unreadable_when_the_catalog_still_claims_a_record() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0]);
+        std::fs::remove_dir_all(SessionStorageLayout::new(&root).turns_dir("session-a"))
+            .expect("the fixture turn files are pruned");
+
+        let read = read_interval(&root, "session-a", None, 0, &interval_bounds(64));
+
+        assert!(
+            !read.stores_no_turn,
+            "a Session whose catalog claims a record is not an empty Session"
+        );
+        assert!(read.turns.is_empty(), "no turn record can be read");
+        assert_eq!(read.unreadable.len(), 1, "the lost record is named");
+        assert_eq!(read.unreadable[0].session_id, "session-a");
+        assert_eq!(read.unreadable[0].turn_index, 0);
+        assert_eq!(
+            read.unreadable[0].turn_id, "session-a-turn-0",
+            "the identity is the one the catalog can prove"
+        );
+        assert_eq!(read.gap, None, "a claimed record is not a hole");
+    }
+
+    /// The companion the rule above needs: a Session the owner reverted away entirely has no turn
+    /// file either, and it must stay empty rather than becoming a fault. Its claimed positions are
+    /// all hidden by the revert boundary, so nothing was lost - a whole pass must not collapse into
+    /// `source_unreadable` because a user reverted every turn of a Session.
+    #[test]
+    fn a_fully_reverted_session_with_no_turn_files_stores_no_turn() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0]);
+        std::fs::remove_dir_all(SessionStorageLayout::new(&root).turns_dir("session-a"))
+            .expect("the fixture turn files are pruned");
+        std::fs::write(
+            revert_marker_path(&root, "session-a"),
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": SESSION_REVERT_SCHEMA_VERSION,
+                "boundaryTurn": 0,
+                "originalTurnEnd": 1,
+                "phase": "staged",
+            }))
+            .expect("the fixture revert marker serializes"),
+        )
+        .expect("write the fixture revert marker");
+
+        let read = read_interval(&root, "session-a", None, 0, &interval_bounds(64));
+
+        assert!(
+            read.stores_no_turn,
+            "a position the revert boundary hides was not lost"
+        );
+        assert!(read.unreadable.is_empty(), "nothing is unreadable");
+        assert_eq!(read.gap, None);
+    }
+
+    /// Blocks the regression where a name the layout could never have written becomes a position:
+    /// the enumeration accepts only the canonical `turn-{:04}.json`, so `turn-7.json` is not
+    /// position 7. If it were, the read would open `turn-0007.json` - a file nobody wrote - and
+    /// report a fabricated unreadable record for it.
+    #[test]
+    fn a_non_canonical_turn_file_name_is_not_a_position() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &indices(7));
+        let turns = SessionStorageLayout::new(&root).turns_dir("session-a");
+        // Two names the layout could not have written, one of them for position 7.
+        std::fs::write(turns.join("turn-7.json"), b"{}").expect("write a short-stem record");
+        std::fs::write(turns.join("turn-007.json"), b"{}").expect("write a narrow-stem record");
+
+        // The interval reaches position 7: a non-canonical name is no record there, so with no
+        // catalog claim it is a hole rather than an unreadable position 7.
+        let read = read_interval(&root, "session-a", None, 7, &interval_bounds(64));
+        assert_eq!(read_indices(&read), indices(7));
+        assert!(
+            read.unreadable.is_empty(),
+            "no position is invented from a name the layout does not own"
+        );
+        assert_eq!(
+            read.gap.as_ref().map(|gap| gap.turn_index),
+            Some(7),
+            "the missing canonical name is a hole, not a record"
+        );
+
+        // And a claimed position whose canonical file is missing is still a lost record, so the rule
+        // above cannot be satisfied by ignoring claims.
+        write_turn_catalog(&root, "session-a", &indices(8));
+        let read = read_interval(&root, "session-a", None, 7, &interval_bounds(64));
+        assert_eq!(read_indices(&read), indices(7));
+        assert_eq!(
+            read.unreadable.len(),
+            1,
+            "the claim makes position 7 a lost record"
+        );
+        assert_eq!(read.unreadable[0].turn_index, 7);
+        assert_eq!(read.unreadable[0].turn_id, "session-a-turn-7");
+        assert_eq!(read.gap, None);
+    }
+
+    /// Blocks the regression where one Session's `turns` directory decides how much work a pass
+    /// does: the enumeration is finite, and crossing the ceiling is a named fault rather than a
+    /// truncated walk that looks complete.
+    #[test]
+    fn the_turn_enumeration_is_bounded_and_refuses_loudly() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &indices(3));
+        let bounds = interval_bounds(64);
+
+        let at_bound = session_turn_positions_up_to(
+            &SessionStorageLayout::new(&root),
+            "session-a",
+            3,
+        )
+        .expect("a directory at the ceiling is readable");
+        assert_eq!(at_bound, vec![0, 1, 2]);
+        let read = read_interval(&root, "session-a", None, 2, &bounds);
+        assert_eq!(read_indices(&read), vec![0, 1, 2]);
+
+        let over = session_turn_positions_up_to(
+            &SessionStorageLayout::new(&root),
+            "session-a",
+            2,
+        )
+        .expect_err("one record past the ceiling is a fault");
+        assert_eq!(over, SourceReadError::SessionSourceInconsistent);
+        assert_eq!(over.as_str(), "session_source_inconsistent");
+    }
+
+    /// Blocks the regression where a lost turn record is reported as a hole, and the companion
+    /// error of reporting a genuine hole as a lost record.
+    ///
+    /// The two must differ, because the caller owes a different answer to each. A position the
+    /// Session's own catalog claims and the turn files do not hold is a record that **existed and
+    /// was lost**: it is named as unreadable, so the pass reports `source_unreadable` and a human
+    /// can see which turn went missing. A position nobody claims is a hole - the source is simply
+    /// not contiguous - and the caller must not settle past it, but there is no record to name and
+    /// nothing to report: treating that as unreadable would blame the store for a gap, and treating
+    /// the lost record as a hole would leave the pass stalled on it forever with no diagnostic.
+    #[test]
+    fn a_claimed_turn_that_is_missing_is_unreadable_and_a_hole_stays_a_gap() {
+        // Claimed by the catalog, absent from the turn files.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1]);
+        // The catalog still claims position 2, and no turn file holds it.
+        write_turn_catalog(&root, "session-a", &[0, 1, 2]);
+        let read = read_interval(&root, "session-a", None, 2, &interval_bounds(64));
+        assert_eq!(
+            read_indices(&read),
+            vec![0, 1],
+            "the walk stops in front of the lost record instead of jumping it"
+        );
+        assert_eq!(
+            read.unreadable.len(),
+            1,
+            "the lost record is named, not silently crossed"
+        );
+        assert_eq!(read.unreadable[0].session_id, "session-a");
+        assert_eq!(read.unreadable[0].turn_index, 2);
+        assert_eq!(
+            read.unreadable[0].turn_id, "session-a-turn-2",
+            "the identity is the one the catalog can prove"
+        );
+        assert_eq!(read.gap, None, "a claimed record is never a hole");
+
+        // Nobody claims the missing position.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-hole", &[0, 1, 3]);
+        let read = read_interval(&root, "session-hole", None, 3, &interval_bounds(64));
+        assert_eq!(read_indices(&read), vec![0, 1]);
+        assert!(
+            read.unreadable.is_empty(),
+            "a hole is not a record that could not be read"
+        );
+        assert_eq!(
+            read.gap.as_ref().map(|gap| gap.turn_index),
+            Some(2),
+            "the unclaimed position is the hole the caller must not settle past"
+        );
+        assert_eq!(
+            read.gap.as_ref().map(|gap| gap.turn_id.as_str()),
+            Some(""),
+            "a hole carries no turn id, because nothing named it"
+        );
+    }
+
+    /// Blocks the regression where a catalog that disagrees with the turn files is believed: an
+    /// entry the files do not hold must not be read, a stored turn the catalog omits must not be
+    /// skipped, and neither is a hole or an unreadable record.
+    #[test]
+    fn a_catalog_that_disagrees_with_the_turn_files_does_not_decide_the_interval() {
+        // The catalog names a position no file holds.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1, 2]);
+        write_turn_catalog(&root, "session-a", &[0, 1, 2, 3]);
+        let read = read_interval(&root, "session-a", None, 2, &interval_bounds(64));
+        assert_eq!(read_indices(&read), vec![0, 1, 2]);
+        assert!(
+            read.unreadable.is_empty(),
+            "a stale entry is not a record to read"
+        );
+        assert_eq!(
+            read.gap, None,
+            "position 3 was never stored, so it is outside this interval"
+        );
+
+        // The catalog omits a turn the files hold.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1, 2]);
+        write_turn_catalog(&root, "session-a", &[0, 2]);
+        let read = read_interval(&root, "session-a", None, 2, &interval_bounds(64));
+        assert_eq!(read_indices(&read), vec![0, 1, 2], "nothing is skipped");
+        assert_eq!(read.gap, None);
+
+        // The catalog names the right positions in the wrong order and twice.
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0, 1, 2]);
+        write_turn_catalog(&root, "session-a", &[2, 0, 0, 1]);
+        let read = read_interval(&root, "session-a", None, 2, &interval_bounds(64));
+        assert_eq!(
+            read_indices(&read),
+            vec![0, 1, 2],
+            "the turn files are walked in their own ascending order"
+        );
+    }
+
+    /// Blocks the regression where a `turns` entry this build cannot enumerate is read as "no turn
+    /// at all": that is a fault the pass must name, never a silent empty Session.
+    #[test]
+    fn a_turns_entry_that_is_not_a_directory_is_a_source_fault() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0]);
+        let turns = SessionStorageLayout::new(&root).turns_dir("session-a");
+        std::fs::remove_dir_all(&turns).expect("remove the fixture turns directory");
+        std::fs::write(&turns, b"not a directory").expect("write a file where turns belong");
+
+        let fault = read_session_interval(
+            &root,
+            "session-a",
+            &session_provenance("session-a"),
+            None,
+            &point("session-a", 0),
+            &interval_bounds(64),
+        )
+        .expect_err("an unenumerable turn set is a fault");
+
+        assert_eq!(fault, SourceReadError::SessionSourceInconsistent);
+        assert_eq!(fault.as_str(), "session_source_inconsistent");
+    }
+
+    /// Blocks the regression where a linked `turns` directory is followed: the link points at a
+    /// directory full of readable turn records, and none of them may become this workspace's input.
+    #[test]
+    fn a_linked_turns_directory_is_a_source_fault_and_is_never_followed() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[0]);
+        let outside_temp = temp_root();
+        let outside = outside_temp.path().join("outside-turns");
+        std::fs::create_dir_all(&outside).expect("create the outside turns directory");
+        let layout = SessionStorageLayout::new(&root);
+        let turns = layout.turns_dir("session-a");
+        std::fs::remove_dir_all(&turns).expect("remove the fixture turns directory");
+        assert!(
+            link_directory(&outside, &turns),
+            "this machine cannot create a directory link without elevation, so the linked turns \
+             path was not evaluated: the precondition of this test does not hold"
+        );
+
+        let fault = read_session_interval(
+            &root,
+            "session-a",
+            &session_provenance("session-a"),
+            None,
+            &point("session-a", 0),
+            &interval_bounds(64),
+        )
+        .expect_err("a linked turn set is a fault");
+
+        assert_eq!(fault, SourceReadError::SessionSourceInconsistent);
+    }
+
+    /// Blocks the regression where a name the layout does not own is read as a turn position: only
+    /// `turn-<digits>.json` is a record, everything else in `turns` is ignored, and an unrelated
+    /// name that happens to be a link is not followed.
+    #[test]
+    fn an_unrelated_file_in_the_turns_directory_is_ignored() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &indices(2));
+        let turns = SessionStorageLayout::new(&root).turns_dir("session-a");
+        std::fs::write(turns.join("notes.txt"), b"not a turn").expect("write a note");
+        std::fs::write(turns.join("turn-abc.json"), b"{}").expect("write a misnamed document");
+        std::fs::write(turns.join("turn-.json"), b"{}").expect("write an empty stem");
+        std::fs::write(turns.join("turn-0007.json.bak"), b"{}").expect("write a backup");
+        std::fs::create_dir_all(turns.join("turn-0009.json"))
+            .expect("a directory named like a record is still not a record");
+
+        let read = read_interval(&root, "session-a", None, 1, &interval_bounds(64));
+
+        assert_eq!(read_indices(&read), vec![0, 1]);
+        assert_eq!(read.gap, None);
+        assert!(
+            read.unreadable.is_empty(),
+            "no unrelated name becomes a position to read"
+        );
+    }
+
+    /// Blocks the regression where a Session that genuinely stores nothing is reported as a fault:
+    /// no `turns` directory at all is `no turn`, and that is what a pass turns into `no_input`.
+    #[test]
+    fn a_session_with_no_turns_directory_stores_no_turn() {
+        let temp = temp_root();
+        let root = root_path(&temp);
+        write_scope_session(&root, "session-a", &[]);
+
+        let read = read_interval(&root, "session-a", None, 0, &interval_bounds(64));
+
+        assert!(read.turns.is_empty());
+        assert!(
+            read.stores_no_turn,
+            "an absent turns directory is a Session that stores no turn"
+        );
+        assert_eq!(read.gap, None, "nothing stored is not a hole");
     }
 
     /// Blocks the regression where the reader and the pager's freeze disagree about one interval:

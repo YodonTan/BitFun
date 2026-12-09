@@ -1632,6 +1632,9 @@ mod tests {
             candidates: 2,
             sessions_settled: 2,
             sessions_pending: 0,
+            sessions_without_turns: 0,
+            sessions_inconsistent: 0,
+            source_codes: Vec::new(),
             released: 0,
             release_code: None,
             dedup_code: Some("provider_failed".to_owned()),
@@ -1650,6 +1653,13 @@ mod tests {
         assert_eq!(report["dedupCode"], json!("provider_failed"));
         assert_eq!(report["releaseCode"], serde_json::Value::Null);
         assert_eq!(report["storeCode"], serde_json::Value::Null);
+        assert_eq!(
+            report["sessionsWithoutTurns"],
+            json!(0),
+            "an idle Session is counted apart from a broken one"
+        );
+        assert_eq!(report["sessionsInconsistent"], json!(0));
+        assert_eq!(report["sourceCodes"], json!([]));
 
         let view = serde_json::to_value(CandidateListView {
             pending: vec![candidate_view("cand-1", "run the focused test first")],

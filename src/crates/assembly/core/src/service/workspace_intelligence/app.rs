@@ -795,6 +795,16 @@ pub struct ScanReport {
     pub sessions_settled: usize,
     /// Sessions left pending because a bound deferred them.
     pub sessions_pending: usize,
+    /// Sessions listed whose own storage genuinely holds no turn.
+    ///
+    /// The "idle, not broken" answer: such a Session has no turn on disk at all. A Session whose
+    /// turn storage cannot be read is counted in [`Self::sessions_inconsistent`] instead, and the
+    /// pass answers with that code rather than `no_input`.
+    pub sessions_without_turns: usize,
+    /// Sessions whose own source could not be read: an inconsistent turn set or an unreadable record.
+    pub sessions_inconsistent: usize,
+    /// The stable codes those per-Session source faults answered, in the order they were seen.
+    pub source_codes: Vec<String>,
     /// Frozen bounds the pass gave back because it ended without an accepted batch.
     pub released: usize,
     /// The store's own code when a release could not be performed.
@@ -1069,6 +1079,9 @@ impl ScanReport {
             candidates: report.candidates,
             sessions_settled: report.sessions_settled,
             sessions_pending: report.sessions_pending,
+            sessions_without_turns: report.sessions_without_turns,
+            sessions_inconsistent: report.sessions_inconsistent,
+            source_codes: report.source_codes,
             released: report.released,
             release_code: report.release_code,
             dedup_code: report.dedup_code,

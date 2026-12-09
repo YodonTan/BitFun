@@ -134,7 +134,7 @@ use super::rules_request::{build_rules_prompt, RulesPrompt};
 use super::scoped_read_io::{observe_local_tier, resolve_scope_handle};
 use super::session_source::{
     read_session_interval, read_session_scope_facts, SessionIntervalBounds, SessionIntervalRead,
-    SessionScopeFacts,
+    SessionScopeFacts, SourceReadError,
 };
 use super::trusted_answers::project_answer_page;
 
@@ -198,6 +198,13 @@ pub(crate) const SCAN_ANSWER_UNPROJECTABLE_CODE: &str = "answer_not_projectable"
 pub(crate) const SCAN_CONTROL_CHANGED_CODE: &str = "control_changed";
 /// A read stopped at a record this build could not prove.
 pub(crate) const SCAN_SOURCE_UNREADABLE_CODE: &str = "source_unreadable";
+/// A Session's own turn storage could not be enumerated, so the Session is not known to be empty.
+///
+/// This is deliberately distinct from [`SCAN_NO_INPUT_CODE`]: a `turns` entry that is a link, is not
+/// a directory or cannot be read says nothing about whether the Session holds input, and reporting
+/// it as an idle workspace is exactly the defect this code exists to make impossible.
+pub(crate) const SCAN_SESSION_SOURCE_INCONSISTENT_CODE: &str =
+    super::session_source::SESSION_SOURCE_INCONSISTENT_CODE;
 /// A bound deferred input: nothing was sent, so nothing is settled.
 pub(crate) const SCAN_BUDGET_DEFERRED_CODE: &str = "budget_deferred";
 /// The merged batch would defer admitted input, which this pass never sends partially.
@@ -325,6 +332,24 @@ pub(crate) struct ScanReport {
     pub(crate) sessions_settled: usize,
     /// Sessions left pending because a bound deferred them or a read stopped.
     pub(crate) sessions_pending: usize,
+    /// Sessions this pass listed whose own storage genuinely holds no turn.
+    ///
+    /// It is the "idle, not broken" half of the fault distinction: such a Session has no `turns`
+    /// entry at all, so reading it as `no_input` is the truth. A Session whose turn storage cannot
+    /// be enumerated is counted in [`Self::sessions_inconsistent`] instead.
+    pub(crate) sessions_without_turns: usize,
+    /// Sessions this pass could not read because their own source is inconsistent or unreadable.
+    ///
+    /// A `turns` entry that is a link, is not a directory or cannot be enumerated, or a turn record
+    /// that cannot be read or attributed, is this: the Session's material is not known to be empty,
+    /// so the pass names the fault rather than reporting a workspace with nothing to learn from.
+    pub(crate) sessions_inconsistent: usize,
+    /// The stable codes the per-Session source faults answered, in the order they were seen.
+    ///
+    /// A fault does not stop the pass - one broken Session must not starve the scope - so this is
+    /// where its reason stays visible, and the overall code names the first one when nothing else
+    /// was learned.
+    pub(crate) source_codes: Vec<String>,
     /// Frozen bounds this pass gave back.
     ///
     /// A bound is one store's claim on one interval: the scope's prompt bounds are released
@@ -362,6 +387,9 @@ impl ScanReport {
             candidates: 0,
             sessions_settled: 0,
             sessions_pending: 0,
+            sessions_without_turns: 0,
+            sessions_inconsistent: 0,
+            source_codes: Vec::new(),
             released: 0,
             release_code: None,
             dedup_code: None,
@@ -452,6 +480,19 @@ impl SessionRefusal {
         }
     }
 
+    /// A Session whose own source is inconsistent or unreadable, which leaves it pending.
+    ///
+    /// One broken Session must not starve the scope, so its fault is carried as the reason this
+    /// Session stays pending rather than ending the pass: the Sessions behind it are unaffected, and
+    /// a workspace whose every Session is broken reports this code instead of a blanket `no_input`.
+    fn inconsistent_source(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            store_code: None,
+            pending_sessions: 1,
+        }
+    }
+
     /// Whether this refusal leaves its Session pending instead of ending the pass.
     ///
     /// A deferral is a fact about one Session - an answer this build can never learn - and the
@@ -468,6 +509,14 @@ impl SessionRefusal {
         report.sessions_pending += self.pending_sessions;
         report
     }
+}
+
+/// Whether a per-Session refusal code says the Session's own *source* could not be read.
+///
+/// Those are the refusals a surface has to be able to tell apart from an empty workspace: the
+/// Session's material is unknown, not absent.
+fn is_source_fault(code: &str) -> bool {
+    code == SCAN_SESSION_SOURCE_INCONSISTENT_CODE || code == SCAN_SOURCE_UNREADABLE_CODE
 }
 
 /// The bounds one pass froze and still owns, so a failed pass can give them back.
@@ -705,7 +754,7 @@ pub(crate) async fn scan_rules_once_with_deadline(
         )
         .await;
         match collected_session {
-            Ok(Some(input)) => {
+            Ok(Collected::Input(input)) => {
                 report.prompts_examined += input.page.items.len();
                 report.prompts_excluded += input.page.excluded_overlong.len();
                 report.answers_examined += input.answer_items;
@@ -715,15 +764,29 @@ pub(crate) async fn scan_rules_once_with_deadline(
                     .saturating_sub(input.items.iter().map(|item| item.raw_bytes).sum());
                 collected.push(input);
             }
-            Ok(None) => report.sessions_pending += 1,
-            // One Session's unlearnable answer must not starve the scope: it is counted as pending,
-            // its frozen bounds stay in the ledger for the release below, and the pass carries on
-            // with the Sessions behind it in the catalogue's own order.
+            // An idle Session is a fact about that Session, not a reason to stop: it is counted on
+            // its own so a surface can tell "this workspace has nothing yet" from "this workspace's
+            // storage could not be read", which is the distinction the answer to a user depends on.
+            Ok(Collected::NoTurn) => report.sessions_without_turns += 1,
+            Ok(Collected::Pending) => report.sessions_pending += 1,
+            // One Session's unlearnable answer or unreadable source must not starve the scope: it is
+            // counted as pending, its frozen bounds stay in the ledger for the release below, and the
+            // pass carries on with the Sessions behind it in the catalogue's own order.
             Err(refusal) if refusal.leaves_the_session_pending() => {
                 report.sessions_pending += refusal.pending_sessions;
+                if is_source_fault(&refusal.code) {
+                    report.sessions_inconsistent += refusal.pending_sessions;
+                    report.source_codes.push(refusal.code.clone());
+                }
                 unprojectable.get_or_insert(refusal.code);
             }
             Err(refusal) => {
+                // A fatal refusal still names the Session it came from, so a surface that sees the
+                // pass stop can see that its source, not its content, was the reason.
+                if is_source_fault(&refusal.code) {
+                    report.sessions_inconsistent += 1;
+                    report.source_codes.push(refusal.code.clone());
+                }
                 let report = refusal.into_report(report);
                 return frozen
                     .release(
@@ -1189,10 +1252,22 @@ fn provenance_of(workspace_id: &str, session_id: &str) -> RulesSessionProvenance
     }
 }
 
+/// What one Session contributed to a pass.
+enum Collected {
+    /// Its interval was read, and these items are part of this pass's batch.
+    Input(SessionInput),
+    /// It has nothing left to read, its next turn is a gap, or a bound deferred it.
+    Pending,
+    /// Its own storage holds no turn record at all.
+    NoTurn,
+}
+
 /// Collects one Session: freeze the bound, read the interval, freeze the answer shard.
 ///
-/// `Ok(None)` means this Session has nothing pending that this pass may take; `Err` means the pass
-/// must stop, because a store or a read refused in a way that is not a deferral.
+/// [`Collected::Pending`] means this Session has nothing pending that this pass may take;
+/// [`Collected::NoTurn`] says its storage holds no turn at all, which is the difference between an
+/// idle Session and one whose source is broken; `Err` means the pass must stop, because a store or a
+/// read refused in a way that is not a deferral.
 #[allow(clippy::too_many_arguments)]
 async fn collect_session(
     sessions_root: &Path,
@@ -1206,7 +1281,7 @@ async fn collect_session(
     control_generation: u64,
     remaining_bytes: usize,
     frozen: &mut FreezeLedger,
-) -> Result<Option<SessionInput>, SessionRefusal> {
+) -> Result<Collected, SessionRefusal> {
     let session = provenance_of(workspace_id, session_id);
     let snapshot = sidecar
         .read(scope_id)
@@ -1219,7 +1294,7 @@ async fn collect_session(
     if cursors.as_ref().is_some_and(|cursors| cursors.unverifiable.is_some()) {
         // A Session this host recorded as unverifiable is never continued by a pass; rebasing it is
         // the cursor owner's operation, not a generation's.
-        return Ok(None);
+        return Ok(Collected::Pending);
     }
     let settled = cursors.as_ref().and_then(|cursors| cursors.settled.clone());
 
@@ -1253,8 +1328,14 @@ async fn collect_session(
                 return Err(SessionRefusal::pass(SCAN_SOURCE_UNREADABLE_CODE));
             }
             let Some(upper) = freeze_upper_bound(&probe.turns, settled.as_ref(), bounds) else {
-                // Nothing is left for this Session, or its very next turn is a gap.
-                return Ok(None);
+                // Nothing is left for this Session, or its very next turn is a gap - unless it
+                // stores no turn at all, which the pass counts as an idle Session rather than a
+                // pending one.
+                return Ok(if probe.stores_no_turn {
+                    Collected::NoTurn
+                } else {
+                    Collected::Pending
+                });
             };
             freeze_store(
                 sidecar,
@@ -1279,6 +1360,9 @@ async fn collect_session(
         &interval_bounds(bounds),
     )
     .await?;
+    if read.stores_no_turn {
+        return Ok(Collected::NoTurn);
+    }
     let page = paged_interval(&read, &session, settled.as_ref(), &upper, bounds)
         .map_err(|refusal| SessionRefusal::pass(refusal.code()))?;
     if let Some(failure) = interval_failure(&read, &page) {
@@ -1296,7 +1380,7 @@ async fn collect_session(
             }
             // A bound deferred this interval: it stays pending for a later pass and nothing is
             // settled for it.
-            RulesScanFailure::BudgetDeferred => Ok(None),
+            RulesScanFailure::BudgetDeferred => Ok(Collected::Pending),
             RulesScanFailure::Timeout => Err(SessionRefusal::pass(GENERATOR_TIMEOUT_CODE)),
             RulesScanFailure::Cancelled => Err(SessionRefusal::pass(GENERATOR_CANCELLED_CODE)),
             RulesScanFailure::ServiceFailure | RulesScanFailure::ValidationFailed => {
@@ -1311,7 +1395,7 @@ async fn collect_session(
         };
     }
     if !page.reached_upper {
-        return Ok(None);
+        return Ok(Collected::Pending);
     }
 
     // The answer half of the same Session, frozen before anything is generated from it. The store
@@ -1358,7 +1442,7 @@ async fn collect_session(
 
     let mut items: Vec<RulesInputItem> = page.items.clone();
     items.extend(answer_items);
-    Ok(Some(SessionInput {
+    Ok(Collected::Input(SessionInput {
         page,
         answers,
         items,
@@ -1395,7 +1479,15 @@ async fn read_interval(
     .await
     {
         Ok(Ok(read)) => Ok(read),
-        Ok(Err(error)) => Err(SessionRefusal::pass(error.as_str())),
+        Ok(Err(error)) => Err(match error {
+            // A Session whose own turn storage cannot be enumerated is a fault of that one Session,
+            // not of the scope: the pass names it and carries on, because the Sessions behind it are
+            // unaffected and a whole-workspace `no_input` would be a false answer.
+            SourceReadError::SessionSourceInconsistent => {
+                SessionRefusal::inconsistent_source(error.as_str())
+            }
+            other => SessionRefusal::pass(other.as_str()),
+        }),
         Err(_) => Err(SessionRefusal::pass(SCAN_SESSION_LIST_FAILED_CODE)),
     }
 }

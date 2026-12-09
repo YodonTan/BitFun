@@ -200,6 +200,85 @@ it('keeps an unknown scan code as its raw text instead of folding it into a sent
   expect(part('scanDedupCode')?.textContent).toBe('intelligence.rules.none');
   expect(part('scanReleaseCode')?.textContent).toBe('release_deferred');
   expect(part('scanStoreCode')?.textContent).toBe('sidecar_locked');
+  // A code this build does not spell never becomes a sentence, and no source note is invented
+  // for a report that names no inconsistent source.
+  expect(part('scanSourcesInconsistent')).toBeNull();
+  expect(part('scanWithoutTurns')).toBeNull();
+});
+
+// A pass whose Session sources it could not enumerate answers its own code instead of a blanket
+// "no input": the count, the stable code, and the fact that the rules in force are untouched.
+it('names the sessions a pass could not read consistently, with its code and count', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'session_source_inconsistent', candidates: 0,
+    promptsSent: 0, answersSent: 0, promptsExamined: 0, answersExamined: 0, sessionsScanned: 0,
+    sessionsPending: 0, sessionsInconsistent: 2, sessionsWithoutTurns: 0,
+    sourceCodes: ['session_source_inconsistent'] }));
+  mocks.listRuleCandidates.mockResolvedValue(list({ effective: [candidate({ candidateId: 'rule-1' })] }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.session_source_inconsistent');
+  const note = part('scanSourcesInconsistent');
+  // A status line rather than an alert: the pass answered a code, it did not crash.
+  expect(note?.getAttribute('role')).toBe('status');
+  expect(note?.textContent).toContain('intelligence.rules.sourcesInconsistent(2)');
+  // The code stays visible beside the count, so what a user reports is traceable.
+  expect(part('scanSourceCode')?.textContent).toBe('session_source_inconsistent');
+  // A read that covered nothing from those Sessions did not touch the rules already in force.
+  expect(all('effectiveRule')).toHaveLength(1);
+  expect(part('rulesFailure')).toBeNull();
+});
+
+it('keeps an unknown source code as its own raw text instead of dropping it', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'generated', sessionsInconsistent: 1,
+    sourceCodes: ['session_source_inconsistent', 'source_kind_new'] }));
+  await render();
+  await click(part('scan'));
+  // A code a newer host answers is shown as it came, beside the one this build spells.
+  expect(all('scanSourceCode').map(node => node.textContent))
+    .toEqual(['session_source_inconsistent', 'source_kind_new']);
+  expect(part('scanSourcesInconsistent')?.textContent).toContain('intelligence.rules.sourcesInconsistent(1)');
+});
+
+// The empty-Session case is a fact about the workspace, not a failure of the read: it says so
+// without an alert, and it only speaks when it is the whole story of the pass.
+it('says the listed sessions store no turn yet instead of calling that a read failure', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_input', candidates: 0, promptsSent: 0,
+    answersSent: 0, promptsExamined: 0, answersExamined: 0, sessionsScanned: 0, sessionsPending: 0,
+    sessionsWithoutTurns: 2, sessionsInconsistent: 0, dedupCode: null }));
+  await render();
+  await click(part('scan'));
+  const note = part('scanWithoutTurns');
+  expect(note?.getAttribute('role')).toBe('status');
+  expect(note?.textContent).toBe('intelligence.rules.sourcesWithoutTurns(2)');
+  expect(part('scanSourcesInconsistent')).toBeNull();
+  expect(part('rulesFailure')).toBeNull();
+
+  // A pass that read something keeps its facts alone: the idle Sessions are not its story.
+  await act(async () => { root.render(<span />); });
+  mocks.scanRules.mockResolvedValue(scan({ sessionsWithoutTurns: 1 }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanWithoutTurns')).toBeNull();
+});
+
+it('renders a report from a host that sends none of the new fields as it always did', async () => {
+  // The pre-change shape written out, so this test keeps failing if the fixture ever grows the
+  // fields it is meant to be missing.
+  const older: WorkspaceIntelligenceScanReport = { code: 'generated', modelId: 'gpt-5',
+    sessionsListed: 3, sessionsScanned: 2, promptsExamined: 5, answersExamined: 1, promptsSent: 4,
+    answersSent: 1, promptsExcluded: 0, candidates: 2, sessionsSettled: 1, sessionsPending: 1,
+    released: 0, releaseCode: null, dedupCode: 'dedup_failed', storeCode: null };
+  expect(Object.keys(older).some(key => key.startsWith('sessionsWithout')
+    || key.startsWith('sessionsInconsistent') || key === 'sourceCodes')).toBe(false);
+  mocks.scanRules.mockResolvedValue(older);
+  await render();
+  await click(part('scan'));
+  expect(part('scanSourcesInconsistent')).toBeNull();
+  expect(part('scanWithoutTurns')).toBeNull();
+  expect(part('scanReport')?.getAttribute('data-scan-code')).toBe('generated');
+  expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.generated');
+  expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(3|2)');
+  expect(part('scanCandidates')?.textContent).toBe('2');
 });
 
 it('says the subtitle that rules are learned only when the user asks', async () => {

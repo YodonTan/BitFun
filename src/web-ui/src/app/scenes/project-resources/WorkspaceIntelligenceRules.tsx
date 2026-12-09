@@ -23,6 +23,13 @@ import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntell
  * here injects, publishes or applies a rule beyond the decision the user presses, and no rule
  * text, prompt, answer or path this build did not receive is ever rendered.
  *
+ * A pass reports what it could do, not only its overall code. Two of its answers are told apart
+ * rather than folded together: a Session whose source the pass could not read consistently is a
+ * read failure (`session_source_inconsistent`, with the count and the code the host named), while
+ * a Session that stores no turn at all is an idle workspace and not an error, which is why the
+ * second line speaks only when that is the whole story of the pass. Neither line is an alert, and
+ * neither stops the rules already in force: only the switch decides whether they are injected.
+ *
  * The three decisions are not interchangeable, so they are not offered in the same place: an
  * approval makes a proposal effective, a rejection keeps a proposal out for good, and a revoke
  * withdraws an approval that already made a rule effective. Only a revoke removes a rule from
@@ -150,6 +157,7 @@ const CODE_KEYS: Record<string, string> = {
   generated: 'intelligence.rules.code.generated',
   no_candidates: 'intelligence.rules.code.no_candidates',
   no_input: 'intelligence.rules.code.no_input',
+  session_source_inconsistent: 'intelligence.rules.code.session_source_inconsistent',
   model_unresolvable: 'intelligence.rules.code.model_unresolvable',
   scope_busy: 'intelligence.rules.code.scope_busy',
   scope_not_intelligent: 'intelligence.rules.code.scope_not_intelligent',
@@ -595,6 +603,19 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
     || (outcome?.kind === 'failed' && outcome.code === 'model_unresolvable')
     || (outcome?.kind === 'scan' && outcome.report.code === 'model_unresolvable');
   const aiUnavailable = tier !== 'off' && (tier === 'baseline' || degraded || governanceFailure);
+  // What a pass could not read at all is reported beside its own facts instead of inside them, so
+  // a report from a host that sends neither field renders exactly as it always did.
+  const scanReport = outcome?.kind === 'scan' ? outcome.report : undefined;
+  const inconsistentSessions = scanReport?.sessionsInconsistent ?? 0;
+  const idleSessions = scanReport?.sessionsWithoutTurns ?? 0;
+  // A code the host names for its own sources is shown as it came: the one this build spells is
+  // localized in the facts row, and a code from a newer host keeps its raw text.
+  const sourceCodes = scanReport?.sourceCodes ?? [];
+  // The idle-Session line explains an empty pass, so it only speaks when that is the whole story:
+  // nothing read, nothing sent, nothing proposed, and no source the pass could not read.
+  const emptyPass = !!scanReport && scanReport.candidates === 0 && scanReport.promptsSent === 0
+    && scanReport.answersSent === 0;
+  const quietIdleSessions = idleSessions > 0 && emptyPass && inconsistentSessions === 0;
   const busy = scanning || rescanner || merging || rollingBack || deciding !== null || adding;
   const failure = snapshot.status === 'failed' ? snapshot : undefined;
   const refused = snapshot.status === 'refused' ? snapshot : undefined;
@@ -704,6 +725,27 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
         {outcome.report.storeCode && <div><dt>{t('intelligence.rules.storeCode')}</dt>
           <dd><code data-intelligence-part="scanStoreCode">{outcome.report.storeCode}</code></dd></div>}
       </dl>}
+      {outcome?.kind === 'scan' && inconsistentSessions > 0 && <p className="project-intelligence__status"
+        role="status" data-intelligence-part="scanSourcesInconsistent"
+        data-source-codes={sourceCodes.length ? sourceCodes.join(' ') : 'session_source_inconsistent'}>
+        {/* What the pass covered nothing from, said as its own line: the code that names it stays
+            visible beside the count, and the sentence states that the rules in force are not part
+            of what a read could not reach. */}
+        <span>{t('intelligence.rules.sourcesInconsistent', {
+          count: formatNumber(inconsistentSessions),
+        })}</span>
+        {(sourceCodes.length ? sourceCodes : ['session_source_inconsistent']).map(code => (
+          <code key={code} className="project-intelligence__code" data-intelligence-part="scanSourceCode">
+            {code}
+          </code>
+        ))}
+      </p>}
+      {quietIdleSessions && <p className="project-intelligence__status" role="status"
+        data-intelligence-part="scanWithoutTurns">
+        {/* An idle workspace, not a failed read: the listed Sessions hold no turn to learn from,
+            and no rule already in force depends on them. */}
+        {t('intelligence.rules.sourcesWithoutTurns', { count: formatNumber(idleSessions) })}
+      </p>}
       {outcome?.kind === 'rescan' && <dl className="project-intelligence__facts"
         data-intelligence-part="rescanReport" data-rescan-code={outcome.report.code}>
         <div><dt>{t('intelligence.rules.rescanReport')}</dt>
