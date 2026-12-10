@@ -80,6 +80,18 @@ const MAX_SKIP_ATTEMPTS: u32 = 2;
 /// The reason code a bad-input attempt is recorded under. A stable token, never user text.
 const BAD_INPUT_REASON: &str = "model_refused";
 
+/// The metadata one message the app submitted in a user-role row carries: a denied kind.
+///
+/// A turn with no provenance record at all is admitted, so a fixture that needs a turn the
+/// projection refuses has to name a kind on the deny list, and `bot` is one no human act produces.
+fn denied_kind_metadata() -> serde_json::Value {
+    let provenance = UserMessageProvenance {
+        schema_version: CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+        kind: UserMessageSubmissionKind::Bot,
+    };
+    json!({ USER_MESSAGE_PROVENANCE_METADATA_KEY: provenance.encode() })
+}
+
 /// One persisted user dialog turn of a direct desktop-UI submission.
 ///
 /// The authoritative revision is not a fixture field: it is the content digest of the persisted
@@ -1086,8 +1098,8 @@ async fn a_page_with_no_eligible_input_still_advances() {
     let store = store_at(dir.path());
     let mut stored = turns("s1", 4);
     for turn in stored.iter_mut().take(3) {
-        // No provenance record: every one of these turns is refused by the projection.
-        turn.user_message.metadata = None;
+        // A denied submission kind: every one of these turns is refused by the projection.
+        turn.user_message.metadata = Some(denied_kind_metadata());
     }
     let upper = point("s1", 2);
     store
@@ -1988,14 +2000,15 @@ fn write_interval_turn_as(root: &Path, session_id: &str, turn: &DialogTurnData) 
     .expect("the fixture turn is written");
 }
 
-/// A stored user turn that looks like learning material but proves no admitted submission.
+/// A stored user turn that looks like learning material but proves a denied submission kind.
 ///
 /// It is a user dialog with an id and a short text, so the reader's own shape predicate would count
-/// it; it carries no submission provenance, so the eligibility projection refuses it. The two
-/// answers must not disagree about the learning budget.
+/// it; its record names a kind on the deny list, so the eligibility projection refuses it - a turn
+/// with no record at all would be admitted. The two answers must not disagree about the learning
+/// budget.
 fn ineligible_turn(session_id: &str, index: usize, text: &str) -> DialogTurnData {
     let mut turn = turn_at(session_id, index, text);
-    turn.user_message.metadata = None;
+    turn.user_message.metadata = Some(denied_kind_metadata());
     turn
 }
 

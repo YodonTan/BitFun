@@ -118,8 +118,8 @@ use super::rules_candidates::{
     validate_rules_output, RulesCandidateBounds, RulesGenerationRaw, ValidatedRule,
 };
 use super::rules_contract::{
-    RulesInputItem, RulesInputItemKind, RulesLearningBounds, RulesPromptBatch,
-    RulesSessionProvenance,
+    RulesInputCounters, RulesInputItem, RulesInputItemKind, RulesInputRejectionReason,
+    RulesLearningBounds, RulesPromptBatch, RulesSessionProvenance, TURN_LEVEL_REJECTION_REASONS,
 };
 use super::rules_dedup::{DedupError, DedupRequest, DedupRule, RulesSemanticDedup};
 use super::rules_cursor::{
@@ -176,6 +176,13 @@ pub(crate) const SCAN_GENERATED_CODE: &str = "generated";
 pub(crate) const SCAN_NO_CANDIDATES_CODE: &str = "no_candidates";
 /// Nothing in this scope was pending, so no model was asked and no cursor moved.
 pub(crate) const SCAN_NO_INPUT_CODE: &str = "no_input";
+/// Turns were read and every one of them was refused by the admission gates.
+///
+/// It is deliberately not [`SCAN_NO_INPUT_CODE`]: a workspace whose Sessions hold readable turns
+/// that this build will not learn from has material and a reason, and a surface that showed "no
+/// input" for it would be answering a question the pass never asked. Nothing is settled here
+/// either - there is nothing to generate from - so the interval stays pending.
+pub(crate) const SCAN_NO_LEARNABLE_INPUT_CODE: &str = "no_learnable_input";
 /// The control record names no model reference, or the one it names no longer resolves.
 pub(crate) const SCAN_MODEL_UNRESOLVABLE_CODE: &str = "model_unresolvable";
 /// The reply was not the documented document.
@@ -314,6 +321,14 @@ pub(crate) struct ScanReport {
     pub(crate) sessions_listed: usize,
     /// Sessions whose prompt page covered its frozen bound this pass.
     pub(crate) sessions_scanned: usize,
+    /// Sessions whose interval read produced a page.
+    ///
+    /// A page is read even when every row of it is refused or excluded - that is exactly what this
+    /// field exists to show. A Session a bound deferred, a gap stopped or an idle one never got this
+    /// far and is counted in [`Self::sessions_pending`] or [`Self::sessions_without_turns`] instead.
+    /// It is counted at the page, not at the settle: the difference between [`Self::sessions_read`]
+    /// and [`Self::sessions_scanned`] is "the input was refused" rather than "there was none".
+    pub(crate) sessions_read: usize,
     /// Prompt items the pages admitted.
     pub(crate) prompts_examined: usize,
     /// Answer items the shards admitted.
@@ -324,6 +339,23 @@ pub(crate) struct ScanReport {
     pub(crate) answers_sent: usize,
     /// Prompt items excluded whole for their own length.
     pub(crate) prompts_excluded: usize,
+    /// Turn-level admission refusals over the pages this pass read, one per refused turn.
+    ///
+    /// An overlong item is not counted here: it is [`Self::prompts_excluded`], the terminal state
+    /// of its own layer, and counting it twice would make one refusal look like two. Everything
+    /// else - a denied submission kind, an unreadable record, a marker, an empty text, another
+    /// scope - is here, and [`Self::rejection_counts`] says how they split.
+    pub(crate) prompts_rejected: usize,
+    /// Items admitted although their message carried no provenance record at all.
+    ///
+    /// Informational, like the per-page counter it sums: a missing record is admitted by decision,
+    /// so this reports how much learned material came from a row nothing attested.
+    pub(crate) admitted_unattested: usize,
+    /// [`Self::prompts_rejected`] split by reason, in the declared code order, non-zero rows only.
+    ///
+    /// The order is fixed rather than first-seen, so two passes over one input render the same
+    /// rows and a surface can diff them.
+    pub(crate) rejection_counts: Vec<RulesRejectionCount>,
     /// Answer items the store classified as unsendable at any bound, excluded whole.
     pub(crate) answers_excluded: usize,
     /// Candidates the reply yielded and the candidate store holds as pending.
@@ -378,11 +410,15 @@ impl ScanReport {
             model_id: None,
             sessions_listed: 0,
             sessions_scanned: 0,
+            sessions_read: 0,
             prompts_examined: 0,
             answers_examined: 0,
             prompts_sent: 0,
             answers_sent: 0,
             prompts_excluded: 0,
+            prompts_rejected: 0,
+            admitted_unattested: 0,
+            rejection_counts: Vec::new(),
             answers_excluded: 0,
             candidates: 0,
             sessions_settled: 0,
@@ -396,6 +432,18 @@ impl ScanReport {
             store_code: None,
         }
     }
+}
+
+/// One rejection code and how many times a pass answered it.
+///
+/// It carries a code from [`RulesInputRejectionReason::code`] and a count, never a message id, a
+/// session id or any text: the report states why input was refused, not what it said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RulesRejectionCount {
+    /// The stable rejection code.
+    pub(crate) code: &'static str,
+    /// How many turns were refused with that code.
+    pub(crate) count: usize,
 }
 
 /// The candidates this scope holds as pending proposals, in recording order.
@@ -730,6 +778,9 @@ pub(crate) async fn scan_rules_once_with_deadline(
     let mut frozen = FreezeLedger::default();
     let mut remaining_items = MAX_PASS_ITEMS;
     let mut remaining_bytes = MAX_PASS_TOTAL_BYTES;
+    // What the eligibility projection answered for every turn the pages read, folded across the
+    // Sessions. It is reporting only: no cursor, no acceptance and no generation reads it.
+    let mut admission = RulesInputCounters::default();
     // The code of the last deferral that leaves a Session pending, so a pass with no material at all
     // can name the reason instead of reporting a blanket absence of input.
     let mut unprojectable: Option<String> = None;
@@ -755,10 +806,16 @@ pub(crate) async fn scan_rules_once_with_deadline(
         .await;
         match collected_session {
             Ok(Collected::Input(input)) => {
+                report.sessions_read += 1;
                 report.prompts_examined += input.page.items.len();
                 report.prompts_excluded += input.page.excluded_overlong.len();
                 report.answers_examined += input.answer_items;
                 report.answers_excluded += input.answer_excluded;
+                admission.merge(&input.page.counters);
+                // Kept current at every page, not only at the end of the loop: a later Session's
+                // fatal refusal returns from inside this loop, and a surface must still see what the
+                // pages that were read already answered.
+                materialize_admission(&mut report, &admission);
                 remaining_items = remaining_items.saturating_sub(input.items.len());
                 remaining_bytes = remaining_bytes
                     .saturating_sub(input.items.iter().map(|item| item.raw_bytes).sum());
@@ -807,15 +864,19 @@ pub(crate) async fn scan_rules_once_with_deadline(
         items.extend(input.items.iter().cloned());
     }
     if items.is_empty() {
-        // Nothing this scope's Sessions hold is pending and learnable: no model is asked and no
-        // cursor moves. An interval whose every turn the projection refused is reported the same
-        // way, because there is no material to generate from - unless a Session was deferred
-        // because an answer of it can never be learned, which is the reason worth naming: a surface
-        // that saw only `no_input` could not tell an idle scope from one whose answer will never be
-        // learned by this build.
-        report.code = unprojectable
-            .clone()
-            .unwrap_or_else(|| SCAN_NO_INPUT_CODE.to_owned());
+        // Three answers are possible here, and a surface has to be able to tell them apart. A
+        // Session that stored no turn is `no_input`: there was nothing to read. A pass whose pages
+        // were read and whose every turn the admission gates refused is `no_learnable_input`: the
+        // material is there and this build will not learn from it, which is not the same answer. A
+        // Session deferred because an answer of it can never be learned names that reason instead,
+        // because it is the one a user can act on.
+        report.code = unprojectable.clone().unwrap_or_else(|| {
+            if report.prompts_rejected > 0 || report.sessions_read > 0 {
+                SCAN_NO_LEARNABLE_INPUT_CODE.to_owned()
+            } else {
+                SCAN_NO_INPUT_CODE.to_owned()
+            }
+        });
         return frozen
             .release(
                 &sidecar,
@@ -1195,6 +1256,39 @@ async fn list_sessions(sessions_root: PathBuf) -> Result<SessionScopeFacts, ()> 
         Ok(Err(_)) => Err(()),
         Err(_) => Err(()),
     }
+}
+
+/// Copies the folded admission counters onto the report.
+///
+/// Called after every page, so the fields are already true when a later Session's fatal refusal
+/// returns from inside the collection loop. An overlong item is excluded whole by its own layer and
+/// already counted in [`ScanReport::prompts_excluded`], so it is not a rejection here - counting it
+/// in both places would make one refused turn look like two.
+fn materialize_admission(report: &mut ScanReport, admission: &RulesInputCounters) {
+    report.prompts_rejected = admission.rejected - admission.rejected_overlong_item;
+    report.admitted_unattested = admission.admitted_unattested;
+    report.rejection_counts = rejection_counts_of(admission);
+}
+
+/// The report's rejection rows: one per non-zero reason, in the declared code order.
+///
+/// The order comes from [`TURN_LEVEL_REJECTION_REASONS`] rather than from the order the pass
+/// happened to see a reason, so the same input always renders the same list. `overlong_item` is
+/// deliberately absent - it is a terminal exclusion of its own layer, reported as
+/// [`ScanReport::prompts_excluded`] - and every other turn-level reason is included exactly when it
+/// was answered at least once.
+fn rejection_counts_of(counters: &RulesInputCounters) -> Vec<RulesRejectionCount> {
+    TURN_LEVEL_REJECTION_REASONS
+        .iter()
+        .filter(|reason| **reason != RulesInputRejectionReason::OverlongItem)
+        .filter_map(|reason| {
+            let count = counters.count_of(*reason);
+            (count > 0).then_some(RulesRejectionCount {
+                code: reason.code(),
+                count,
+            })
+        })
+        .collect()
 }
 
 /// The learning bounds this pass admits items under.

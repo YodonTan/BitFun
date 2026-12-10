@@ -2,10 +2,12 @@
 //!
 //! # What this layer decides
 //!
-//! One persisted dialog turn becomes at most one [`RulesInputItem`], and it becomes one only
-//! when every fact needed to prove that a human wrote it is present. The decision is an
-//! allow-list: a turn is admitted because its own persisted facts satisfy each rule, not
-//! because nothing spoke against it. Anything this module cannot prove is refused with one
+//! One persisted dialog turn becomes at most one [`RulesInputItem`]. The decision is a set of facts
+//! the turn must satisfy - it is a user dialog, of a top-level Session of this workspace, with a
+//! stable id, non-empty text inside the item bound, and no known system-generated marker - plus one
+//! closed deny list: a provenance record that names a kind on
+//! [`super::rules_contract::DENIED_SUBMISSION_KINDS`] refuses the turn, while a turn with no record
+//! at all is admitted. Anything this module refuses is answered with one
 //! [`RulesInputRejectionReason`], and a refusal is the normal answer, not an error path.
 //!
 //! # Where the text comes from
@@ -53,7 +55,7 @@ use openbitfun_services_core::session::{DialogTurnData, DialogTurnKind};
 use super::rules_contract::{
     known_system_generated_marker, RulesInputCounters, RulesInputItem, RulesInputItemKind,
     RulesInputRejection, RulesInputRejectionReason, RulesLearningBounds, RulesSessionProvenance,
-    ADMITTED_SUBMISSION_KINDS,
+    DENIED_SUBMISSION_KINDS,
 };
 
 /// What one persisted user message proves about who submitted it.
@@ -89,6 +91,15 @@ fn submission_kind(metadata: Option<&serde_json::Value>) -> ProvenanceRead {
     }
 }
 
+/// What one persisted turn proves about who submitted it, for a caller that only needs to count.
+///
+/// [`project_turn`] makes the same read; this is the read without the projection, so a pager that
+/// admitted a turn can record whether it came from an unattested row without deciding anything a
+/// second time.
+pub(crate) fn admission_provenance(turn: &DialogTurnData) -> ProvenanceRead {
+    submission_kind(turn.user_message.metadata.as_ref())
+}
+
 /// Refuses one turn, tagging the refusal with the persisted message id it carries.
 fn refuse(turn: &DialogTurnData, reason: RulesInputRejectionReason) -> RulesInputRejection {
     let message_id = &turn.user_message.id;
@@ -109,7 +120,8 @@ fn refuse(turn: &DialogTurnData, reason: RulesInputRejectionReason) -> RulesInpu
 /// 1. the persisted turn kind must be a user dialog;
 /// 2. the session's scope must be this workspace, the session must be a standard session and
 ///    it must not have been delegated by another session;
-/// 3. the message must prove a submission kind this slice admits;
+/// 3. the message must not prove a denied submission kind, and a message with no provenance
+///    record at all is admitted;
 /// 4. the message must not carry a known system-generated marker;
 /// 5. the message must carry its stable persisted identifier, because this layer never mints
 ///    one and an item without it can be neither traced nor deduplicated;
@@ -138,17 +150,19 @@ pub(crate) fn project_turn(
         ));
     }
     match submission_kind(turn.user_message.metadata.as_ref()) {
-        ProvenanceRead::Missing => {
-            return Err(refuse(turn, RulesInputRejectionReason::MissingProvenance));
-        }
+        // A record that was never written proves nothing about the author, so it decides nothing:
+        // the deny list below is the only provenance gate, and it needs a kind to match.
+        ProvenanceRead::Missing => {}
+        // A record that exists but cannot be read is the one provenance refusal left: a denied kind
+        // cannot be excluded from a record this build does not decode.
         ProvenanceRead::Unknown => {
             return Err(refuse(turn, RulesInputRejectionReason::UnknownProvenance));
         }
         ProvenanceRead::Kind(kind) => {
-            if !ADMITTED_SUBMISSION_KINDS.contains(&kind) {
+            if DENIED_SUBMISSION_KINDS.contains(&kind) {
                 return Err(refuse(
                     turn,
-                    RulesInputRejectionReason::UnattestedSubmissionKind,
+                    RulesInputRejectionReason::DeniedSubmissionKind,
                 ));
             }
         }
@@ -205,6 +219,11 @@ pub(crate) fn project_turns(
         match project_turn(turn, session, bounds) {
             Ok(item) => {
                 counters.admitted += 1;
+                if admission_provenance(turn) == ProvenanceRead::Missing {
+                    // Informational only: the item was admitted by decision, and this records how
+                    // much of the admitted material came from a row nothing attested.
+                    counters.admitted_unattested += 1;
+                }
                 items.push(item);
             }
             Err(rejection) => counters.record(&rejection),
@@ -363,6 +382,14 @@ mod tests {
         metadata_with_record(provenance_record())
     }
 
+    /// The metadata one message of the stated submission kind carries.
+    fn metadata_of_kind(kind: &str) -> Map<String, Value> {
+        metadata_with_record(json!({
+            "schema_version": CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+            "kind": kind,
+        }))
+    }
+
     fn as_value(metadata: Map<String, Value>) -> Value {
         Value::Object(metadata)
     }
@@ -479,16 +506,38 @@ mod tests {
         );
     }
 
-    /// Blocks the regression where old or stripped data is admitted because "nothing proved it
-    /// was not human"; an absent record proves nothing.
+    /// Blocks the regression where a message that merely lacks a provenance record is refused again.
+    ///
+    /// Admission is a deny list: only a written record can name a denied kind, so nothing that was
+    /// never written can refuse a turn. This is the case the reported panel was made of - 211 of a
+    /// user's turns predate the provenance key.
     #[test]
-    fn a_message_without_a_provenance_record_is_rejected() {
+    fn a_message_without_a_provenance_record_is_admitted() {
         for metadata in [None, Some(json!({"someOtherKey": 1})), Some(json!("text"))] {
-            assert_eq!(
-                rejection_reason(&turn_with("prompt", metadata), &session(), &bounds()),
-                RulesInputRejectionReason::MissingProvenance
-            );
+            let item = project_turn(&turn_with("prompt", metadata), &session(), &bounds())
+                .expect("a message with no record is admitted");
+            assert_eq!(item.text, "prompt");
+            assert_eq!(item.item_id, MESSAGE_ID);
         }
+
+        let (items, counters) = project_turns(
+            &[
+                turn_with("prompt", None),
+                turn_with("attested", Some(as_value(desktop_ui_metadata()))),
+                turn_with("denied", Some(as_value(metadata_of_kind("bot")))),
+            ],
+            &session(),
+            &bounds(),
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(counters.scanned, 3);
+        assert_eq!(counters.admitted, 2);
+        assert_eq!(counters.rejected, 1);
+        assert_eq!(
+            counters.admitted_unattested, 1,
+            "only the admitted item that carried no record is counted here"
+        );
+        assert_eq!(counters.rejected_denied_submission_kind, 1);
     }
 
     /// Blocks the regression where an unreadable record is treated as an admission or as a
@@ -530,20 +579,18 @@ mod tests {
         );
     }
 
-    /// Blocks the regression where a well-formed record for a source this slice cannot prove
-    /// is admitted just because the record parsed.
+    /// Blocks the regression where a source the deny list does not name is refused: every one of
+    /// these kinds is a human act reaching the session through some transport, not an app-authored
+    /// row.
     #[test]
-    fn a_submission_kind_other_than_desktop_ui_is_rejected() {
-        let not_desktop_ui = [
+    fn every_submission_kind_the_deny_list_does_not_name_is_admitted() {
+        let admitted = [
+            UserMessageSubmissionKind::DesktopUi,
             UserMessageSubmissionKind::DesktopApi,
-            UserMessageSubmissionKind::AgentSession,
-            UserMessageSubmissionKind::ScheduledJob,
             UserMessageSubmissionKind::RemoteRelay,
-            UserMessageSubmissionKind::Bot,
             UserMessageSubmissionKind::Cli,
-            UserMessageSubmissionKind::SdkHost,
         ];
-        for kind in not_desktop_ui {
+        for kind in admitted {
             let turn = turn_with(
                 "prompt",
                 Some(as_value(metadata_with_record(json!({
@@ -551,11 +598,40 @@ mod tests {
                     "kind": kind,
                 })))),
             );
-            assert_eq!(
-                rejection_reason(&turn, &session(), &bounds()),
-                RulesInputRejectionReason::UnattestedSubmissionKind,
-                "submission kind {kind:?} has no attestation in this slice"
+            let item = project_turn(&turn, &session(), &bounds())
+                .unwrap_or_else(|rejection| panic!("{kind:?} is admitted: {:?}", rejection.reason));
+            assert_eq!(item.text, "prompt");
+        }
+    }
+
+    /// Blocks the regression where a kind on the deny list is learned because its record parsed.
+    ///
+    /// The list is the only provenance gate left, so a kind that reaches the generator from here is
+    /// text the app, a bot or a scheduler wrote in a user-role row.
+    #[test]
+    fn every_denied_submission_kind_is_rejected_by_name() {
+        let denied = [
+            UserMessageSubmissionKind::ScheduledJob,
+            UserMessageSubmissionKind::Bot,
+            UserMessageSubmissionKind::AgentSession,
+            UserMessageSubmissionKind::SdkHost,
+        ];
+        for kind in denied {
+            let turn = turn_with(
+                "prompt",
+                Some(as_value(metadata_with_record(json!({
+                    "schema_version": CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+                    "kind": kind,
+                })))),
             );
+            let rejection = project_turn(&turn, &session(), &bounds())
+                .expect_err("a denied kind is refused");
+            assert_eq!(
+                rejection.reason,
+                RulesInputRejectionReason::DeniedSubmissionKind,
+                "submission kind {kind:?} is on the deny list"
+            );
+            assert_eq!(rejection.reason.code(), "denied_submission_kind");
         }
     }
 
@@ -744,17 +820,17 @@ mod tests {
     }
 
     /// Blocks the regression where one reason is silently folded into another, which would
-    /// hide a widened allow-list behind an innocent counter.
+    /// hide a widened deny list behind an innocent counter.
     #[test]
     fn the_counters_separate_every_rejection_reason() {
-        let mut no_provenance = eligible_turn("prompt");
-        no_provenance.user_message.metadata = None;
+        let mut denied = eligible_turn("prompt");
+        denied.user_message.metadata = Some(as_value(metadata_of_kind("bot")));
         let mut empty = eligible_turn("   ");
         empty.user_message.id = "user_message_empty".to_string();
         let mut command = eligible_turn("local command");
         command.kind = DialogTurnKind::LocalCommand;
         command.user_message.id = "user_message_command".to_string();
-        let turns = [eligible_turn("good prompt"), no_provenance, empty, command];
+        let turns = [eligible_turn("good prompt"), denied, empty, command];
 
         let (items, counters) = project_turns(&turns, &session(), &bounds());
 
@@ -763,10 +839,14 @@ mod tests {
         assert_eq!(counters.scanned, 4);
         assert_eq!(counters.admitted, 1);
         assert_eq!(counters.rejected, 3);
-        assert_eq!(counters.rejected_missing_provenance, 1);
+        assert_eq!(counters.rejected_denied_submission_kind, 1);
         assert_eq!(counters.rejected_empty_content, 1);
         assert_eq!(counters.rejected_not_user_dialog, 1);
         assert_eq!(counters.rejected_overlong_item, 0);
+        assert_eq!(
+            counters.admitted_unattested, 0,
+            "the admitted turn carries a record, so nothing here was admitted unattested"
+        );
         assert_eq!(
             counters.scanned,
             counters.admitted + counters.rejected,
@@ -1003,12 +1083,14 @@ mod tests {
         }
     }
 
-    /// Blocks the regression where an imported record's own attached source survives the import
-    /// boundary and becomes rules-learning input: the persisted turn carries no provenance key, so
-    /// the projection refuses it as missing provenance while the same record before the import is
-    /// admitted.
+    /// Pins what the import boundary does to admission, now that a missing record is admitted.
+    ///
+    /// The import path does not carry a message's provenance: the persisted turn it writes has no
+    /// provenance key. Under a deny list that fact no longer changes the verdict - the text was
+    /// learnable before the import and it is learnable after it - so this case asserts both halves,
+    /// and asserts the record really is gone, so the conclusion is not an accident of the fixture.
     #[tokio::test]
-    async fn an_imported_turn_is_not_learnable() {
+    async fn an_imported_turn_stays_learnable_although_its_record_is_dropped() {
         use openbitfun_services_core::session::{
             OfflineSessionBundle, OfflineSessionImportStore, SessionMetadata, SessionStorageLayout,
             StoredDialogTurnFile,
@@ -1044,9 +1126,13 @@ mod tests {
         .expect("the imported turn file decodes");
 
         assert_eq!(
-            rejection_reason(&persisted.turn, &session(), &bounds()),
-            RulesInputRejectionReason::MissingProvenance,
-            "an imported record cannot become learning input"
+            submission_kind(persisted.turn.user_message.metadata.as_ref()),
+            ProvenanceRead::Missing,
+            "the premise: the import path does not carry the original record"
         );
+        let item = project_turn(&persisted.turn, &session(), &bounds())
+            .expect("a missing record is admitted, so the imported turn is learnable");
+        assert_eq!(item.text, "prompt written by another installation");
+        assert_eq!(item.item_id, MESSAGE_ID);
     }
 }

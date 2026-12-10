@@ -768,8 +768,9 @@ fn workspace_model_options(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanReport {
-    /// Overall code: `generated`, `no_candidates`, `no_input`, `model_unresolvable`, `scope_busy`,
-    /// `scope_not_intelligent`, `invalid_reply`, `store_refused`, a generator code, a resolver code.
+    /// Overall code: `generated`, `no_candidates`, `no_input`, `no_learnable_input`,
+    /// `model_unresolvable`, `scope_busy`, `scope_not_intelligent`, `invalid_reply`, `store_refused`,
+    /// a generator code, a resolver code.
     pub code: String,
     /// The explicit model reference the pass ran under, when it got that far.
     pub model_id: Option<String>,
@@ -777,6 +778,13 @@ pub struct ScanReport {
     pub sessions_listed: usize,
     /// Sessions the pass read.
     pub sessions_scanned: usize,
+    /// Sessions whose interval read produced a page.
+    ///
+    /// A page is read even when every row of it is refused or excluded, which is what this counter is
+    /// for. It differs from [`Self::sessions_scanned`] exactly then: `sessionsRead > 0` with
+    /// `sessionsScanned == 0` is "there was material and it was refused", which is what
+    /// [`Self::code`] answers with `no_learnable_input`.
+    pub sessions_read: usize,
     /// Prompt items the pages admitted.
     pub prompts_examined: usize,
     /// Answer items the shards admitted.
@@ -787,6 +795,18 @@ pub struct ScanReport {
     pub answers_sent: usize,
     /// Prompt items excluded whole for their own length.
     pub prompts_excluded: usize,
+    /// Turn-level admission refusals over the pages the pass read.
+    ///
+    /// An overlong item is not here: it is [`Self::prompts_excluded`], the terminal state of its own
+    /// layer. [`Self::rejection_counts`] splits this number by reason.
+    pub prompts_rejected: usize,
+    /// Items admitted although their message carried no provenance record at all.
+    ///
+    /// Informational: a missing record is admitted by decision, so this counts how much learned
+    /// material came from a row nothing attested.
+    pub admitted_unattested: usize,
+    /// [`Self::prompts_rejected`] split by reason, in the pass's declared code order.
+    pub rejection_counts: Vec<RejectionCountView>,
     /// Answer items the answer store classified as unsendable, excluded whole.
     pub answers_excluded: usize,
     /// Candidates the reply yielded, held as pending proposals.
@@ -813,6 +833,19 @@ pub struct ScanReport {
     pub dedup_code: Option<String>,
     /// The refusing store's own code, when a store refused.
     pub store_code: Option<String>,
+}
+
+/// One rejection code and its count, as a surface renders it.
+///
+/// The code comes from the eligibility projection's closed set and the count is the pass's own: no
+/// text, no message id and no session id, so a report can be shown without exposing what was read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectionCountView {
+    /// The stable rejection code.
+    pub code: String,
+    /// How many turns the pass refused with that code.
+    pub count: usize,
 }
 
 /// One rule candidate as a surface renders it.
@@ -1070,11 +1103,22 @@ impl ScanReport {
             model_id: report.model_id,
             sessions_listed: report.sessions_listed,
             sessions_scanned: report.sessions_scanned,
+            sessions_read: report.sessions_read,
             prompts_examined: report.prompts_examined,
             answers_examined: report.answers_examined,
             prompts_sent: report.prompts_sent,
             answers_sent: report.answers_sent,
             prompts_excluded: report.prompts_excluded,
+            prompts_rejected: report.prompts_rejected,
+            admitted_unattested: report.admitted_unattested,
+            rejection_counts: report
+                .rejection_counts
+                .into_iter()
+                .map(|row| RejectionCountView {
+                    code: row.code.to_owned(),
+                    count: row.count,
+                })
+                .collect(),
             answers_excluded: report.answers_excluded,
             candidates: report.candidates,
             sessions_settled: report.sessions_settled,

@@ -24,11 +24,12 @@ use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
 use crate::service::workspace_intelligence::rules_cursor::turn_identity;
 use crate::service::workspace_intelligence::rules_pass::{
     pending_candidates, scan_rules_once, scan_rules_once_with_deadline, RulesGenerator,
-    RulesGeneratorError, ScanReport, GENERATOR_CANCELLED_CODE, GENERATOR_PROVIDER_CODE,
-    GENERATOR_TIMEOUT_CODE, MAX_PASS_ITEMS, MAX_PASS_ITEM_BYTES, MAX_PASS_REQUEST_BYTES,
-    MAX_PASS_TOTAL_BYTES, SCAN_ANSWER_UNPROJECTABLE_CODE, SCAN_GENERATED_CODE,
-    SCAN_INVALID_REPLY_CODE, SCAN_MODEL_UNRESOLVABLE_CODE, SCAN_NO_CANDIDATES_CODE,
-    SCAN_NO_INPUT_CODE, SCAN_REQUEST_TOO_LARGE_CODE, SCAN_SESSION_SOURCE_INCONSISTENT_CODE,
+    RulesGeneratorError, RulesRejectionCount, ScanReport, GENERATOR_CANCELLED_CODE,
+    GENERATOR_PROVIDER_CODE, GENERATOR_TIMEOUT_CODE, MAX_PASS_ITEMS, MAX_PASS_ITEM_BYTES,
+    MAX_PASS_REQUEST_BYTES, MAX_PASS_TOTAL_BYTES, SCAN_ANSWER_UNPROJECTABLE_CODE,
+    SCAN_GENERATED_CODE, SCAN_INVALID_REPLY_CODE, SCAN_MODEL_UNRESOLVABLE_CODE,
+    SCAN_NO_CANDIDATES_CODE, SCAN_NO_INPUT_CODE, SCAN_NO_LEARNABLE_INPUT_CODE,
+    SCAN_REQUEST_TOO_LARGE_CODE, SCAN_SESSION_SOURCE_INCONSISTENT_CODE,
     SCAN_SOURCE_UNREADABLE_CODE, SCAN_STORE_REFUSED_CODE,
 };
 use crate::service::workspace_intelligence::rules_candidates::RulesGenerationRaw;
@@ -2585,4 +2586,774 @@ async fn a_degraded_catalog_does_not_hide_the_stored_turns() {
         assert_eq!(report.sessions_scanned, 1);
         assert_eq!(host.settled(SESSION).await, Some(2), "the interval settles");
     }
+}
+
+// =============================================================================
+// ADMISSION — a real-shaped workspace, and which sources are learned.
+//
+// These cases started as the diagnosis of a reported panel that showed
+// `no_input` with `sessionsListed = 12`, `sessionsScanned = 0` and every other
+// counter zero. The read side was proven innocent: it reads every stored turn.
+// Admission was the whole answer - only a `desktop_ui` provenance record was
+// admitted, and a message written before the provenance key existed (or by a
+// queued prompt, which is recorded without one) was refused as
+// `missing_provenance`. Admission is now a closed deny-list instead: every
+// source is learned except the four that no human act produces, and a message
+// with no record at all is admitted.
+//
+// Every case builds a Session in the shape the owner actually persists, drives
+// the real entry, and asserts the read side, the per-turn verdict, the pass
+// counters and the report code - so the answer stays evidence, not opinion.
+// =============================================================================
+
+use crate::service::workspace_intelligence::rules_contract::{
+    RulesLearningBounds, RulesSessionProvenance,
+};
+use crate::service::workspace_intelligence::rules_cursor::{
+    freeze_upper_bound, RulesCursorBounds,
+};
+use crate::service::workspace_intelligence::rules_input::project_turn;
+use crate::service::workspace_intelligence::rules_pass::{MAX_PASS_RAW_TURNS, MAX_PASS_SESSIONS};
+use crate::service::workspace_intelligence::session_source::{
+    read_session_interval, SessionIntervalBounds, SessionIntervalRead,
+};
+use openbitfun_core_types::SessionKind;
+use openbitfun_services_core::workspace_intelligence_rules_sidecar::RulesCursorPoint;
+
+/// Turns every diagnostic Session stores.
+const DIAGNOSTIC_TURNS: usize = 4;
+
+/// The stable turn id the owner writes for one position.
+fn real_turn_id(session_id: &str, index: usize) -> String {
+    format!("dialog_1794900000000_{session_id}_{index}")
+}
+
+/// The provenance facts the pass projects one Session under.
+///
+/// It is the attribution the listing already performed: this workspace's own top-level standard
+/// Session.
+fn diagnostic_provenance(session_id: &str) -> RulesSessionProvenance {
+    RulesSessionProvenance {
+        workspace_id: WORKSPACE.to_owned(),
+        session_id: session_id.to_owned(),
+        session_scope_matches: true,
+        session_kind: SessionKind::Standard,
+        has_parent_relationship: false,
+    }
+}
+
+/// One persisted turn record in the exact shape the owner writes it.
+///
+/// `schema_version: 2`, a snake_case schema tag and camelCase fields, `kind: "user_dialog"`, the
+/// four `userMessage` fields, `modelRounds`, the timing pair, `tokenUsage`, `finishReason`,
+/// `hasFinalResponse` and `status`. `userMessage.metadata` carries only the keys a real turn carries
+/// (the runtime and policy facts); `provenance` is added at that same top level when a case states
+/// one, exactly where the owner puts it.
+fn real_shaped_turn(session_id: &str, index: usize, provenance: Option<Value>) -> Value {
+    let timestamp = 1_794_900_000_000u64 + index as u64;
+    let mut metadata = json!({
+        "resolved_permission_mode": "full_access",
+        "runtime_model_binding_fingerprint": "24c13d7736b4ebb70ab9dc7b9e5b14a51f21a4419a75bc4e14bf85c403dc5009",
+        "runtime_reasoning_fingerprint": "cfa3b79f70164fde3f2182c1b403d9fe622240335624f78cbaffde329db27660",
+        "runtime_reasoning_preset": "xhigh",
+        "runtime_reasoning_selection": "xhigh",
+        "runtime_resolved_model_id": "gpt-6.1-sol",
+    });
+    if let Some(provenance) = provenance {
+        metadata[USER_MESSAGE_PROVENANCE_METADATA_KEY] = provenance;
+    }
+    json!({
+        "schema_version": 2,
+        "turnId": real_turn_id(session_id, index),
+        "turnIndex": index,
+        "sessionId": session_id,
+        "timestamp": timestamp,
+        "kind": "user_dialog",
+        "agentType": "Ultimate",
+        "userMessage": {
+            "id": format!("{session_id}-message-{index}"),
+            "content": format!("read-only investigation turn {index}"),
+            "timestamp": timestamp,
+            "metadata": metadata,
+        },
+        "modelRounds": [],
+        "startTime": timestamp,
+        "endTime": timestamp + 1_000,
+        "tokenUsage": {
+            "inputTokens": 10,
+            "outputTokens": 5,
+            "cachedTokens": 0,
+            "totalTokens": 15,
+            "timestamp": timestamp,
+        },
+        "finishReason": "complete",
+        "hasFinalResponse": true,
+        "status": "completed",
+    })
+}
+
+/// The derived catalog in the shape the owner writes it: camelCase, non-empty and complete.
+fn real_shaped_catalog(session_id: &str, indices: &[usize]) -> Value {
+    let entries: Vec<Value> = indices
+        .iter()
+        .enumerate()
+        .map(|(ordinal, index)| {
+            json!({
+                "ordinal": ordinal,
+                "storageTurnIndex": index,
+                "turnId": real_turn_id(session_id, *index),
+                "preview": format!("read-only investigation turn {index}"),
+                "previewTruncated": false,
+            })
+        })
+        .collect();
+    json!({
+        "schemaVersion": 1,
+        "sessionId": session_id,
+        "revision": "v2-diagnostic",
+        "totalTurnCount": indices.len(),
+        "complete": true,
+        "entries": entries,
+    })
+}
+
+/// The provenance record the owner writes for one submission kind, spelled exactly as it persists it.
+fn provenance_record(kind: &str) -> Value {
+    json!({
+        "schema_version": CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+        "kind": kind,
+    })
+}
+
+/// Writes one Session the way the owner leaves it: owner-written metadata and index entry, a real
+/// non-empty derived catalog and one canonical turn file per position.
+///
+/// `with_provenance` names the positions that carry a provenance record and which one.
+async fn write_real_shaped_session(
+    root: &Path,
+    session_id: &str,
+    with_provenance: &[(usize, Value)],
+) {
+    let layout = SessionStorageLayout::new(root);
+    let indices: Vec<usize> = (0..DIAGNOSTIC_TURNS).collect();
+    // The metadata and the index entry come from the owner's own store: this is the half the pass
+    // attributes the Session by, so it must not be hand-written here.
+    write_session(root, session_id, WORKSPACE, &[]).await;
+    std::fs::write(
+        layout.turn_catalog_path(session_id),
+        serde_json::to_vec(&real_shaped_catalog(session_id, &indices))
+            .expect("the real-shaped catalog serializes"),
+    )
+    .expect("write the real-shaped catalog");
+    std::fs::create_dir_all(layout.turns_dir(session_id)).expect("create the turns directory");
+    for index in &indices {
+        let provenance = with_provenance
+            .iter()
+            .find(|(at, _)| at == index)
+            .map(|(_, value)| value.clone());
+        std::fs::write(
+            layout.turn_path(session_id, *index),
+            serde_json::to_vec(&real_shaped_turn(session_id, *index, provenance))
+                .expect("the real-shaped turn serializes"),
+        )
+        .expect("write the real-shaped turn");
+    }
+}
+
+/// The learning bounds the pass projects one turn under, read from the pass's own constants.
+fn diagnostic_learning_bounds() -> RulesLearningBounds {
+    RulesLearningBounds {
+        max_items: MAX_PASS_ITEMS,
+        max_total_bytes: MAX_PASS_TOTAL_BYTES,
+        max_item_bytes: MAX_PASS_ITEM_BYTES,
+    }
+}
+
+/// The pager bounds the pass freezes one Session's interval under.
+fn diagnostic_cursor_bounds() -> RulesCursorBounds {
+    let learning = diagnostic_learning_bounds();
+    RulesCursorBounds {
+        max_sessions: MAX_PASS_SESSIONS,
+        max_items: learning.max_items,
+        max_total_bytes: learning.max_total_bytes,
+        max_item_bytes: learning.max_item_bytes,
+    }
+}
+
+/// The read bounds the pass reads one Session's interval under: the page's own plus the IO ceiling.
+fn diagnostic_read_bounds() -> SessionIntervalBounds {
+    let pager = diagnostic_cursor_bounds();
+    SessionIntervalBounds {
+        max_items: pager.max_items,
+        max_total_bytes: pager.max_total_bytes,
+        max_item_bytes: pager.max_item_bytes,
+        max_raw_turns: MAX_PASS_RAW_TURNS,
+    }
+}
+
+/// What the read side did with one Session, before any model is considered.
+struct DiagnosticRead {
+    /// The read the pass probes with: `probe_upper()`, i.e. `usize::MAX`, so the walk stops on its
+    /// own budget, a hole or its IO ceiling.
+    probe: SessionIntervalRead,
+    /// The upper bound the freeze named over the probe's turns, if it named one.
+    freeze: Option<RulesCursorPoint>,
+    /// The read the pass then performs over the interval it froze - the one whose turns are actually
+    /// offered to the projection.
+    bounded: Option<SessionIntervalRead>,
+    /// One code per offered turn: `admitted`, or the projection's rejection code.
+    reasons: Vec<&'static str>,
+}
+
+/// Reads one Session the way the pass does: probe, freeze, then read the interval the freeze named,
+/// and project every turn that interval returned.
+fn diagnostic_read(host: &PassHost, session_id: &str) -> DiagnosticRead {
+    let provenance = diagnostic_provenance(session_id);
+    let bounds = diagnostic_read_bounds();
+    let probe = read_session_interval(
+        &host.sessions_root,
+        session_id,
+        &provenance,
+        None,
+        // The pass's own probe: a position far enough ahead that the walk stops on its own budget,
+        // a hole or its IO ceiling rather than on this number.
+        &RulesCursorPoint {
+            turn_index: usize::MAX,
+            turn_id: String::new(),
+            message_id: String::new(),
+            revision: String::new(),
+        },
+        &bounds,
+    )
+    .expect("a real-shaped Session is attributable");
+    let freeze = freeze_upper_bound(&probe.turns, None, &diagnostic_cursor_bounds());
+    let bounded = freeze.as_ref().map(|upper| {
+        read_session_interval(
+            &host.sessions_root,
+            session_id,
+            &provenance,
+            None,
+            upper,
+            &bounds,
+        )
+        .expect("the interval the freeze named is readable")
+    });
+    let learning = diagnostic_learning_bounds();
+    let reasons = bounded
+        .as_ref()
+        .unwrap_or(&probe)
+        .turns
+        .iter()
+        .map(|turn| match project_turn(turn, &provenance, &learning) {
+            Ok(_) => "admitted",
+            Err(rejection) => rejection.reason.code(),
+        })
+        .collect();
+    DiagnosticRead {
+        probe,
+        freeze,
+        bounded,
+        reasons,
+    }
+}
+
+/// Prints the read side: what was read, what the freeze named, and why each turn was refused.
+///
+/// A position the read refused is decoded straight from disk afterwards, so the output says *why*
+/// the record was refused - a shape this fixture got wrong, or a record the read genuinely could not
+/// prove - instead of only naming the position.
+fn print_read_side(root: &Path, label: &str, session_id: &str, diagnostic: &DiagnosticRead) {
+    println!("[{label}] read side of {session_id}:");
+    for (name, read) in [
+        ("probe (probe_upper)", Some(&diagnostic.probe)),
+        ("bounded (frozen upper)", diagnostic.bounded.as_ref()),
+    ] {
+        let Some(read) = read else {
+            println!("  {name}: not read");
+            continue;
+        };
+        println!(
+            "  {name}: turns read = {} at positions {:?}",
+            read.turns.len(),
+            read.turns
+                .iter()
+                .map(|turn| turn.turn_index)
+                .collect::<Vec<_>>()
+        );
+        println!(
+            "    stores_no_turn = {}  gap = {:?}  unreadable = {:?}  deferred = {}  \
+             raw_limit_reached = {}",
+            read.stores_no_turn,
+            read.gap.as_ref().map(|gap| gap.turn_index),
+            read.unreadable
+                .iter()
+                .map(|identity| identity.turn_index)
+                .collect::<Vec<_>>(),
+            read.deferred,
+            read.raw_limit_reached
+        );
+    }
+    let layout = SessionStorageLayout::new(root);
+    for identity in &diagnostic.probe.unreadable {
+        let path = layout.turn_path(session_id, identity.turn_index);
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<DialogTurnData>(&bytes) {
+                Ok(turn) => println!(
+                    "  refused record at {} decoded (session {} index {}) but the read refused it",
+                    identity.turn_index, turn.session_id, turn.turn_index
+                ),
+                Err(error) => println!(
+                    "  refused record at {} does not decode: {error}",
+                    identity.turn_index
+                ),
+            },
+            Err(error) => println!(
+                "  refused record at {} is unreadable: {error}",
+                identity.turn_index
+            ),
+        }
+    }
+    println!(
+        "  freeze_upper_bound = {:?}",
+        diagnostic
+            .freeze
+            .as_ref()
+            .map(|point| (point.turn_index, point.turn_id.clone()))
+    );
+    println!("  per-turn projection = {:?}", diagnostic.reasons);
+}
+
+/// Prints every counter one pass reported.
+fn print_report(label: &str, report: &ScanReport) {
+    println!("[{label}] pass report:");
+    println!("  code = {}", report.code);
+    println!(
+        "  sessions_listed = {}  sessions_scanned = {}  sessions_settled = {}  sessions_pending = {}",
+        report.sessions_listed, report.sessions_scanned, report.sessions_settled, report.sessions_pending
+    );
+    println!(
+        "  prompts_examined = {}  prompts_sent = {}  prompts_excluded = {}",
+        report.prompts_examined, report.prompts_sent, report.prompts_excluded
+    );
+    println!(
+        "  answers_examined = {}  answers_sent = {}  answers_excluded = {}",
+        report.answers_examined, report.answers_sent, report.answers_excluded
+    );
+    println!(
+        "  sessions_without_turns = {}  sessions_inconsistent = {}  source_codes = {:?}",
+        report.sessions_without_turns, report.sessions_inconsistent, report.source_codes
+    );
+    println!(
+        "  candidates = {}  released = {}  release_code = {:?}  dedup_code = {:?}  store_code = {:?}",
+        report.candidates,
+        report.released,
+        report.release_code,
+        report.dedup_code,
+        report.store_code
+    );
+}
+
+/// The reported panel's own shape: a fully real-shaped Session with **no** provenance record
+/// anywhere, which is what 211 of the user's turns look like.
+///
+/// Both halves are asserted: the read side reads every stored turn and the freeze names a real
+/// upper bound, and every one of those turns is admitted - a record that was never written is not
+/// evidence that a bot wrote the message, so the closed deny list is what decides.
+#[tokio::test]
+async fn a_real_shaped_session_without_provenance_is_learned() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_real_shaped_session(&host.sessions_root, SESSION, &[]).await;
+    println!(
+        "[A] sidecar state before the pass = {:?}",
+        host.snapshot().await
+    );
+
+    let diagnostic = diagnostic_read(&host, SESSION);
+    print_read_side(&host.sessions_root, "A", SESSION, &diagnostic);
+
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&identity(1).message_id],
+        "run the focused test first",
+    ));
+    let report = run(&host, &generator).await;
+    print_report("A", &report);
+    println!(
+        "[A] generator calls = {}  settled after the pass = {:?}  frozen after the pass = {:?}",
+        generator.calls(),
+        host.settled(SESSION).await,
+        host.frozen(SESSION).await
+    );
+
+    // (a) The read side does read the turns, and the freeze names a bound: nothing stops before the
+    // projection.
+    assert_eq!(
+        diagnostic.probe.turns.len(),
+        DIAGNOSTIC_TURNS,
+        "the probe returns every stored turn of a real-shaped Session"
+    );
+    assert!(!diagnostic.probe.stores_no_turn);
+    assert!(
+        diagnostic.probe.unreadable.is_empty()
+            && !diagnostic.probe.deferred
+            && !diagnostic.probe.raw_limit_reached,
+        "the probe stops for none of the read's own reasons"
+    );
+    assert_eq!(
+        diagnostic.probe.gap.as_ref().map(|gap| gap.turn_index),
+        Some(DIAGNOSTIC_TURNS),
+        "the probe names the first position nobody stored, because its own bound is usize::MAX"
+    );
+    let bounded = diagnostic
+        .bounded
+        .as_ref()
+        .expect("the freeze named an upper bound");
+    assert_eq!(
+        diagnostic.freeze.as_ref().map(|point| point.turn_index),
+        Some(DIAGNOSTIC_TURNS - 1),
+        "the freeze names the last stored turn"
+    );
+    assert_eq!(
+        bounded.turns.len(),
+        DIAGNOSTIC_TURNS,
+        "the interval the pass actually reads carries every turn"
+    );
+    assert!(
+        bounded.gap.is_none()
+            && bounded.unreadable.is_empty()
+            && !bounded.deferred
+            && !bounded.raw_limit_reached,
+        "the bounded read stops for none of its own reasons"
+    );
+    // (b) And every turn is admitted: a missing record is admitted by decision.
+    assert_eq!(
+        diagnostic.reasons,
+        vec!["admitted"; DIAGNOSTIC_TURNS],
+        "a message with no provenance record is admitted, so every turn here is learned"
+    );
+    assert_eq!(report.code, SCAN_GENERATED_CODE);
+    assert_eq!(report.sessions_listed, 1);
+    assert_eq!(report.sessions_read, 1, "the page was read");
+    assert_eq!(report.sessions_scanned, 1, "the Session settles");
+    assert_eq!(report.sessions_settled, 1);
+    assert_eq!(report.sessions_pending, 0);
+    assert_eq!(report.prompts_examined, DIAGNOSTIC_TURNS);
+    assert_eq!(report.prompts_sent, DIAGNOSTIC_TURNS);
+    assert_eq!(report.prompts_excluded, 0);
+    assert_eq!(report.prompts_rejected, 0, "nothing here was refused");
+    assert_eq!(
+        report.admitted_unattested, DIAGNOSTIC_TURNS,
+        "every admitted item came from a row with no record, which is reported but gates nothing"
+    );
+    assert!(report.rejection_counts.is_empty());
+    assert_eq!(report.candidates, 1);
+    assert_eq!(report.sessions_without_turns, 0, "it stores turns");
+    assert_eq!(report.sessions_inconsistent, 0, "nothing faulted");
+    assert!(report.source_codes.is_empty());
+    assert_eq!(generator.calls(), 1);
+    assert_eq!(host.settled(SESSION).await, Some(3), "the interval settles");
+    assert_eq!(host.frozen(SESSION).await, None);
+}
+
+/// Every source the deny list does not name is learned, record or no record.
+///
+/// The list is closed and additive: `desktop_ui`, `desktop_api`, `remote_relay` and `cli` all reach
+/// the generator, which is the difference between "we know a human typed this" and "nothing says a
+/// bot did".
+#[tokio::test]
+async fn every_admitted_submission_kind_is_learned() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_real_shaped_session(
+        &host.sessions_root,
+        SESSION,
+        &[
+            (0, provenance_record("desktop_ui")),
+            (1, provenance_record("desktop_api")),
+            (2, provenance_record("remote_relay")),
+            (3, provenance_record("cli")),
+        ],
+    )
+    .await;
+
+    let diagnostic = diagnostic_read(&host, SESSION);
+    print_read_side(&host.sessions_root, "B", SESSION, &diagnostic);
+    assert_eq!(
+        diagnostic.reasons,
+        vec!["admitted"; DIAGNOSTIC_TURNS],
+        "no admitted kind is on the deny list"
+    );
+
+    let generator = FakeGenerator::returning(empty_reply());
+    let report = run(&host, &generator).await;
+    print_report("B", &report);
+
+    assert_eq!(report.code, SCAN_NO_CANDIDATES_CODE);
+    assert_eq!(report.prompts_examined, DIAGNOSTIC_TURNS);
+    assert_eq!(report.prompts_sent, DIAGNOSTIC_TURNS);
+    assert_eq!(report.prompts_rejected, 0);
+    assert_eq!(
+        report.admitted_unattested, 0,
+        "every turn here carries a record, so none of the admitted material is unattested"
+    );
+    assert!(report.rejection_counts.is_empty());
+    assert_eq!(report.sessions_read, 1);
+    assert_eq!(report.sessions_scanned, 1);
+    assert_eq!(report.sessions_settled, 1);
+    assert_eq!(report.candidates, 0, "an empty reply stores no proposal");
+    assert_eq!(generator.calls(), 1);
+}
+
+/// A denied kind is refused by name, and it does not poison the human turns of the same Session.
+///
+/// `bot` and `scheduled_job` are app-authored rows: they are refused, while the `desktop_ui` turn
+/// and the turn with no record at all are learned in the same pass.
+#[tokio::test]
+async fn a_denied_submission_kind_is_refused_beside_the_human_turns() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_real_shaped_session(
+        &host.sessions_root,
+        SESSION,
+        &[
+            (0, provenance_record("bot")),
+            (1, provenance_record("desktop_ui")),
+            (2, provenance_record("scheduled_job")),
+        ],
+    )
+    .await;
+
+    let diagnostic = diagnostic_read(&host, SESSION);
+    print_read_side(&host.sessions_root, "C", SESSION, &diagnostic);
+    assert_eq!(
+        diagnostic.reasons,
+        vec![
+            "denied_submission_kind",
+            "admitted",
+            "denied_submission_kind",
+            "admitted"
+        ],
+        "a denied kind is named, and the missing record beside it is admitted"
+    );
+
+    let generator = FakeGenerator::returning(reply_citing(
+        &[&identity(1).message_id],
+        "run the focused test first",
+    ));
+    let report = run(&host, &generator).await;
+    print_report("C", &report);
+
+    assert_eq!(report.code, SCAN_GENERATED_CODE);
+    assert_eq!(report.sessions_scanned, 1);
+    assert_eq!(report.prompts_examined, 2, "only the two human turns are input");
+    assert_eq!(report.prompts_sent, 2);
+    assert_eq!(
+        report.prompts_rejected, 2,
+        "the two denied turns are counted as refusals, not as absent input"
+    );
+    assert_eq!(
+        report.rejection_counts,
+        vec![RulesRejectionCount {
+            code: "denied_submission_kind",
+            count: 2,
+        }],
+        "one row, in the pass's declared code order"
+    );
+    assert_eq!(
+        report.admitted_unattested, 1,
+        "the one admitted turn with no record is reported"
+    );
+    assert_eq!(report.candidates, 1);
+    assert_eq!(report.sessions_inconsistent, 0, "a refused turn is not a source fault");
+    assert_eq!(generator.calls(), 1);
+}
+
+/// Every kind on the deny list refuses the whole Session, and the pass says so instead of
+/// reporting a workspace with nothing to read.
+#[tokio::test]
+async fn every_denied_submission_kind_refuses_the_session() {
+    for kind in ["scheduled_job", "bot", "agent_session", "sdk_host"] {
+        let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+        let records: Vec<(usize, Value)> = (0..DIAGNOSTIC_TURNS)
+            .map(|index| (index, provenance_record(kind)))
+            .collect();
+        write_real_shaped_session(&host.sessions_root, SESSION, &records).await;
+
+        let diagnostic = diagnostic_read(&host, SESSION);
+        assert_eq!(
+            diagnostic.reasons,
+            vec!["denied_submission_kind"; DIAGNOSTIC_TURNS],
+            "every turn submitted by {kind} is refused by that name"
+        );
+
+        let generator = FakeGenerator::returning(empty_reply());
+        let report = run(&host, &generator).await;
+
+        assert_eq!(
+            report.code, SCAN_NO_LEARNABLE_INPUT_CODE,
+            "{kind}: the turns were read and every one was refused, which is not `no_input`"
+        );
+        assert_eq!(report.sessions_listed, 1);
+        assert_eq!(
+            report.sessions_read, 1,
+            "{kind}: the Session's page was read"
+        );
+        assert_eq!(report.sessions_scanned, 0, "nothing was sent, so nothing settles");
+        assert_eq!(report.prompts_examined, 0);
+        assert_eq!(report.prompts_rejected, DIAGNOSTIC_TURNS);
+        assert_eq!(
+            report.rejection_counts,
+            vec![RulesRejectionCount {
+                code: "denied_submission_kind",
+                count: DIAGNOSTIC_TURNS,
+            }],
+            "{kind}: the report names the one reason it refused everything for"
+        );
+        assert_eq!(report.admitted_unattested, 0);
+        assert_eq!(report.candidates, 0);
+        assert_eq!(report.sessions_without_turns, 0, "it stores turns");
+        assert_eq!(report.sessions_inconsistent, 0, "a refused turn is not a source fault");
+        assert_eq!(generator.calls(), 0);
+        assert_eq!(host.settled(SESSION).await, None);
+        assert_eq!(
+            host.frozen(SESSION).await,
+            None,
+            "the bound the pass froze is given back, so the next pass offers the same interval"
+        );
+    }
+}
+
+/// A record that exists but cannot be read stays refused: a denied kind cannot be excluded from a
+/// record this build does not understand, so admission fails closed.
+#[tokio::test]
+async fn an_unreadable_provenance_record_is_refused_fail_closed() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_real_shaped_session(
+        &host.sessions_root,
+        SESSION,
+        &[(
+            0,
+            // A newer schema this build does not decode: written, so it cannot be treated as absent.
+            json!({
+                "schema_version": CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION + 1,
+                "kind": "desktop_ui",
+            }),
+        )],
+    )
+    .await;
+
+    let diagnostic = diagnostic_read(&host, SESSION);
+    assert_eq!(
+        diagnostic.reasons,
+        vec![
+            "unknown_provenance",
+            "admitted",
+            "admitted",
+            "admitted"
+        ],
+        "an unreadable record loses admission instead of gaining it"
+    );
+
+    let generator = FakeGenerator::returning(empty_reply());
+    let report = run(&host, &generator).await;
+    assert_eq!(report.code, SCAN_NO_CANDIDATES_CODE);
+    assert_eq!(report.sessions_read, 1);
+    assert_eq!(report.sessions_scanned, 1, "the readable turns still settle");
+    assert_eq!(report.prompts_examined, DIAGNOSTIC_TURNS - 1);
+    assert_eq!(report.prompts_rejected, 1);
+    assert_eq!(
+        report.rejection_counts,
+        vec![RulesRejectionCount {
+            code: "unknown_provenance",
+            count: 1,
+        }],
+        "an unreadable record is named as its own reason"
+    );
+    assert_eq!(report.candidates, 0);
+    assert_eq!(generator.calls(), 1);
+}
+
+/// A workspace whose Session genuinely stores no turn is still `no_input`: there was nothing to
+/// read, so nothing was refused.
+#[tokio::test]
+async fn a_session_with_no_turn_file_still_reports_no_input() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &[]).await;
+
+    let generator = FakeGenerator::returning(empty_reply());
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_NO_INPUT_CODE);
+    assert_eq!(report.sessions_listed, 1);
+    assert_eq!(report.sessions_without_turns, 1);
+    assert_eq!(report.sessions_inconsistent, 0);
+    assert_eq!(
+        report.sessions_read, 0,
+        "a Session that stores no turn produces no page, so `no_input` is the honest answer"
+    );
+    assert_eq!(report.sessions_scanned, 0);
+    assert_eq!(report.prompts_examined, 0);
+    assert_eq!(report.prompts_rejected, 0, "nothing was read, so nothing was refused");
+    assert!(report.rejection_counts.is_empty());
+    assert_eq!(report.candidates, 0);
+    assert_eq!(generator.calls(), 0);
+    assert_eq!(host.settled(SESSION).await, None);
+}
+
+/// Blocks the regression where a fatal refusal of a later Session wipes the refusal facts an earlier
+/// Session already answered.
+///
+/// The pass folds the admission counters page by page and can stop on a Session's own read fault, so
+/// the report must carry what the pages it did read already said: `sessions_read == 1` beside
+/// `prompts_rejected == 0` would tell a surface that one Session was read and nothing was refused,
+/// which is the opposite of what happened. The Sessions are listed in key order, so `session-a` is
+/// read first and `session-b` is the fault.
+#[tokio::test]
+async fn a_fatal_refusal_keeps_the_refusals_an_earlier_session_answered() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    // session-a: two turns submitted by a bot, two by a human with no record at all.
+    write_real_shaped_session(
+        &host.sessions_root,
+        SESSION,
+        &[
+            (0, provenance_record("bot")),
+            (2, provenance_record("bot")),
+        ],
+    )
+    .await;
+    // session-b: its derived catalog claims a turn, and the record it claims is gone. That is a read
+    // fault this pass cannot continue past.
+    write_session_with_catalog(
+        &host.sessions_root,
+        "session-b",
+        WORKSPACE,
+        &session_turns("session-b", 1),
+        CatalogShape::Exact,
+    )
+    .await;
+    let turns_dir = SessionStorageLayout::new(&host.sessions_root).turns_dir("session-b");
+    std::fs::remove_dir_all(&turns_dir).expect("prune the second fixture's turn files");
+
+    let generator = FakeGenerator::returning(empty_reply());
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_SOURCE_UNREADABLE_CODE,
+        "the pass stops on the Session whose source it could not prove"
+    );
+    assert_eq!(report.sessions_listed, 2);
+    assert_eq!(
+        report.sessions_read, 1,
+        "the first Session's page was read before the pass stopped"
+    );
+    assert_eq!(
+        report.prompts_rejected, 2,
+        "the refusals the first page answered are still reported"
+    );
+    assert_eq!(
+        report.rejection_counts,
+        vec![RulesRejectionCount {
+            code: "denied_submission_kind",
+            count: 2,
+        }],
+        "and they are still split by reason, in the declared order"
+    );
+    assert_eq!(generator.calls(), 0, "nothing is generated: the pass stopped");
 }

@@ -52,6 +52,17 @@ fn coordinator() -> Result<Arc<ConversationCoordinator>, String> {
         .ok_or_else(|| "Side questions are unavailable: the agent runtime is not running".into())
 }
 
+/// Submission policy for a `/btw` side question a controller asks this peer host to run.
+///
+/// The question text comes from a controller's human action, but this process is only
+/// the host that executes it: the controller's surface (desktop, CLI, mobile) never
+/// reaches this boundary, and none of them is a direct action in the desktop UI.
+/// Keep the user-work routing label and record no provenance rather than claiming a
+/// desktop UI submission this host cannot vouch for.
+fn peer_btw_submission_policy() -> DialogSubmissionPolicy {
+    DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi).without_source_attestation()
+}
+
 fn parse_ask_request(request: &Value) -> Result<BtwAskStreamRequest, String> {
     let parsed: BtwAskStreamRequest = serde_json::from_value(request.clone())
         .map_err(|error| format!("Invalid side question request: {error}"))?;
@@ -117,7 +128,7 @@ pub(crate) async fn btw_ask_stream(state: &PeerHostState, args: &Value) -> Resul
                 &child,
                 request.child_session_name.as_deref(),
                 &request.question,
-                DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi),
+                peer_btw_submission_policy(),
                 request.model_id.as_deref(),
                 request.image_contexts,
                 request.parent_dialog_turn_id.as_deref(),
@@ -265,6 +276,18 @@ mod tests {
         }))
         .unwrap();
         assert!(request.initial_model_target.is_some());
+    }
+
+    /// Blocks a peer host attesting a desktop UI `/btw` question.
+    ///
+    /// `/btw` writes no user-message provenance record, so the policy must not claim a
+    /// desktop UI submission this host cannot vouch for; the turn keeps the user-work
+    /// routing label while the attestation stays absent.
+    #[test]
+    fn a_peer_side_question_routes_as_user_work_and_attests_no_source() {
+        let policy = peer_btw_submission_policy();
+        assert_eq!(policy.attested_trigger_source(), None);
+        assert_eq!(policy.trigger_source, DialogTriggerSource::DesktopUi);
     }
 
     #[test]

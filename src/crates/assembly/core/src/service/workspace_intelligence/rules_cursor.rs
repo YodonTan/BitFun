@@ -70,9 +70,10 @@
 //!
 //! A present turn that the eligibility projection refuses is paged over rather than treated as
 //! a gap: its refusal is a deterministic fact of its own persisted record - it is not user
-//! dialog, it proves no admitted submission, it carries no stable id, it is empty, or the
+//! dialog, it proves a denied submission kind, it carries no stable id, it is empty, or the
 //! Session's scope does not match - not a record this layer could not read. It consumes no
-//! budget and it is not learning material, so it is neither sent nor counted as pending.
+//! budget and it is not learning material, so it is neither sent nor counted as pending. It is
+//! counted in [`RulesPagedBatch::counters`], because "read and refused" is not "nothing to read".
 //!
 //! # Reading the source interval
 //!
@@ -162,9 +163,10 @@ use openbitfun_services_core::workspace_intelligence_rules_sidecar::{
 use sha2::{Digest, Sha256};
 
 use super::rules_contract::{
-    RulesInputItem, RulesInputRejectionReason, RulesLearningBounds, RulesSessionProvenance,
+    RulesInputCounters, RulesInputItem, RulesInputRejectionReason, RulesLearningBounds,
+    RulesSessionProvenance,
 };
-use super::rules_input::project_turn;
+use super::rules_input::{admission_provenance, project_turn, ProvenanceRead};
 use super::session_source::SessionIntervalRead;
 
 /// Upper limits one scan walk is bounded by.
@@ -296,6 +298,13 @@ pub(crate) struct RulesPagedBatch {
     pub(crate) stopped_before_gap: Option<RulesItemIdentity>,
     /// True when the walk covered the frozen upper bound itself.
     pub(crate) reached_upper: bool,
+    /// What the eligibility projection answered for every turn this walk looked at.
+    ///
+    /// It is reporting only, and the page's own facts never depend on it: no acceptance reads it,
+    /// no identity comparison includes it, and a replay over the same interval recomputes it from
+    /// the same turns. A caller that reports "why was this Session not learned" reads it here
+    /// instead of scanning the turns a second time.
+    pub(crate) counters: RulesInputCounters,
 }
 
 /// Why one batch produced no acceptance.
@@ -537,6 +546,7 @@ pub(crate) fn page_batch(
         excluded_overlong: Vec::new(),
         stopped_before_gap: None,
         reached_upper: false,
+        counters: RulesInputCounters::default(),
     };
     let Some(mut index) = next_index(settled, &by_index) else {
         // The Session holds no turn at all, so this batch can cover nothing and must not be
@@ -571,6 +581,11 @@ pub(crate) fn page_batch(
         }
         match project_turn(turn, session, &learning) {
             Ok(item) => {
+                page.counters.scanned += 1;
+                page.counters.admitted += 1;
+                if admission_provenance(turn) == ProvenanceRead::Missing {
+                    page.counters.admitted_unattested += 1;
+                }
                 if items + 1 > bounds.max_items
                     || total_bytes + item.raw_bytes > bounds.max_total_bytes
                 {
@@ -583,12 +598,15 @@ pub(crate) fn page_batch(
                 page.items.push(item);
             }
             Err(rejection) => {
+                page.counters.scanned += 1;
+                page.counters.record(&rejection);
                 if rejection.reason == RulesInputRejectionReason::OverlongItem {
                     page.excluded_overlong.push(turn_identity(turn));
                 }
-                // Every other refusal is a deterministic fact of this turn's own record, so it is
-                // not learning material and it is not a gap: it consumes no budget and the walk
-                // continues past it.
+                // A refusal is a deterministic fact of this turn's own record, so it is not learning
+                // material and it is not a gap: it consumes no budget and the walk continues past it.
+                // It is counted rather than dropped, because "read and refused" is a different
+                // answer to a user than "nothing to read".
             }
         }
         if index == upper.turn_index {
@@ -954,6 +972,22 @@ mod tests {
         }
     }
 
+    /// One persisted user dialog turn the eligibility projection refuses.
+    ///
+    /// A turn with no provenance record at all is admitted, so a fixture that needs a refusal names
+    /// a kind on the deny list; `bot` is one no human act produces.
+    fn denied_turn(index: usize, text: &str) -> DialogTurnData {
+        let mut turn = turn(index, text);
+        let provenance = UserMessageProvenance {
+            schema_version: CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+            kind: UserMessageSubmissionKind::Bot,
+        };
+        turn.user_message.metadata = Some(json!({
+            USER_MESSAGE_PROVENANCE_METADATA_KEY: provenance.encode(),
+        }));
+        turn
+    }
+
     /// A run of eligible turns, one prompt each.
     fn turns(count: usize) -> Vec<DialogTurnData> {
         (0..count)
@@ -1101,7 +1135,7 @@ mod tests {
         let mut stored = turns(6);
         // One turn excluded for its own length and one the projection refuses.
         stored[1].user_message.content = "x".repeat(64);
-        stored[3].user_message.metadata = None;
+        stored[3] = denied_turn(3, "prompt 3");
         let frozen = bounds(3, 1_024, 16);
 
         let upper = freeze_upper_bound(&stored, None, &frozen).expect("the interval freezes");

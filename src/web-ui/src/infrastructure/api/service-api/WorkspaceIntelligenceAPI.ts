@@ -23,11 +23,12 @@ import { api } from './ApiClient';
  *
  * The first sixteen are `Unsupported` / `OperatorOnly` in the Product Operation Registry: no
  * host answers them for a workspace it does not govern, so a Peer, a remote workspace and a
- * server all refuse. The three governance-model commands are `OperatorOnly` too, and for a
- * stronger reason: they only execute on the host that owns the workspace's control record, its
- * storage and its model library. A Peer neither proxies nor executes them, and the controller
- * does not execute them locally either — it forwards only in order to obtain the owner's
- * explicit refusal. No surface may treat any of those answers as local state.
+ * server all refuse. The three governance-model commands carry the same `Unsupported` /
+ * `OperatorOnly` stance and add a stronger reason on top: they only execute on the host that owns
+ * the workspace's control record, its storage and its model library. A Peer neither proxies nor
+ * executes them, and the controller does not execute them locally either — it forwards only in
+ * order to obtain the owner's explicit refusal. No surface may treat any of those answers as
+ * local state.
  *
  * Each method performs one `api.invoke`. No method retries, caches, deduplicates
  * or decides policy: the caller owns the surface fence and the retry entry.
@@ -451,9 +452,11 @@ export interface WorkspaceIntelligenceRuleCandidates {
  */
 export interface WorkspaceIntelligenceScanReport {
   /**
-   * Overall code: `generated`, `no_candidates`, `no_input`, `session_source_inconsistent`,
-   * `model_unresolvable`, `scope_busy`, `scope_not_intelligent`, `invalid_reply`, `store_refused`,
-   * or a generator or resolver code this build does not spell.
+   * Overall code: `generated`, `no_candidates`, `no_input`, `no_learnable_input`,
+   * `session_source_inconsistent`, `model_unresolvable`, `scope_busy`, `scope_not_intelligent`,
+   * `invalid_reply`, `store_refused`, or a generator or resolver code this build does not spell.
+   * `no_input` means the pass found nothing to read at all, while `no_learnable_input` means it
+   * did read turns and the admission gates refused every one of them.
    */
   code: string;
   /** The explicit model reference the pass ran under, when it got that far. */
@@ -498,6 +501,27 @@ export interface WorkspaceIntelligenceScanReport {
    * Absent from an older host.
    */
   sourceCodes?: string[];
+  /**
+   * Sessions whose turn material the pass actually read. It may exceed `sessionsScanned`, which
+   * counts the Sessions whose cursors settled. Additive: absent from an older host.
+   */
+  sessionsRead?: number;
+  /**
+   * Rows the admission gates refused. An overlong exclusion is not counted here; it stays in
+   * `promptsExcluded`. Additive: absent from an older host.
+   */
+  promptsRejected?: number;
+  /**
+   * Admitted rows that carried no submission record, so the pass could not attribute them.
+   * Additive: absent from an older host.
+   */
+  admittedUnattested?: number;
+  /**
+   * The admission gate codes rows were refused under, with their counts, in the host's own
+   * deterministic order. A surface shows the codes it knows as they came rather than folding them
+   * into a sentence. Additive: absent from an older host.
+   */
+  rejectionCounts?: Array<{ code: string; count: number }>;
   /** Frozen bounds the pass gave back because it ended without an accepted batch. */
   released: number;
   /** The store's own code when a release could not be performed. */

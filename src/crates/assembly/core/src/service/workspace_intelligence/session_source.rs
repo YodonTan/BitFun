@@ -2929,10 +2929,23 @@ mod tests {
     }
 
     /// A stored user turn the eligibility projection refuses: its shape looks like learning
-    /// material, but it proves no admitted submission.
-    fn provenance_free_turn(session_id: &str, index: usize) -> DialogTurnData {
+    /// material, but its own record names a denied submission kind.
+    ///
+    /// A turn with no provenance record at all is admitted, so a fixture that needs a refusal has to
+    /// name one: `bot` is a kind no human act produces.
+    fn denied_kind_turn(session_id: &str, index: usize) -> DialogTurnData {
+        use openbitfun_core_types::user_message_provenance::{
+            UserMessageProvenance, UserMessageSubmissionKind,
+            CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION, USER_MESSAGE_PROVENANCE_METADATA_KEY,
+        };
         let mut turn = scope_turn(session_id, index);
-        turn.user_message.metadata = None;
+        let provenance = UserMessageProvenance {
+            schema_version: CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+            kind: UserMessageSubmissionKind::Bot,
+        };
+        turn.user_message.metadata = Some(serde_json::json!({
+            USER_MESSAGE_PROVENANCE_METADATA_KEY: provenance.encode(),
+        }));
         turn
     }
 
@@ -3220,7 +3233,7 @@ mod tests {
         let temp = temp_root();
         let root = root_path(&temp);
         write_scope_session(&root, "session-a", &[0, 1]);
-        write_scope_turn_record(&root, "session-a", &provenance_free_turn("session-a", 0));
+        write_scope_turn_record(&root, "session-a", &denied_kind_turn("session-a", 0));
 
         let read = read_interval(&root, "session-a", None, 1, &interval_bounds(1));
 
@@ -3245,7 +3258,7 @@ mod tests {
         let root = root_path(&temp);
         write_scope_session(&root, "session-a", &[0, 1, 2, 3, 4, 5]);
         for index in 0..6 {
-            write_scope_turn_record(&root, "session-a", &provenance_free_turn("session-a", index));
+            write_scope_turn_record(&root, "session-a", &denied_kind_turn("session-a", index));
         }
         let bounds = SessionIntervalBounds {
             max_items: 64,

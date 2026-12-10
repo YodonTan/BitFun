@@ -1139,7 +1139,7 @@ async fn selection_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbitfun_core::service::workspace_intelligence::CandidateView;
+    use openbitfun_core::service::workspace_intelligence::{CandidateView, RejectionCountView};
     use serde_json::json;
 
     #[test]
@@ -1623,11 +1623,18 @@ mod tests {
             model_id: Some("model-1".to_owned()),
             sessions_listed: 2,
             sessions_scanned: 2,
+            sessions_read: 3,
             prompts_examined: 3,
             answers_examined: 1,
             prompts_sent: 3,
             answers_sent: 1,
             prompts_excluded: 0,
+            prompts_rejected: 4,
+            admitted_unattested: 2,
+            rejection_counts: vec![RejectionCountView {
+                code: "denied_submission_kind".to_owned(),
+                count: 4,
+            }],
             answers_excluded: 1,
             candidates: 2,
             sessions_settled: 2,
@@ -1660,6 +1667,22 @@ mod tests {
         );
         assert_eq!(report["sessionsInconsistent"], json!(0));
         assert_eq!(report["sourceCodes"], json!([]));
+        assert_eq!(
+            report["sessionsRead"],
+            json!(3),
+            "a Session that was read and refused is not a Session that was scanned"
+        );
+        assert_eq!(report["promptsRejected"], json!(4));
+        assert_eq!(
+            report["admittedUnattested"],
+            json!(2),
+            "admitted-with-no-record is reported, because it is how much of the input nothing attested"
+        );
+        assert_eq!(
+            report["rejectionCounts"],
+            json!([{ "code": "denied_submission_kind", "count": 4 }]),
+            "one row per reason, in the pass's own order, with its stable code"
+        );
 
         let view = serde_json::to_value(CandidateListView {
             pending: vec![candidate_view("cand-1", "run the focused test first")],

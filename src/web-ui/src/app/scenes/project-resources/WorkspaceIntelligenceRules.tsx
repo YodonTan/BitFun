@@ -30,6 +30,12 @@ import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntell
  * second line speaks only when that is the whole story of the pass. Neither line is an alert, and
  * neither stops the rules already in force: only the switch decides whether they are injected.
  *
+ * A third answer says what the admission gate did with the rows the pass read: how many Sessions
+ * it really read, how many rows the gates refused, and the gate codes with their counts, so a pass
+ * that read turns but learned nothing explains itself instead of reporting a blanket "nothing to
+ * read". Those codes are chips rather than part of the sentence, so a gate code a newer host adds
+ * still shows as its own text, and the admitted-but-unattributed rows have their own quiet line.
+ *
  * The three decisions are not interchangeable, so they are not offered in the same place: an
  * approval makes a proposal effective, a rejection keeps a proposal out for good, and a revoke
  * withdraws an approval that already made a rule effective. Only a revoke removes a rule from
@@ -157,6 +163,7 @@ const CODE_KEYS: Record<string, string> = {
   generated: 'intelligence.rules.code.generated',
   no_candidates: 'intelligence.rules.code.no_candidates',
   no_input: 'intelligence.rules.code.no_input',
+  no_learnable_input: 'intelligence.rules.code.no_learnable_input',
   session_source_inconsistent: 'intelligence.rules.code.session_source_inconsistent',
   model_unresolvable: 'intelligence.rules.code.model_unresolvable',
   scope_busy: 'intelligence.rules.code.scope_busy',
@@ -611,11 +618,21 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
   // A code the host names for its own sources is shown as it came: the one this build spells is
   // localized in the facts row, and a code from a newer host keeps its raw text.
   const sourceCodes = scanReport?.sourceCodes ?? [];
+  // What the admission gates did with the rows they saw: how many Sessions were really read, how
+  // many rows they refused, and which gate codes refused them. A host built before these fields
+  // existed sends none of them, which reads as "nothing refused" rather than as an invented count.
+  const readSessions = scanReport?.sessionsRead ?? 0;
+  const rejectedRows = scanReport?.promptsRejected ?? 0;
+  const unattestedRows = scanReport?.admittedUnattested ?? 0;
+  const rejectionCounts = scanReport?.rejectionCounts ?? [];
   // The idle-Session line explains an empty pass, so it only speaks when that is the whole story:
-  // nothing read, nothing sent, nothing proposed, and no source the pass could not read.
+  // nothing read, nothing sent, nothing proposed, no source the pass could not read, and no row it
+  // read only to refuse. A pass whose read rows were all refused has its own line saying why, and
+  // saying the Sessions hold no turn beside it would contradict that.
   const emptyPass = !!scanReport && scanReport.candidates === 0 && scanReport.promptsSent === 0
     && scanReport.answersSent === 0;
-  const quietIdleSessions = idleSessions > 0 && emptyPass && inconsistentSessions === 0;
+  const quietIdleSessions = idleSessions > 0 && emptyPass && inconsistentSessions === 0
+    && rejectedRows === 0 && scanReport?.code !== 'no_learnable_input';
   const busy = scanning || rescanner || merging || rollingBack || deciding !== null || adding;
   const failure = snapshot.status === 'failed' ? snapshot : undefined;
   const refused = snapshot.status === 'refused' ? snapshot : undefined;
@@ -739,6 +756,27 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
             {code}
           </code>
         ))}
+      </p>}
+      {outcome?.kind === 'scan' && rejectedRows > 0 && <p className="project-intelligence__status"
+        role="status" data-intelligence-part="scanRejected" data-rejected-rows={rejectedRows}>
+        {/* What the gate did with the rows the pass read. The sentence carries the two counts and
+            the gate codes keep their own chips, so a code a newer host adds can never break it. */}
+        <span>{t('intelligence.rules.rowsRejected', {
+          sessions: formatNumber(readSessions),
+          rejected: formatNumber(rejectedRows),
+        })}</span>
+        {rejectionCounts.map(entry => (
+          <code key={entry.code} className="project-intelligence__code"
+            data-intelligence-part="scanRejectionCode" data-rejection-count={entry.count}>
+            {entry.code} · {formatNumber(entry.count)}
+          </code>
+        ))}
+      </p>}
+      {outcome?.kind === 'scan' && unattestedRows > 0 && <p className="project-intelligence__status"
+        role="status" data-intelligence-part="scanUnattested">
+        {/* A row the pass admitted but could not attribute: stated quietly, because it is a fact
+            about provenance rather than a failure of the call. */}
+        {t('intelligence.rules.admittedUnattested', { count: formatNumber(unattestedRows) })}
       </p>}
       {quietIdleSessions && <p className="project-intelligence__status" role="status"
         data-intelligence-part="scanWithoutTurns">

@@ -221,13 +221,14 @@ pub(crate) enum RulesInputRejectionReason {
     SessionNotTopLevel,
     /// The provenanced session belongs to another workspace.
     WorkspaceScopeMismatch,
-    /// The message carries no provenance record at all.
-    MissingProvenance,
     /// The provenance record is unreadable, is versioned differently, or names a kind this
     /// slice cannot resolve.
+    ///
+    /// Refused fail-closed: [`DENIED_SUBMISSION_KINDS`] cannot be checked against a record this
+    /// build does not decode, so an unreadable record loses admission instead of gaining it.
     UnknownProvenance,
-    /// The provenance record names a submission kind this slice cannot prove.
-    UnattestedSubmissionKind,
+    /// The provenance record names a submission kind on [`DENIED_SUBMISSION_KINDS`].
+    DeniedSubmissionKind,
     /// The message carries a known system-generated marker; the name is the table entry.
     KnownSystemGeneratedMarker(&'static str),
     /// The message carries no stable persisted identifier.
@@ -251,9 +252,8 @@ impl RulesInputRejectionReason {
             Self::NotUserDialog => "not_user_dialog",
             Self::SessionNotTopLevel => "session_not_top_level",
             Self::WorkspaceScopeMismatch => "workspace_scope_mismatch",
-            Self::MissingProvenance => "missing_provenance",
             Self::UnknownProvenance => "unknown_provenance",
-            Self::UnattestedSubmissionKind => "unattested_submission_kind",
+            Self::DeniedSubmissionKind => "denied_submission_kind",
             Self::KnownSystemGeneratedMarker(_) => "known_system_generated_marker",
             Self::MissingStableId => "missing_stable_id",
             Self::EmptyContent => "empty_content",
@@ -262,6 +262,25 @@ impl RulesInputRejectionReason {
         }
     }
 }
+
+/// Every turn-level rejection reason, in the order the codes are declared above.
+///
+/// The order is part of the report contract: a surface renders the pass's rejection counts in it, so
+/// two passes over one input list their rows identically instead of following whichever reason
+/// happened to be seen first. `AnswerAuthorUnattested` is not here - it is an answer-level refusal,
+/// counted in [`RulesInputCounters::answers_rejected_unattested`] rather than over scanned turns.
+pub(crate) const TURN_LEVEL_REJECTION_REASONS: &[RulesInputRejectionReason] = &[
+    RulesInputRejectionReason::NotUserDialog,
+    RulesInputRejectionReason::SessionNotTopLevel,
+    RulesInputRejectionReason::WorkspaceScopeMismatch,
+    RulesInputRejectionReason::UnknownProvenance,
+    RulesInputRejectionReason::DeniedSubmissionKind,
+    // The marker's own name is not part of its code, so the ordering table carries none.
+    RulesInputRejectionReason::KnownSystemGeneratedMarker(""),
+    RulesInputRejectionReason::MissingStableId,
+    RulesInputRejectionReason::EmptyContent,
+    RulesInputRejectionReason::OverlongItem,
+];
 
 /// One refusal, carrying the persisted message id when the projection had one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,37 +291,39 @@ pub(crate) struct RulesInputRejection {
     pub(crate) reason: RulesInputRejectionReason,
 }
 
-/// The admission code table: the submission kinds this slice can prove are human input.
+/// The admission deny list: the submission kinds this slice refuses as rules-learning input.
 ///
-/// Exactly one kind is admitted today. Only a direct desktop-UI human submission is a direct
-/// human act this build can attest, so only that kind may reach the rules generator. Every
-/// other kind the provenance owner names is excluded: `desktop_api`, `agent_session`,
-/// `scheduled_job`, `remote_relay`, `bot`, `cli` and `sdk_host` submissions, plus every message
-/// written before the provenance key existed. No attested fact distinguishes those from a
-/// system-generated or assistant-authored message. Do not widen this list without evidence: a
-/// kind added here lets that source's text become a rule input.
+/// Admission is a deny list, not an allow list. A persisted user-role message is admitted unless its
+/// own provenance record names one of these kinds, because the only question admission has to answer
+/// is "could this text have been written by the app, a model or a scheduler instead of a human?" -
+/// and only a written record can answer it. A message with no record at all is therefore admitted:
+/// it predates the provenance key, or it came through a path that deliberately records no source
+/// (the queued prompt below), and this slice holds no fact that would refuse it.
+///
+/// The list is closed and additive: it names the four sources no human act produces - a scheduled
+/// job, a bot/IM bridge, a delegated agent Session and an SDK host. Adding a kind here needs an
+/// explicit user decision, and so does removing one; nothing widens or narrows it by accident,
+/// because [`RulesInputRejectionReason::DeniedSubmissionKind`] is the only reader.
+///
+/// A record that exists but cannot be read stays refused
+/// ([`RulesInputRejectionReason::UnknownProvenance`]): a denied kind cannot be excluded from a record
+/// this build does not decode, so admission fails closed rather than guessing. The deny list is what
+/// protects the generator from app-authored rows; failing open on an unreadable record would hand it
+/// exactly the rows the list exists to stop.
 ///
 /// # The queued-prompt consequence of this table
 ///
-/// A prompt typed into the desktop Web UI while a turn is already running does not reach the
-/// session directly: the Web UI holds it in `hostDialogQueue`, sends it through the
-/// `manage_dialog_queue` command, and the host queue submits it to the session later. That host
-/// queue accepts work from every transport - the local UI, a remote controller, a peer host, a
-/// scripted client - and the queued message carries no original source, so the submission is
-/// deliberately recorded without provenance (`agentic/coordination/host_message_queue.rs`, the
-/// `without_source_attestation` policy on the queued submission). Such a prompt therefore has no
-/// provenance record, and this table never admits it: a queued desktop prompt is permanently
-/// unlearnable, no matter how directly a human typed it.
-///
-/// That loss is deliberate and fail-closed for this slice. The alternative would be to believe a
-/// caller-supplied claim about who submitted a queued message, which is exactly the claim a
-/// hostile or buggy client can forge, so an unlearnable prompt is the cheaper error than learning
-/// from text a bot or a peer wrote. Restoring it needs a fact this slice cannot produce: the
-/// queued message (`DialogQueueMessage`) would have to carry a transport-authenticated source,
-/// decided by the transport that accepted it and written by the submission owner, so the queue
-/// path can record the same provenance a direct submission records. Until that exists, only a
-/// prompt submitted while the session is idle is learnable.
-pub(crate) const ADMITTED_SUBMISSION_KINDS: &[&str] = &["desktop_ui"];
+/// A prompt typed into the desktop Web UI while a turn is already running does not reach the session
+/// directly: the Web UI holds it in `hostDialogQueue`, sends it through the `manage_dialog_queue`
+/// command, and the host queue submits it to the session later. That host queue accepts work from
+/// every transport - the local UI, a remote controller, a peer host, a scripted client - and the
+/// queued message carries no original source, so the submission is deliberately recorded without
+/// provenance (`agentic/coordination/host_message_queue.rs`, the `without_source_attestation` policy
+/// on the queued submission). Such a prompt has no provenance record, and under this table it is
+/// admitted for exactly that reason: a missing record is no longer a refusal. The pass counts those
+/// items in [`RulesInputCounters::admitted_unattested`], which is informational and gates nothing.
+pub(crate) const DENIED_SUBMISSION_KINDS: &[&str] =
+    &["scheduled_job", "bot", "agent_session", "sdk_host"];
 
 /// One entry of the known system-generated user-role marker table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,12 +551,10 @@ pub(crate) struct RulesInputCounters {
     pub(crate) rejected_session_not_top_level: usize,
     /// Turns of a session whose scope is another workspace.
     pub(crate) rejected_workspace_scope_mismatch: usize,
-    /// Messages that carried no provenance record.
-    pub(crate) rejected_missing_provenance: usize,
     /// Messages whose provenance record could not be read.
     pub(crate) rejected_unknown_provenance: usize,
-    /// Messages whose provenance names a submission kind this slice cannot prove.
-    pub(crate) rejected_unattested_submission_kind: usize,
+    /// Messages whose provenance names a submission kind on [`DENIED_SUBMISSION_KINDS`].
+    pub(crate) rejected_denied_submission_kind: usize,
     /// Messages that carried a known system-generated marker.
     pub(crate) rejected_known_system_generated_marker: usize,
     /// Messages that carried no stable persisted identifier.
@@ -548,6 +567,12 @@ pub(crate) struct RulesInputCounters {
     /// [`Self::overlong_excluded`] reads it under the name the batch projection uses for the
     /// same state.
     pub(crate) rejected_overlong_item: usize,
+    /// Items admitted although their message carried no provenance record at all.
+    ///
+    /// Informational, never a gate: a missing record is admitted by decision, so this is a count of
+    /// how much of the learned material came from a row nothing attested. `scanned` still equals
+    /// `admitted + rejected`, because this is a subset of `admitted` and not a fourth state.
+    pub(crate) admitted_unattested: usize,
     /// Answers given to the answer projection that it refused to project.
     pub(crate) answers_rejected_unattested: usize,
 }
@@ -583,17 +608,13 @@ impl RulesInputCounters {
                 self.rejected += 1;
                 self.rejected_workspace_scope_mismatch += 1;
             }
-            RulesInputRejectionReason::MissingProvenance => {
-                self.rejected += 1;
-                self.rejected_missing_provenance += 1;
-            }
             RulesInputRejectionReason::UnknownProvenance => {
                 self.rejected += 1;
                 self.rejected_unknown_provenance += 1;
             }
-            RulesInputRejectionReason::UnattestedSubmissionKind => {
+            RulesInputRejectionReason::DeniedSubmissionKind => {
                 self.rejected += 1;
-                self.rejected_unattested_submission_kind += 1;
+                self.rejected_denied_submission_kind += 1;
             }
             RulesInputRejectionReason::KnownSystemGeneratedMarker(_) => {
                 self.rejected += 1;
@@ -616,6 +637,56 @@ impl RulesInputCounters {
             }
         }
     }
+
+    /// How many times one turn-level reason was counted, without changing anything.
+    ///
+    /// The read-only half of [`Self::record`], and the reason the two must agree is a test: a caller
+    /// that reports "why was this input refused" reads through here, so a bucket `record` writes and
+    /// this function does not see would be a refusal the report silently loses.
+    pub(crate) fn count_of(&self, reason: RulesInputRejectionReason) -> usize {
+        match reason {
+            RulesInputRejectionReason::NotUserDialog => self.rejected_not_user_dialog,
+            RulesInputRejectionReason::SessionNotTopLevel => self.rejected_session_not_top_level,
+            RulesInputRejectionReason::WorkspaceScopeMismatch => {
+                self.rejected_workspace_scope_mismatch
+            }
+            RulesInputRejectionReason::UnknownProvenance => self.rejected_unknown_provenance,
+            RulesInputRejectionReason::DeniedSubmissionKind => {
+                self.rejected_denied_submission_kind
+            }
+            RulesInputRejectionReason::KnownSystemGeneratedMarker(_) => {
+                self.rejected_known_system_generated_marker
+            }
+            RulesInputRejectionReason::MissingStableId => self.rejected_missing_stable_id,
+            RulesInputRejectionReason::EmptyContent => self.rejected_empty_content,
+            RulesInputRejectionReason::OverlongItem => self.rejected_overlong_item,
+            RulesInputRejectionReason::AnswerAuthorUnattested => self.answers_rejected_unattested,
+        }
+    }
+
+    /// Folds another projection's counters into this one.
+    ///
+    /// One pass reads several Sessions and each page counts its own turns, so the pass totals are a
+    /// sum and nothing else: no field is recomputed, and a field added to the struct has to be added
+    /// here too or the total would silently under-count. `scanned == admitted + rejected` survives
+    /// the fold because every input satisfies it and both sides are sums.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.scanned += other.scanned;
+        self.admitted += other.admitted;
+        self.rejected += other.rejected;
+        self.rejected_not_user_dialog += other.rejected_not_user_dialog;
+        self.rejected_session_not_top_level += other.rejected_session_not_top_level;
+        self.rejected_workspace_scope_mismatch += other.rejected_workspace_scope_mismatch;
+        self.rejected_unknown_provenance += other.rejected_unknown_provenance;
+        self.rejected_denied_submission_kind += other.rejected_denied_submission_kind;
+        self.rejected_known_system_generated_marker +=
+            other.rejected_known_system_generated_marker;
+        self.rejected_missing_stable_id += other.rejected_missing_stable_id;
+        self.rejected_empty_content += other.rejected_empty_content;
+        self.rejected_overlong_item += other.rejected_overlong_item;
+        self.admitted_unattested += other.admitted_unattested;
+        self.answers_rejected_unattested += other.answers_rejected_unattested;
+    }
 }
 
 #[cfg(test)]
@@ -624,11 +695,43 @@ mod tests {
     use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind;
     use serde_json::json;
 
-    /// Blocks the regression where the admitted table silently grows: a second kind here
-    /// would let a non-desktop source reach the rules generator with no new evidence.
+    /// Pins the deny list to the provenance owner's own vocabulary.
+    ///
+    /// Whether this owner kind is on the deny list.
+    ///
+    /// The match is exhaustive and has no wildcard arm on purpose: a ninth
+    /// `UserMessageSubmissionKind` fails to compile here, so it cannot reach the persisted vocabulary
+    /// without someone deciding, in one place, whether it is admitted or denied. That decision is the
+    /// only thing `DENIED_SUBMISSION_KINDS` protects, and a wildcard arm would silently admit any
+    /// future kind - including one only a scheduler or a bot can write.
+    fn owner_kind_is_denied(kind: UserMessageSubmissionKind) -> bool {
+        match kind {
+            UserMessageSubmissionKind::ScheduledJob
+            | UserMessageSubmissionKind::Bot
+            | UserMessageSubmissionKind::AgentSession
+            | UserMessageSubmissionKind::SdkHost => true,
+            UserMessageSubmissionKind::DesktopUi
+            | UserMessageSubmissionKind::DesktopApi
+            | UserMessageSubmissionKind::RemoteRelay
+            | UserMessageSubmissionKind::Cli => false,
+        }
+    }
+
+    /// Two regressions are blocked here. A literal spelled differently from
+    /// [`UserMessageSubmissionKind::as_str`] would never match a persisted record, so the kind it
+    /// names would be admitted by accident; and a list that quietly grows would refuse input a
+    /// human did produce. Every entry must be a kind the owner actually serializes, and every owner
+    /// kind is classified as admitted or denied here so the whole vocabulary is accounted for.
+    ///
+    /// The classification itself comes from [`owner_kind_is_denied`], whose exhaustive match is the
+    /// compile-time gate: a new owner kind compiles only after someone classes it there, and this
+    /// list is the fixture that then asserts the classes still agree with the constant.
     #[test]
-    fn the_admitted_submission_kind_table_is_exactly_desktop_ui() {
-        assert_eq!(ADMITTED_SUBMISSION_KINDS, &["desktop_ui"]);
+    fn the_denied_submission_kind_table_is_the_documented_closed_set() {
+        assert_eq!(
+            DENIED_SUBMISSION_KINDS,
+            &["scheduled_job", "bot", "agent_session", "sdk_host"]
+        );
         let owner_kinds = [
             UserMessageSubmissionKind::DesktopUi,
             UserMessageSubmissionKind::DesktopApi,
@@ -639,16 +742,39 @@ mod tests {
             UserMessageSubmissionKind::Cli,
             UserMessageSubmissionKind::SdkHost,
         ];
+        let mut denied = Vec::new();
         let mut admitted = Vec::new();
         for kind in owner_kinds {
-            if ADMITTED_SUBMISSION_KINDS.contains(&kind.as_str()) {
+            if owner_kind_is_denied(kind) {
+                denied.push(kind.as_str());
+            } else {
                 admitted.push(kind.as_str());
             }
         }
         assert_eq!(
+            denied,
+            vec!["agent_session", "scheduled_job", "bot", "sdk_host"],
+            "the deny list names exactly these owner kinds"
+        );
+        assert_eq!(
+            denied.len(),
+            DENIED_SUBMISSION_KINDS.len(),
+            "every literal must be one of the owner's own serializations, or it would never match"
+        );
+        for kind in &denied {
+            assert!(
+                DENIED_SUBMISSION_KINDS.contains(kind),
+                "a kind this test classes as denied must be on the constant, or the runtime would admit it"
+            );
+        }
+        assert_eq!(
             admitted,
-            vec!["desktop_ui"],
-            "the provenance owner names the vocabulary; exactly one of its kinds may enter"
+            vec!["desktop_ui", "desktop_api", "remote_relay", "cli"],
+            "every other kind the owner names is admitted, including the queued-prompt path"
+        );
+        assert!(
+            !DENIED_SUBMISSION_KINDS.contains(&"desktop_ui"),
+            "a direct desktop submission is the clearest human act this build has"
         );
     }
 
@@ -795,9 +921,8 @@ mod tests {
             RulesInputRejectionReason::NotUserDialog,
             RulesInputRejectionReason::SessionNotTopLevel,
             RulesInputRejectionReason::WorkspaceScopeMismatch,
-            RulesInputRejectionReason::MissingProvenance,
             RulesInputRejectionReason::UnknownProvenance,
-            RulesInputRejectionReason::UnattestedSubmissionKind,
+            RulesInputRejectionReason::DeniedSubmissionKind,
             RulesInputRejectionReason::KnownSystemGeneratedMarker("goal_mode"),
             RulesInputRejectionReason::MissingStableId,
             RulesInputRejectionReason::EmptyContent,
@@ -809,6 +934,15 @@ mod tests {
         let distinct = codes.len();
         codes.dedup();
         assert_eq!(codes.len(), distinct, "each reason needs its own code");
+        assert_eq!(
+            RulesInputRejectionReason::DeniedSubmissionKind.code(),
+            "denied_submission_kind"
+        );
+        assert_eq!(
+            RulesInputRejectionReason::UnknownProvenance.code(),
+            "unknown_provenance",
+            "an unreadable record keeps its own code, so a surface can tell it from a denied kind"
+        );
     }
 
     /// Blocks the regression where a rejection reason reaches no counter field, which would
@@ -820,9 +954,8 @@ mod tests {
             RulesInputRejectionReason::NotUserDialog,
             RulesInputRejectionReason::SessionNotTopLevel,
             RulesInputRejectionReason::WorkspaceScopeMismatch,
-            RulesInputRejectionReason::MissingProvenance,
             RulesInputRejectionReason::UnknownProvenance,
-            RulesInputRejectionReason::UnattestedSubmissionKind,
+            RulesInputRejectionReason::DeniedSubmissionKind,
             RulesInputRejectionReason::KnownSystemGeneratedMarker("goal_mode"),
             RulesInputRejectionReason::MissingStableId,
             RulesInputRejectionReason::EmptyContent,
@@ -833,13 +966,12 @@ mod tests {
                 reason,
             });
         }
-        assert_eq!(counters.rejected, 10);
+        assert_eq!(counters.rejected, 9);
         assert_eq!(counters.rejected_not_user_dialog, 1);
         assert_eq!(counters.rejected_session_not_top_level, 1);
         assert_eq!(counters.rejected_workspace_scope_mismatch, 1);
-        assert_eq!(counters.rejected_missing_provenance, 1);
         assert_eq!(counters.rejected_unknown_provenance, 1);
-        assert_eq!(counters.rejected_unattested_submission_kind, 1);
+        assert_eq!(counters.rejected_denied_submission_kind, 1);
         assert_eq!(counters.rejected_known_system_generated_marker, 1);
         assert_eq!(counters.rejected_missing_stable_id, 1);
         assert_eq!(counters.rejected_empty_content, 1);
@@ -848,6 +980,10 @@ mod tests {
             counters.answers_rejected_unattested, 0,
             "a turn-level refusal is not an answer refusal"
         );
+        assert_eq!(
+            counters.admitted_unattested, 0,
+            "a refusal never counts as unattested admission"
+        );
 
         counters.record(&RulesInputRejection {
             item_id: None,
@@ -855,8 +991,85 @@ mod tests {
         });
         assert_eq!(counters.answers_rejected_unattested, 1);
         assert_eq!(
-            counters.rejected, 10,
+            counters.rejected, 9,
             "an answer refusal must not be counted as a scanned turn"
+        );
+    }
+
+    /// Pins the report's row order and proves `record` and `count_of` see the same buckets.
+    ///
+    /// A report renders one row per non-zero reason in this order, so a reason missing here would
+    /// vanish from the report while the pass still counted it, and an order that drifts would make
+    /// two passes over one input list their rows differently.
+    #[test]
+    fn the_rejection_order_covers_every_turn_level_reason_once() {
+        let mut codes: Vec<&str> = TURN_LEVEL_REJECTION_REASONS
+            .iter()
+            .map(|reason| reason.code())
+            .collect();
+        let distinct = codes.len();
+        codes.dedup();
+        assert_eq!(codes.len(), distinct, "one row per reason, no repeats");
+        assert_eq!(
+            codes,
+            vec![
+                "not_user_dialog",
+                "session_not_top_level",
+                "workspace_scope_mismatch",
+                "unknown_provenance",
+                "denied_submission_kind",
+                "known_system_generated_marker",
+                "missing_stable_id",
+                "empty_content",
+                "overlong_item",
+            ],
+            "the report's row order is pinned, and `answer_author_unattested` is not a turn row"
+        );
+
+        for reason in TURN_LEVEL_REJECTION_REASONS {
+            let mut counters = RulesInputCounters::default();
+            counters.record(&RulesInputRejection {
+                item_id: Some("message_1".to_string()),
+                reason: *reason,
+            });
+            assert_eq!(
+                counters.count_of(*reason),
+                1,
+                "`record` and `count_of` must agree on {}",
+                reason.code()
+            );
+            assert_eq!(counters.scanned, 0, "recording a refusal is not a scan");
+        }
+    }
+
+    /// Pins the fold a pass performs over the pages it read: sums only, nothing recomputed.
+    #[test]
+    fn the_counters_merge_is_a_sum_of_every_field() {
+        let mut first = RulesInputCounters::default();
+        first.scanned = 3;
+        first.admitted = 1;
+        first.rejected = 2;
+        first.rejected_denied_submission_kind = 1;
+        first.rejected_empty_content = 1;
+        first.admitted_unattested = 1;
+        let mut second = RulesInputCounters::default();
+        second.scanned = 2;
+        second.admitted = 2;
+        second.admitted_unattested = 2;
+
+        let mut total = first;
+        total.merge(&second);
+
+        assert_eq!(total.scanned, 5);
+        assert_eq!(total.admitted, 3);
+        assert_eq!(total.rejected, 2);
+        assert_eq!(total.rejected_denied_submission_kind, 1);
+        assert_eq!(total.rejected_empty_content, 1);
+        assert_eq!(total.admitted_unattested, 3);
+        assert_eq!(
+            total.scanned,
+            total.admitted + total.rejected,
+            "the fold must preserve the invariant both inputs already satisfy"
         );
     }
 

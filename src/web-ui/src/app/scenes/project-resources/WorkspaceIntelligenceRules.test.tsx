@@ -43,7 +43,8 @@ const scan = (overrides: Partial<WorkspaceIntelligenceScanReport> = {}): Workspa
   code: 'generated', modelId: 'gpt-5', sessionsListed: 3, sessionsScanned: 2, promptsExamined: 5,
   answersExamined: 1, promptsSent: 4, answersSent: 1, promptsExcluded: 0, candidates: 2,
   sessionsSettled: 1, sessionsPending: 1, released: 0, releaseCode: null, dedupCode: 'dedup_failed',
-  storeCode: null, ...overrides,
+  storeCode: null, sessionsRead: 0, promptsRejected: 0, admittedUnattested: 0, rejectionCounts: [],
+  ...overrides,
 });
 const rescan = (overrides: Partial<WorkspaceIntelligenceRescanReport> = {}): WorkspaceIntelligenceRescanReport => ({
   code: 'reset', sidecar: { state: 'reset', code: 'reset', revision: 9 },
@@ -204,6 +205,50 @@ it('keeps an unknown scan code as its raw text instead of folding it into a sent
   // for a report that names no inconsistent source.
   expect(part('scanSourcesInconsistent')).toBeNull();
   expect(part('scanWithoutTurns')).toBeNull();
+  expect(part('scanRejected')).toBeNull();
+  expect(part('scanUnattested')).toBeNull();
+});
+
+// A pass whose read turns were every one of them refused by the admission gate: the overall code
+// is its own sentence, and the gate codes stay visible with the counts that produced them.
+it('explains a pass whose read turns the admission gate refused', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_learnable_input', candidates: 0, promptsSent: 0,
+    answersSent: 0, promptsExamined: 0, answersExamined: 0, sessionsListed: 2, sessionsScanned: 1,
+    sessionsRead: 1, sessionsWithoutTurns: 0, promptsRejected: 3,
+    rejectionCounts: [{ code: 'denied_submission_kind', count: 3 }] }));
+  mocks.listRuleCandidates.mockResolvedValue(list({ effective: [candidate({ candidateId: 'rule-1' })] }));
+  await render();
+  await click(part('scan'));
+  // The overall code is the sentence this build spells, never the raw code.
+  expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.no_learnable_input');
+  const note = part('scanRejected');
+  expect(note?.getAttribute('role')).toBe('status');
+  expect(note?.textContent).toContain('intelligence.rules.rowsRejected(1|3)');
+  // A gate code is its own chip with its own count, so a code a newer host adds cannot break the
+  // sentence it is not part of.
+  expect(part('scanRejectionCode')?.textContent).toBe('denied_submission_kind · 3');
+  // A pass that refused rows is not a failed call: no alert, and the rules in force stay listed.
+  expect(part('rulesFailure')).toBeNull();
+  expect(all('effectiveRule')).toHaveLength(1);
+});
+
+it('keeps an unknown gate code as its own raw chip instead of folding it away', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_learnable_input', candidates: 0, promptsRejected: 2,
+    sessionsRead: 1, rejectionCounts: [{ code: 'gate_code_from_a_newer_host', count: 2 }] }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanRejectionCode')?.textContent).toBe('gate_code_from_a_newer_host · 2');
+  expect(part('scanRejected')?.textContent).toContain('intelligence.rules.rowsRejected(1|2)');
+});
+
+it('says how many admitted rows carried no submission record', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'generated', admittedUnattested: 2, promptsRejected: 0 }));
+  await render();
+  await click(part('scan'));
+  const note = part('scanUnattested');
+  expect(note?.getAttribute('role')).toBe('status');
+  expect(note?.textContent).toBe('intelligence.rules.admittedUnattested(2)');
+  expect(part('scanRejected')).toBeNull();
 });
 
 // A pass whose Session sources it could not enumerate answers its own code instead of a blanket
@@ -259,6 +304,41 @@ it('says the listed sessions store no turn yet instead of calling that a read fa
   await render();
   await click(part('scan'));
   expect(part('scanWithoutTurns')).toBeNull();
+
+  // Neither is a pass the gate refused: its own line explains why nothing was learned, so the
+  // idle-Session sentence would contradict it.
+  await act(async () => { root.render(<span />); });
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_learnable_input', candidates: 0, promptsSent: 0,
+    answersSent: 0, sessionsRead: 1, sessionsWithoutTurns: 1, promptsRejected: 2,
+    rejectionCounts: [{ code: 'not_user_dialog', count: 2 }] }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanRejected')).not.toBeNull();
+  expect(part('scanWithoutTurns')).toBeNull();
+
+  // The code alone is enough to hold the idle line back, even if a host reported no rejection
+  // count beside it.
+  await act(async () => { root.render(<span />); });
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_learnable_input', candidates: 0, promptsSent: 0,
+    answersSent: 0, sessionsWithoutTurns: 1, promptsRejected: 0, rejectionCounts: [] }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanWithoutTurns')).toBeNull();
+});
+
+// "Nothing to read" and "read but nothing learnable" are two different answers, and the plain one
+// still renders exactly as it did.
+it('keeps a plain no-input pass without rejections as it was', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_input', candidates: 0, promptsSent: 0,
+    answersSent: 0, promptsExamined: 0, answersExamined: 0, sessionsScanned: 0, sessionsRead: 0,
+    promptsRejected: 0, rejectionCounts: [] }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.no_input');
+  expect(part('scanRejected')).toBeNull();
+  expect(part('scanUnattested')).toBeNull();
+  expect(part('scanWithoutTurns')).toBeNull();
+  expect(part('rulesFailure')).toBeNull();
 });
 
 it('renders a report from a host that sends none of the new fields as it always did', async () => {
@@ -269,12 +349,16 @@ it('renders a report from a host that sends none of the new fields as it always 
     answersSent: 1, promptsExcluded: 0, candidates: 2, sessionsSettled: 1, sessionsPending: 1,
     released: 0, releaseCode: null, dedupCode: 'dedup_failed', storeCode: null };
   expect(Object.keys(older).some(key => key.startsWith('sessionsWithout')
-    || key.startsWith('sessionsInconsistent') || key === 'sourceCodes')).toBe(false);
+    || key.startsWith('sessionsInconsistent') || key === 'sourceCodes' || key === 'sessionsRead'
+    || key === 'promptsRejected' || key === 'admittedUnattested' || key === 'rejectionCounts'))
+    .toBe(false);
   mocks.scanRules.mockResolvedValue(older);
   await render();
   await click(part('scan'));
   expect(part('scanSourcesInconsistent')).toBeNull();
   expect(part('scanWithoutTurns')).toBeNull();
+  expect(part('scanRejected')).toBeNull();
+  expect(part('scanUnattested')).toBeNull();
   expect(part('scanReport')?.getAttribute('data-scan-code')).toBe('generated');
   expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.generated');
   expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(3|2)');
