@@ -769,12 +769,27 @@ fn workspace_model_options(
 #[serde(rename_all = "camelCase")]
 pub struct ScanReport {
     /// Overall code: `generated`, `no_candidates`, `no_input`, `no_learnable_input`,
-    /// `model_unresolvable`, `scope_busy`, `scope_not_intelligent`, `invalid_reply`, `store_refused`,
-    /// a generator code, a resolver code.
+    /// `scan_deferred`, `model_unresolvable`, `scope_busy`, `scope_not_intelligent`,
+    /// `invalid_reply`, `store_refused`, a generator code, a resolver code.
+    ///
+    /// The three "nothing was sent" codes are deliberately distinct: `no_input` says the scope holds
+    /// nothing to read, `no_learnable_input` says it was read and this build will not learn from it,
+    /// and `scan_deferred` says what is left could not be taken this pass and nothing was settled.
+    ///
+    /// When a pass sends nothing they are answered in that order of what a user can act on. A reason
+    /// one Session answered for itself comes first, then `scan_deferred` for a page that admitted
+    /// input the pass could not take (that material is learnable - the pass ran out of room), then
+    /// `no_learnable_input` for pages read and refused whole (including items excluded for their own
+    /// length), then `scan_deferred` again when nothing was read and Sessions were left unread, and
+    /// `no_input` only when nothing was read and nothing was left behind.
     pub code: String,
     /// The explicit model reference the pass ran under, when it got that far.
     pub model_id: Option<String>,
-    /// Sessions the pass listed.
+    /// Sessions the pass listed, before any window or batch bound.
+    ///
+    /// It is the eligible total, not the number of Sessions one pass walks: a scope wider than one
+    /// pass answers how much there was to look at, and [`Self::sessions_pending`] says how much of it
+    /// stayed for later.
     pub sessions_listed: usize,
     /// Sessions the pass read.
     pub sessions_scanned: usize,
@@ -813,9 +828,17 @@ pub struct ScanReport {
     pub candidates: usize,
     /// Sessions whose cursors advanced.
     pub sessions_settled: usize,
-    /// Sessions left pending because a bound deferred them.
+    /// Sessions this pass did not settle and could not finish.
+    ///
+    /// It is the Sessions the walk never reached - outside its window, behind a full batch, or behind
+    /// a source fault that ended the pass - plus the ones a bound, a hole, a source fault or an
+    /// unlearnable answer left pending. A Session with nothing left to read is **not** here: it is
+    /// caught up, and counting it would make a drained scope look stalled for as long as it stays
+    /// quiet. A pass that stops early counts every Session it never reached here - the fault itself is
+    /// named in [`Self::sessions_inconsistent`] and [`Self::source_codes`] - so a fault reads as work
+    /// left for the next pass rather than as absence.
     pub sessions_pending: usize,
-    /// Sessions listed whose own storage genuinely holds no turn.
+    /// Sessions this pass walked whose own storage genuinely holds no turn.
     ///
     /// The "idle, not broken" answer: such a Session has no turn on disk at all. A Session whose
     /// turn storage cannot be read is counted in [`Self::sessions_inconsistent`] instead, and the
@@ -2175,6 +2198,13 @@ impl WorkspaceIntelligenceApp {
     /// classifier that never answers answers `generation_timeout` instead of holding the surface.
     ///
     /// A scope with nothing pending answers [`MERGE_NO_PENDING_CODE`] and writes no document.
+    ///
+    /// The classification may reach a model, so the merge rechecks the world at its write instead of
+    /// trusting the facts it was admitted under: it takes the scope's own control lock (never across
+    /// the model), refuses a scope that was switched off, rebound to another model or advanced past
+    /// the generation it was admitted under, and records the plan only against the candidate
+    /// document revision it classified. Any mismatch refuses the whole merge; nothing is applied, no
+    /// audit entry is written and no candidate is removed or decided by the refusal.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     pub async fn merge_pending_rules(
         &self,
@@ -2363,6 +2393,7 @@ impl WorkspaceIntelligenceApp {
             &model_id,
             &source_revision,
             dedup,
+            &ControlMergeFence { paths },
             &pending,
         )
         .await;
@@ -2437,6 +2468,67 @@ impl WorkspaceIntelligenceApp {
             Ok(None) => Ok(ScopeRecord::Absent),
             Err(refusal) => Err(app_refusal_of(&refusal)),
         }
+    }
+}
+
+/// The production control fence of one offline merge.
+///
+/// It takes the scope's own control lock, re-reads the record and refuses unless the scope is still
+/// the enabled, Intelligent, same-generation scope bound to the same model reference the merge was
+/// admitted for. The lock is held only from here to the store write that follows: the classification
+/// has already returned when this runs, and nothing model-facing happens under it.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+struct ControlMergeFence<'a> {
+    paths: &'a crate::infrastructure::PathManager,
+}
+
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+#[async_trait::async_trait]
+impl super::rules_offline_merge::MergeControlFence for ControlMergeFence<'_> {
+    async fn lock_unchanged(
+        &self,
+        scope: &super::scope::WorkspaceControlScope,
+        workspace_id: &str,
+        control_generation: u64,
+        model_id: &str,
+    ) -> Result<super::rules_offline_merge::MergeFence, &'static str> {
+        use super::mode::{CapabilityDelivery, WorkspaceModelResolution};
+
+        // The one anchor-to-scope resolution of this host: a merge can only lock the record its own
+        // admission named, and a scope this host cannot name refuses instead of writing.
+        let (control, resolved) =
+            super::scoped_read_io::resolve_scope_handle(self.paths, workspace_id)
+                .await
+                .map_err(|_| super::rules_pass::SCAN_CONTROL_UNAVAILABLE_CODE)?;
+        if resolved.as_str() != scope.as_str() {
+            return Err(super::rules_pass::SCAN_CONTROL_UNAVAILABLE_CODE);
+        }
+        let locked = control
+            .lock_and_observe(&resolved, CapabilityDelivery::Delivered, |_| {
+                WorkspaceModelResolution::Unresolvable
+            })
+            .await
+            .map_err(|_| super::rules_pass::SCAN_CONTROL_UNAVAILABLE_CODE)?;
+        if locked.guard.is_none() {
+            // An unserialized scope is never one this merge may write.
+            return Err(super::rules_pass::SCAN_CONTROL_UNAVAILABLE_CODE);
+        }
+        let model_ref = locked
+            .observation
+            .read
+            .model_ref
+            .as_ref()
+            .map(|reference| reference.as_str());
+        if let Some(code) = super::rules_offline_merge::control_recheck_refusal(
+            &locked.observation.authority,
+            locked.observation.read.enabled,
+            model_ref,
+            control_generation,
+            model_id,
+        ) {
+            return Err(code);
+        }
+        Ok(super::rules_offline_merge::MergeFence::holding(locked))
     }
 }
 
@@ -4376,6 +4468,140 @@ mod tests {
         );
     }
 
+    /// The offline merge rechecks the scope at its write: a scope switched off while the classifier
+    /// ran refuses the whole merge, applies nothing and keeps the proposal pending.
+    ///
+    /// The anchor, the control record and the candidate store are the real ones, so the fence this
+    /// drives is the production [`ControlMergeFence`]; only the classifier is stated.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn a_merge_refuses_a_scope_that_moved_while_the_classifier_ran() {
+        use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
+            read_candidates, read_merges, record_pending_candidates, CandidateProvenance,
+            CandidateState, DedupIncrement, DedupVerdict, PendingCandidate,
+        };
+
+        use super::super::host::WorkspaceIntelligenceHost;
+        use super::super::host_fixture::{
+            disable_workspace, enable_workspace, seed_local_workspace, test_path_manager,
+        };
+        use super::super::rules_dedup::{DedupError, DedupRequest, DedupVerdicts, RulesSemanticDedup};
+        use super::super::WorkspaceIntelligenceHostSurface;
+
+        const WORKSPACE_ID: &str = "workspace-merge-moved";
+        const MODEL: &str = "workspace-model-merge";
+
+        /// A classifier that closes the scope before it answers, which is exactly the window the
+        /// recheck exists for: the model call finished and the write did not happen yet.
+        struct ClosingDedup {
+            paths: std::sync::Arc<crate::infrastructure::PathManager>,
+        }
+
+        #[async_trait::async_trait]
+        impl RulesSemanticDedup for ClosingDedup {
+            async fn classify(&self, request: DedupRequest) -> Result<DedupVerdicts, DedupError> {
+                disable_workspace(self.paths.as_ref(), WORKSPACE_ID, Some(MODEL))
+                    .await
+                    .expect("the concurrent switch closes the scope");
+                Ok(DedupVerdicts {
+                    increments: request
+                        .candidates
+                        .iter()
+                        .map(|candidate| DedupIncrement {
+                            candidate_id: candidate.candidate_id.clone(),
+                            verdict: DedupVerdict::Unique,
+                        })
+                        .collect(),
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("temporary root");
+        let paths = test_path_manager(&temp.path().join("user"));
+        seed_local_workspace(&paths, WORKSPACE_ID, &temp.path().join("workspace"))
+            .await
+            .expect("seed one local workspace");
+        // An explicit model reference is what makes the scope intelligent, the only tier a merge is
+        // admitted for; the disabled state it is written with is the state the enable starts from.
+        disable_workspace(&paths, WORKSPACE_ID, Some(MODEL))
+            .await
+            .expect("seed the model reference");
+        enable_workspace(&paths, WORKSPACE_ID)
+            .await
+            .expect("the scope enables");
+        let host = WorkspaceIntelligenceHost::bootstrap(
+            std::sync::Arc::clone(&paths),
+            None,
+            WorkspaceIntelligenceHostSurface::Desktop,
+            RuntimeDeployment::Embedded,
+        )
+        .await;
+        let app = host.app();
+
+        let scope = super::super::scoped_read_io::resolve_scope_handle(&paths, WORKSPACE_ID)
+            .await
+            .expect("the scope resolves")
+            .1;
+        let root = paths.workspace_intelligence_rules_candidates_dir();
+        let proposed = PendingCandidate::content_addressed(
+            "run the focused test first",
+            vec![CandidateProvenance::prompt(
+                "session-1",
+                0,
+                "turn-0",
+                "message-0",
+                "a".repeat(64),
+            )],
+            Vec::new(),
+        );
+        record_pending_candidates(
+            &root,
+            &scope.as_str(),
+            WORKSPACE_ID,
+            1,
+            MODEL,
+            "scan-1",
+            std::slice::from_ref(&proposed),
+        )
+        .await
+        .expect("the proposal records");
+
+        let merging = app
+            .merge_pending_rules_with_dedup(
+                WORKSPACE_ID,
+                &ClosingDedup {
+                    paths: std::sync::Arc::clone(&paths),
+                },
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .expect("a refused merge is an answer, not a fault");
+
+        assert_eq!(merging.code, "control_generation_conflict");
+        assert!(merging.applied.is_empty(), "nothing is applied");
+        assert!(
+            read_merges(&root, &scope.as_str(), WORKSPACE_ID)
+                .await
+                .expect("the merge log reads")
+                .is_empty(),
+            "no audit entry claims a merge that never happened"
+        );
+        let stored = read_candidates(&root, &scope.as_str(), WORKSPACE_ID)
+            .await
+            .expect("the candidates read")
+            .expect("the document exists");
+        let row = stored
+            .candidates
+            .iter()
+            .find(|candidate| candidate.candidate_id == proposed.candidate_id)
+            .expect("the proposal is stored");
+        assert_eq!(
+            row.state,
+            CandidateState::Pending,
+            "the refusal neither applies nor deletes the proposal"
+        );
+    }
     /// An off workspace is injected nothing, so a rule written into it would be a write nothing
     /// reads: the entry answers `scope_off` and touches no store. A remote workspace is refused
     /// before any work, so a rule is never written into the local store as a substitute.

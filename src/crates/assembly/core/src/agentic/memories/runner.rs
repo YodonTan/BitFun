@@ -474,7 +474,7 @@ impl MemoryPhase2Runner {
         // describe its own absence.
         if unmapped_selected_count > 0 && !scope_roots.is_empty() {
             debug!(
-                "Memory phase2 stage created without a scope witness for unmapped selected rows: unmapped_selected_count={}, reason=workspace_path_unmapped (II-1 attribution pending; kept on the legacy chain)",
+                "Memory phase2 stage created without a scope witness for unmapped selected rows: unmapped_selected_count={}, reason=workspace_path_unmapped (kept on the legacy chain by the approved A mapping)",
                 unmapped_selected_count
             );
         }
@@ -1220,10 +1220,12 @@ fn workspace_diff_only_seeds_ad_hoc_instructions(diff: &MemoryWorkspaceDiff) -> 
 /// witness per workspace, in ascending workspace id order, which is also the order the
 /// publish primitive takes the owner locks in.
 ///
-/// A row that maps to no observed scope contributes no witness. That is not a gap: the
-/// partition kept it on the legacy chain on purpose (II-1 attribution is pending), so the
-/// pass publishes with no witness for it and the count is reported as the existing
-/// `workspace_path_unmapped` diagnostic. No mapping is invented here.
+/// A row this pass cannot attribute to exactly one observed scope contributes no witness.
+/// That is not a gap: the partition kept it on the legacy chain on purpose under the
+/// approved A mapping, so the pass publishes with no witness for it and the count is
+/// reported as the existing `workspace_path_unmapped` diagnostic. No mapping is invented
+/// here, and an ambiguous duplicate catalog root counts as unmapped like any other
+/// unattributable path.
 fn phase2_stage_scope_witnesses(
     selected: &[MemoryPhase2CandidateRow],
     observed_roots: &[ObservedScopeRoot],
@@ -1403,18 +1405,33 @@ struct ObservedScopeRoot {
 /// through [`normalize_workspace_root_text`] and the observed root is already in that
 /// form.
 ///
-/// It stays a strict, exact comparison otherwise: no case folding, no inference from a
-/// neighbouring path, and a stored text that cannot be normalized answers `None` (the
-/// caller then keeps the row and counts it as unmapped) rather than being guessed onto
-/// a scope.
+/// It stays a strict, exact comparison otherwise: no case folding and no inference from a
+/// neighbouring path. Three outcomes exist, and only one of them names a scope:
+///
+/// - exactly one observed root equals the normalized text: that scope is the answer;
+/// - no observed root equals it, including a stored text that cannot be normalized at
+///   all: `None`, and the caller keeps the row and counts it as unmapped;
+/// - more than one observed root equals it: also `None`. The catalog owner keys its
+///   registry by workspace id and never rejects two records that share a root, so one
+///   persisted path can name two live scopes (the same folder opened under two ids, or a
+///   worktree record beside the parent at the same path). Whichever record the catalog
+///   renders first is not evidence of ownership, so the approved mapping treats the
+///   ambiguous path as unmapped — kept on the legacy chain and counted — instead of
+///   deciding the row by catalog order. Counting every match makes that answer
+///   independent of the order the catalog observes.
 fn observed_root_for<'a>(
     stored_path: &str,
     observed_roots: &'a [ObservedScopeRoot],
 ) -> Option<&'a ObservedScopeRoot> {
     let normalized = normalize_workspace_root_text(stored_path)?;
-    observed_roots
+    let mut matches = observed_roots
         .iter()
-        .find(|observed| observed.root == normalized)
+        .filter(|observed| observed.root == normalized);
+    let observed = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(observed)
 }
 
 /// One candidate row a phase2 pass must not consolidate.
@@ -1432,11 +1449,13 @@ struct ExcludedPhase2Candidate {
 struct Phase2CandidateSplit {
     kept: Vec<MemoryPhase2CandidateRow>,
     excluded: Vec<ExcludedPhase2Candidate>,
-    /// Rows whose stored `workspace_path` matches no observed catalog root.
+    /// Rows whose stored `workspace_path` this pass cannot attribute to exactly one
+    /// observed catalog root.
     ///
-    /// They are kept, not excluded: the interim decision excludes only what maps,
-    /// because no evidence in this tree proves that an unmapped stored path belongs
-    /// to a blocked scope (see `partition_phase2_candidates`).
+    /// Both ways a row becomes unattributable are counted here: no observed root matches
+    /// the stored path at all, or two observed roots render it identically. They are kept,
+    /// not excluded, because the approved A mapping excludes only what it can prove and
+    /// never decides such a row by catalogue order (see `partition_phase2_candidates`).
     unmapped: usize,
 }
 
@@ -1451,19 +1470,21 @@ struct Phase2CandidateSplit {
 ///   the legacy chain is excluded, and the reason it was excluded is kept for the log;
 /// - a candidate whose stored path names one observed catalog root that keeps the
 ///   legacy chain is kept, which is every OFF and never-switched workspace;
-/// - a candidate whose stored path names no observed root — including a text that
-///   cannot be rendered as an absolute root at all — is kept and counted as unmapped.
+/// - a candidate whose stored path cannot be attributed to exactly one observed root —
+///   no root matches it, the text cannot be rendered as an absolute root at all, or two
+///   observed roots render it identically — is kept and counted as unmapped.
 ///
 /// The mapping is [`observed_root_for`], the one comparison rule shared with the
 /// dispatch fence.
 ///
-/// The unmapped rule is deliberate and is **not** a settled answer. The legacy rows
-/// carry a workspace path and nothing else, so a stored path that the catalog does
-/// not render identically (a relocated workspace, a workspace this host no longer
-/// lists, a path outside every observed root) cannot be attributed to a scope from
-/// evidence available here. Attribution semantics for that case (II-1) are still
-/// pending, so this fence excludes only what it can prove and never guesses: the
-/// count is reported as a diagnostic and those rows stay on the legacy chain.
+/// The unmapped rule is the approved A mapping, not an open question: the legacy rows
+/// carry a workspace path and nothing else, so a stored path that this host cannot pin
+/// to exactly one live `(workspace_id, root_path)` record — a relocated workspace, a
+/// workspace this host no longer lists, a path outside every observed root, or a path
+/// two live records render identically — is kept on the legacy chain and counted with
+/// the existing `workspace_path_unmapped` diagnostic. This fence excludes only what it
+/// can prove and never guesses, and the duplicate-root case is decided by counting every
+/// match rather than by the order the catalog renders, so the split is order-independent.
 fn partition_phase2_candidates(
     rows: Vec<MemoryPhase2CandidateRow>,
     observed_roots: &[ObservedScopeRoot],
@@ -1586,7 +1607,7 @@ fn log_phase2_scope_partition(
     }
     if split.unmapped > 0 {
         debug!(
-            "Memory phase2 candidates kept without a mapped scope route: unmapped_count={}, reason=workspace_path_unmapped (II-1 attribution pending; kept on the legacy chain)",
+            "Memory phase2 candidates kept without a mapped scope route: unmapped_count={}, reason=workspace_path_unmapped (kept on the legacy chain by the approved A mapping)",
             split.unmapped
         );
     }
@@ -1609,9 +1630,10 @@ struct StaleSelectedScope {
 /// The witness is observed again for every selected workspace, and the same predicate
 /// the phase1 commit uses decides staleness, so a route change, a generation change
 /// and an OFF -> ON -> OFF sequence are all refused. A selected candidate whose stored
-/// path names no observed root (by the same [`observed_root_for`] rule the candidate
-/// partition uses) cannot be re-resolved and is skipped for the same reason it was
-/// kept: II-1 attribution is pending and this fence does not guess.
+/// path cannot be attributed to exactly one observed root (by the same
+/// [`observed_root_for`] rule the candidate partition uses) cannot be re-resolved and is
+/// skipped for the same reason it was kept: the approved A mapping keeps it on the legacy
+/// chain, and this fence does not guess which scope would own it.
 async fn find_stale_selected_scope(
     paths: &PathManager,
     selected: &[MemoryPhase2CandidateRow],
@@ -3161,8 +3183,7 @@ mod tests {
     /// native `WorkspaceInfo.root_path` rendering a phase1 row stores — and not from
     /// the catalog's already-normalized string, so this test fails if the two sides
     /// are ever compared without the shared lexical rule. The unmapped row is kept on
-    /// purpose: II-1 attribution is pending, and this fence excludes only what it can
-    /// prove.
+    /// purpose: the approved A mapping excludes only what it can prove.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
     #[tokio::test]
     async fn memory_phase2_workspace_intelligence_partition_excludes_blocked_and_keeps_unmapped() {
@@ -3310,6 +3331,149 @@ mod tests {
         assert!(split.kept.is_empty());
         assert_eq!(split.excluded.len(), 1);
         assert_eq!(split.unmapped, 0);
+    }
+
+    /// LP8a/A mapping: a stored path that two eligible catalog workspaces render
+    /// identically is ambiguous, so it is kept on the legacy chain and counted as
+    /// unmapped in every catalog order instead of being attributed to whichever id
+    /// happens to sort first.
+    ///
+    /// The catalog owner keys its registry by workspace id and never rejects two records
+    /// that share a root, so this shape is reachable in persisted data (the same folder
+    /// opened under two ids, or a worktree record beside a parent at the same path). Both
+    /// route combinations are exercised, because an ordering bug and a route bug can hide
+    /// each other: one routed plus one off, and both routed.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
+    #[tokio::test]
+    async fn memory_phase2_partition_keeps_a_duplicate_catalog_root_unmapped_in_every_order() {
+        use crate::service::workspace_intelligence::host_fixture;
+
+        const DUP_OFF_THEN: &str = "workspace-dup-a";
+        const DUP_ROUTED: &str = "workspace-dup-b";
+        const UNIQUE_ROUTED: &str = "workspace-dup-unique";
+
+        let temp = tempdir().unwrap();
+        let paths = host_fixture::test_path_manager(temp.path());
+        let shared_root = temp.path().join("shared-root");
+        for workspace_id in [DUP_OFF_THEN, DUP_ROUTED] {
+            host_fixture::seed_local_workspace(paths.as_ref(), workspace_id, &shared_root)
+                .await
+                .expect("the fixture seeds one local workspace");
+        }
+        let unique_root = temp.path().join("unique-root");
+        host_fixture::seed_local_workspace(paths.as_ref(), UNIQUE_ROUTED, &unique_root)
+            .await
+            .expect("the fixture seeds a distinct workspace root");
+        host_fixture::enable_workspace(paths.as_ref(), DUP_ROUTED)
+            .await
+            .expect("the fixture enables one duplicate");
+        host_fixture::disable_workspace(paths.as_ref(), DUP_OFF_THEN, None)
+            .await
+            .expect("the fixture disables the other duplicate");
+        host_fixture::enable_workspace(paths.as_ref(), UNIQUE_ROUTED)
+            .await
+            .expect("the fixture enables the distinct workspace");
+
+        let observed = observe_phase2_scope_roots(paths.as_ref())
+            .await
+            .expect("the seeded catalog is readable");
+        let mut duplicates: Vec<&ObservedScopeRoot> = observed
+            .iter()
+            .filter(|scope| scope.workspace_id.starts_with("workspace-dup-") && scope.workspace_id != UNIQUE_ROUTED)
+            .collect();
+        duplicates.sort_by(|left, right| left.workspace_id.cmp(&right.workspace_id));
+        assert_eq!(duplicates.len(), 2, "both duplicates are observed");
+        assert_eq!(
+            duplicates[0].root, duplicates[1].root,
+            "both records render one catalog root"
+        );
+        assert!(
+            duplicates[0].route.permits_legacy_memory()
+                && duplicates[1].route.blocks_legacy_chain(),
+            "the fixture must observe one off and one routed duplicate"
+        );
+
+        // The production spelling a phase1 row carries: the native rendering of the
+        // persisted workspace root, not the catalog's normalized string.
+        let stored = |root: &std::path::Path| root.to_string_lossy().to_string();
+        let ambiguous = candidate_row("session-ambiguous", &stored(&shared_root));
+        let split = partition_phase2_candidates(vec![ambiguous.clone()], &observed);
+        assert!(split.excluded.is_empty(), "an ambiguous root is never excluded");
+        assert_eq!(
+            split
+                .kept
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["session-ambiguous"],
+            "an ambiguous row stays on the legacy chain"
+        );
+        assert_eq!(
+            split.unmapped, 1,
+            "the ambiguity is counted as unmapped, not attributed"
+        );
+
+        // Same records, reversed catalog order: the answer must not move. Sorted-id order
+        // put the off duplicate first here, which is exactly the state that used to decide
+        // the row by accident.
+        let mut reversed = observed.clone();
+        reversed.reverse();
+        assert_eq!(
+            partition_phase2_candidates(vec![ambiguous.clone()], &reversed),
+            split,
+            "the split must not depend on the order the catalog renders"
+        );
+        assert_eq!(
+            observed_root_for(&stored(&shared_root), &observed),
+            None,
+            "no single scope may be named for an ambiguous root"
+        );
+
+        // Both duplicates routed: the row is still not attributed, so it is kept and
+        // counted instead of being excluded on a guess about which id owns the path.
+        host_fixture::enable_workspace(paths.as_ref(), DUP_OFF_THEN)
+            .await
+            .expect("the fixture enables the other duplicate");
+        let both_routed = observe_phase2_scope_roots(paths.as_ref())
+            .await
+            .expect("the seeded catalog is still readable");
+        let both_duplicates: Vec<&ObservedScopeRoot> = both_routed
+            .iter()
+            .filter(|scope| scope.workspace_id.starts_with("workspace-dup-") && scope.workspace_id != UNIQUE_ROUTED)
+            .collect();
+        assert_eq!(both_duplicates.len(), 2);
+        assert!(
+            both_duplicates
+                .iter()
+                .all(|scope| scope.route.blocks_legacy_chain()),
+            "both duplicates are routed now"
+        );
+        let split = partition_phase2_candidates(vec![ambiguous.clone()], &both_routed);
+        assert!(
+            split.excluded.is_empty(),
+            "two routed duplicates do not make the path attributable either"
+        );
+        assert_eq!(split.kept.len(), 1);
+        assert_eq!(split.unmapped, 1);
+
+        // The dispatch fence shares the same rule, so an ambiguous row cannot be
+        // re-resolved: it is skipped rather than refused on a guess, even though one of
+        // the duplicates switched on after the observation.
+        assert_eq!(
+            find_stale_selected_scope(paths.as_ref(), std::slice::from_ref(&ambiguous), &observed)
+                .await,
+            None,
+            "an ambiguous row has no scope to re-observe"
+        );
+
+        // The distinct root still maps, so the ambiguity rule above did not turn every
+        // candidate into an unmapped one.
+        let unique = candidate_row("session-unique", &stored(&unique_root));
+        let split = partition_phase2_candidates(vec![unique], &both_routed);
+        assert_eq!(split.unmapped, 0);
+        assert_eq!(split.excluded.len(), 1);
+        assert_eq!(split.excluded[0].workspace_id, UNIQUE_ROUTED);
+        assert_eq!(split.excluded[0].reason, "routed");
     }
 
     /// D26/AC-18: a workspace that switches between the candidate split and the

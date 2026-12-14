@@ -147,14 +147,17 @@
       "scanReport": "上次掃描",
       "model": "模型",
       "sessions": "會話",
-      "sessionsValue": "列出 {{listed}} · 讀取 {{scanned}}",
+      "sessionsValue": "合格 {{listed}} · 讀取 {{read}} · 結算 {{settled}}",
+      "sessionsDeferred": "{{count}} 個會話本輪未結算，留待後續掃描。",
+      "excluded": "因長度超限被整條排除：提問 {{prompts}} 條 · 回答 {{answers}} 條。這些條目沒有傳送，也沒有進入學習。",
+      "excludedPrompts": "因長度超限被整條排除的提問有 {{count}} 條。這些條目沒有傳送，也沒有進入學習。",
       "sourcesInconsistent": "本次掃描列出的會話中有 {{count}} 個無法被一致地讀取，因此沒有從它們學到任何規則。你已批准或自己撰寫的規則不受影響，仍然會被注入。",
       "sourcesWithoutTurns": "本次掃描列出的會話中有 {{count}} 個尚未儲存任何回合，因此沒有可學習的內容。這代表工作區尚無內容，並非讀取失敗，也不是錯誤。",
-      "rowsRejected": "本次掃描讀取了 {{sessions}} 個會話，准入檢核在它們成為規則前拒絕了 {{rejected}} 行。",
-      "admittedUnattested": "有 {{count}} 行通過准入，但沒有攜帶提交記錄，因此無法確認它們的來源。",
+      "rowsRejected": "本次掃描讀取了 {{sessions}} 個會話；有 {{rejected}} 行在成為候選前被拒絕，按行計數，不區分來源；因超長被排除的條目不計入其中。",
+      "admittedUnattested": "有 {{count}} 行通過准入，但沒有攜帶提交記錄，因此無法確認來源；按行計數。",
       "prompts": "已傳送提問",
       "answers": "已傳送回答",
-      "sentValue": "傳送 {{sent}} · 讀取 {{examined}}",
+      "sentValue": "傳送 {{sent}} · 納入 {{examined}}",
       "candidates": "候選",
       "dedupCode": "重複檢查",
       "releaseCode": "釋放批次",
@@ -181,6 +184,7 @@
         "added": "規則已加入，現在已生效。",
         "tooLong": "這條規則太長了，請縮短後重試。",
         "limitReached": "此專案由你撰寫的規則已達到此版本允許的數量上限。",
+        "duplicate": "此專案已有一條文字完全相同的生效規則，因此沒有寫入新規則：同一段文字在一個專案中只生效一次。",
         "off": "此專案的工作區智慧已關閉，因此無法在此撰寫規則。請先開啟。",
         "otherCode": "宿主回報了 {{code}}。"
       },
@@ -235,7 +239,15 @@
           "rollback_not_allowed": "儲存不允許回滾這次合併，未撤回任何內容。",
           "generation_timeout": "檢查未能及時回傳，未套用任何內容。",
           "provider_failed": "檢查失敗，未套用任何內容。",
-          "unusable_reply": "檢查的回傳結果無法使用，未套用任何內容。"
+          "unusable_reply": "檢查的回傳結果無法使用，未套用任何內容。",
+          "duplicate_rule_text": "未套用任何內容：這批要套用的提議裡，有文字與此專案已生效規則完全相同，或同一批裡有兩條文字完全相同。同一段文字在一個專案中只生效一次，因此這些提議仍然只是提議。",
+          "source_revision_changed": "未套用任何內容：檢查進行期間，此專案的候選記錄發生了變化（有候選被記錄、批准、拒絕、撤回或合併），因此這次檢查的判定已經不能描述目前狀態。整批合併被拒絕，沒有生效，也沒有移除任何候選；請重新執行合併。",
+          "control_generation_conflict": "未套用任何內容：此專案的治理模型在合併期間被變更，因此這次合併被拒絕，沒有生效。請重新執行合併，讓檢查針對目前的模型。",
+          "decision_conflict": "未套用任何內容：這次合併要套用或要保留的候選已不在待確認狀態（它已被決定或撤回），因此整批合併被拒絕。請重新執行合併。",
+          "unknown_candidate": "未套用任何內容：這次合併命名的候選已不在此專案的儲存中，因此整批合併被拒絕。請重新執行合併。",
+          "plan_conflict": "未套用任何內容：這次合併的方案把同一個候選同時列為「要套用」和「要保留」，因此被拒絕。請重新執行合併。",
+          "merge_id_conflict": "未套用任何內容：這個合併識別碼已經記錄了另一批不同的內容，因此這次合併被拒絕，沒有生效。請重新執行合併。",
+          "record_too_large": "未套用任何內容：這次合併的方案超出了此版本允許的大小上限。請減少候選數量後重新執行合併。"
         }
       },
       "decision": {
@@ -247,6 +259,7 @@
         "candidateNotFound": "此候選已不存在，本次未寫入任何內容。",
         "decisionConflict": "此候選目前狀態不接受這項決定，本次未寫入任何內容。清單已重新載入，請再次確認後再試。",
         "duplicateCandidateConflict": "此候選識別碼下儲存的規則與本次讀取到的規則不一致，本次未寫入任何內容。",
+        "duplicateRuleText": "未批准：此專案已有一條文字完全相同的生效規則，因此此候選沒有生效，本次未寫入任何內容。它仍然是待確認的提議，你仍然可以拒絕它。",
         "other": "宿主回傳 {{reason}}，未寫入其他內容。"
       },
       "refusal": {
@@ -263,6 +276,8 @@
         "no_candidates": "未發現候選",
         "no_input": "沒有新的內容可讀取",
         "no_learnable_input": "已讀取回合，但全部被准入檢核拒絕",
+        "no_learnable_input_neutral": "已讀取內容，但沒有可學習的內容",
+        "deferred": "本次掃描有內容留待之後的掃描：沒有傳送任何內容，也沒有結算任何會話",
         "session_source_inconsistent": "部分會話無法被一致地讀取",
         "model_unresolvable": "治理模型目前無法使用",
         "scope_busy": "此專案正忙",

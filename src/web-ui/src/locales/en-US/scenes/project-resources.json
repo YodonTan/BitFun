@@ -147,14 +147,17 @@
       "scanReport": "Last scan",
       "model": "Model",
       "sessions": "Sessions",
-      "sessionsValue": "{{listed}} listed · {{scanned}} scanned",
+      "sessionsValue": "{{listed}} eligible · {{read}} read · {{settled}} settled",
+      "sessionsDeferred": "{{count}} Sessions were not settled by this pass and are left for the next scan.",
+      "excluded": "Excluded whole for their own length: {{prompts}} prompt items · {{answers}} answer items. They were not sent and did not enter learning.",
+      "excludedPrompts": "{{count}} prompt items were excluded whole for their own length. They were not sent and did not enter learning.",
       "sourcesInconsistent": "{{count}} of the Sessions this pass listed could not be read consistently, so no rule was learned from them. The rules you approved or wrote are unaffected and are still injected.",
       "sourcesWithoutTurns": "{{count}} of the Sessions this pass listed store no turn yet, so there was nothing to learn from them. That is an idle workspace rather than a failed read, and it is not an error.",
-      "rowsRejected": "This pass read {{sessions}} Sessions, and the admission gate refused {{rejected}} rows before they could become rules.",
-      "admittedUnattested": "{{count}} admitted rows carried no submission record, so their origin could not be confirmed.",
+      "rowsRejected": "This pass read {{sessions}} Sessions, and {{rejected}} rows were refused before they could become candidates. The count is per row and does not attribute a row to a source; items excluded for their length are not part of it.",
+      "admittedUnattested": "{{count}} admitted rows carried no submission record, so their origin could not be confirmed. The count is per row.",
       "prompts": "Prompts sent",
       "answers": "Answers sent",
-      "sentValue": "{{sent}} sent · {{examined}} read",
+      "sentValue": "{{sent}} sent · {{examined}} admitted",
       "candidates": "Candidates",
       "dedupCode": "Duplicate check",
       "releaseCode": "Released batches",
@@ -181,6 +184,7 @@
         "added": "Rule added. It is in force now.",
         "tooLong": "This rule is too long. Shorten it and try again.",
         "limitReached": "This project already holds as many rules written by you as this version allows.",
+        "duplicate": "This project already has a rule in force with exactly this text, so no new rule was written: one text is effective once per project.",
         "off": "Workspace intelligence is off for this project, so no rule can be written here. Turn it on first.",
         "otherCode": "The host answered {{code}}."
       },
@@ -235,7 +239,15 @@
           "rollback_not_allowed": "The store does not allow this merge to be rolled back, so nothing was withdrawn.",
           "generation_timeout": "The check did not answer in time, so nothing was applied.",
           "provider_failed": "The check failed, so nothing was applied.",
-          "unusable_reply": "The check's answer could not be used, so nothing was applied."
+          "unusable_reply": "The check's answer could not be used, so nothing was applied.",
+          "duplicate_rule_text": "Nothing was applied: a proposal this batch would have applied carries the same text as a rule already in force here, or two proposals in the batch carry the same text. One text is effective once per project, so those proposals are still proposals.",
+          "source_revision_changed": "Nothing was applied: this project's candidate record changed while the check was running (a candidate was recorded, approved, rejected, withdrawn or merged), so the check's verdicts no longer describe the current state. The whole merge was refused, nothing took effect and no candidate was removed; run the merge again.",
+          "control_generation_conflict": "Nothing was applied: this project's governance model changed while the merge ran, so the merge was refused and nothing took effect. Run the merge again so the check applies to the current model.",
+          "decision_conflict": "Nothing was applied: a candidate this merge would have applied or kept is no longer pending (it was decided or withdrawn), so the whole merge was refused. Run the merge again.",
+          "unknown_candidate": "Nothing was applied: a candidate this merge named is no longer in this project's store, so the whole merge was refused. Run the merge again.",
+          "plan_conflict": "Nothing was applied: the merge's plan listed the same candidate as both applied and kept, so it was refused. Run the merge again.",
+          "merge_id_conflict": "Nothing was applied: this merge id already records a different plan, so the merge was refused and nothing took effect. Run the merge again.",
+          "record_too_large": "Nothing was applied: the merge's plan exceeds the size this version allows. Reduce the number of candidates and run the merge again."
         }
       },
       "decision": {
@@ -247,6 +259,7 @@
         "candidateNotFound": "This candidate no longer exists, so nothing was written.",
         "decisionConflict": "The candidate does not hold the state this decision needs, so nothing was written. The list was read again; review it before trying again.",
         "duplicateCandidateConflict": "The rule stored under this candidate's identity is not the one this view read, so nothing was written.",
+        "duplicateRuleText": "Not approved: this project already has a rule in force with exactly this text, so this candidate did not take effect and nothing was written. It is still a pending proposal, and you can still reject it.",
         "other": "The host answered {{reason}} and wrote nothing else."
       },
       "refusal": {
@@ -263,6 +276,8 @@
         "no_candidates": "No candidate found",
         "no_input": "Nothing new to read",
         "no_learnable_input": "Turns were read, but the admission gate refused every one of them",
+        "no_learnable_input_neutral": "Content was read, but nothing in it could be learned",
+        "deferred": "This pass left content for a later pass: it sent nothing and settled no Session",
         "session_source_inconsistent": "Some Sessions could not be read consistently",
         "model_unresolvable": "The governance model is unavailable right now",
         "scope_busy": "This project is busy",

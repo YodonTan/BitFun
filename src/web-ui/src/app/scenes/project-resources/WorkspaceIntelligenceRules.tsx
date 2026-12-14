@@ -36,6 +36,16 @@ import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntell
  * read". Those codes are chips rather than part of the sentence, so a gate code a newer host adds
  * still shows as its own text, and the admitted-but-unattributed rows have their own quiet line.
  *
+ * The pass's Session counters are three facts and are never folded into one. `listed` is what the
+ * scope attributed to this workspace, `read` is how many Sessions really produced a page, and
+ * `settled` is how many advanced; only `read` may fall back, and only when a host built before the
+ * distinction existed sends no value for it. A Session left pending is a fourth state: this pass did
+ * not settle it and left it for the next one, which is neither an idle Session nor a Session it did
+ * not read, so it gets its own line and keeps the idle sentence back. An item excluded
+ * whole for its own length is likewise its own count instead of a gate refusal, because the gates
+ * never saw it — which is why a `no_learnable_input` pass that refused no row is read with the
+ * neutral sentence rather than one naming a refusal that did not happen.
+ *
  * The three decisions are not interchangeable, so they are not offered in the same place: an
  * approval makes a proposal effective, a rejection keeps a proposal out for good, and a revoke
  * withdraws an approval that already made a rule effective. Only a revoke removes a rule from
@@ -57,13 +67,21 @@ import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntell
  * The offline merge is the one action here that applies more than the row it names, so it is
  * user-triggered only and reports what it did: it applies the proposals the semantic check found
  * clearly new, leaves every other proposal a proposal with the reason that kept it out, and never
- * removes an approved rule. The rollback is reachable from the merge result row and from every row
- * that names a merge which still has a rule in force right now — an effective rule or a proposal
+ * removes an approved rule. The rollback is reachable from the merge result row — only while that
+ * answer states an applied batch, because a refused or failed merge applied nothing — and from every
+ * row that names a merge which still has a rule in force right now — an effective rule or a proposal
  * that merge kept — because a merge id is the host's own fact and not a memory of this session. It
  * always confirms with the merge id and the number of rules still in force for that merge, and a
  * merge with nothing in force (it applied nothing, or everything it applied was withdrawn since)
  * offers no undo at all. Both answers refetch the listing, so no rule is claimed to be in force
  * before the host lists it.
+ *
+ * A merge the store or the control fence refuses is a review refusal, not a fault: the check's
+ * verdicts describe a state the document no longer holds (a candidate recorded, approved, rejected,
+ * withdrawn or merged meanwhile) or the governance model changed while it answered, so the whole
+ * batch is refused, nothing is applied, no candidate is removed, and the answer names which of those
+ * happened. Those codes are stated in their own sentences for the same reason the result codes are,
+ * and an unknown one keeps the generic sentence with its raw code.
  *
  * The last group is the withdrawn ones: a revoke is terminal, so those rows are read-only history
  * that states the revision the withdrawal was recorded at and says how a rule comes back - by
@@ -134,6 +152,19 @@ const PLAIN_REFUSAL_KEYS: Record<string, string> = {
   scope_not_intelligent: 'intelligence.rules.refusal.scope_not_intelligent',
 };
 
+/**
+ * The answer items the host excluded whole for their own length, or `null` when it reported none.
+ *
+ * The host's report carries `answersExcluded` beside `promptsExcluded`, but this build's own report
+ * type predates that field, so it is read as an optional number rather than assumed: a host that
+ * sends no such field reads as "not reported" instead of as a fabricated zero, and the sentence
+ * that speaks about answer items therefore only speaks when the host did.
+ */
+function excludedAnswersOf(report: WorkspaceIntelligenceScanReport | undefined): number | null {
+  const value = (report as { answersExcluded?: unknown } | undefined)?.answersExcluded;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 /** The two tiers `scope_not_intelligent` covers, each with its own sentence. */
 const NOT_INTELLIGENT_KEYS: Record<string, string> = {
   off: 'intelligence.rules.refusal.scope_not_intelligent_off',
@@ -164,6 +195,12 @@ const CODE_KEYS: Record<string, string> = {
   no_candidates: 'intelligence.rules.code.no_candidates',
   no_input: 'intelligence.rules.code.no_input',
   no_learnable_input: 'intelligence.rules.code.no_learnable_input',
+  // The pass's three deferral codes: a bound deferred the pages, the merged batch would have
+  // deferred admitted input, or input was left that this pass could not take. Every one of them sent
+  // nothing and settled nothing, so one sentence states the shared fact.
+  budget_deferred: 'intelligence.rules.code.deferred',
+  batch_deferred: 'intelligence.rules.code.deferred',
+  scan_deferred: 'intelligence.rules.code.deferred',
   session_source_inconsistent: 'intelligence.rules.code.session_source_inconsistent',
   model_unresolvable: 'intelligence.rules.code.model_unresolvable',
   scope_busy: 'intelligence.rules.code.scope_busy',
@@ -188,6 +225,9 @@ const DECISION_CODE_KEYS: Record<string, string> = {
   candidate_not_found: 'intelligence.rules.decision.candidateNotFound',
   decision_conflict: 'intelligence.rules.decision.decisionConflict',
   duplicate_candidate_conflict: 'intelligence.rules.decision.duplicateCandidateConflict',
+  // An approval is refused when another rule with this exact text is already in force. The candidate
+  // keeps its state, so the sentence says the proposal is still a proposal a human may reject.
+  duplicate_rule_text: 'intelligence.rules.decision.duplicateRuleText',
 };
 
 /**
@@ -210,7 +250,32 @@ const MERGE_CODE_KEYS: Record<string, string> = {
   generation_timeout: 'intelligence.rules.merge.code.generation_timeout',
   provider_failed: 'intelligence.rules.merge.code.provider_failed',
   unusable_reply: 'intelligence.rules.merge.code.unusable_reply',
+  // A merge whose applied batch would make one rule text effective twice is refused whole: it wrote
+  // nothing, so the proposals it named are still proposals.
+  duplicate_rule_text: 'intelligence.rules.merge.code.duplicate_rule_text',
+  // The review refusals: the classification made its verdicts against a state, and the write found a
+  // different one. Every one of them applied nothing and removed no candidate, which is why the
+  // sentence says so and why none of them offers an undo.
+  source_revision_changed: 'intelligence.rules.merge.code.source_revision_changed',
+  control_generation_conflict: 'intelligence.rules.merge.code.control_generation_conflict',
+  decision_conflict: 'intelligence.rules.merge.code.decision_conflict',
+  unknown_candidate: 'intelligence.rules.merge.code.unknown_candidate',
+  plan_conflict: 'intelligence.rules.merge.code.plan_conflict',
+  merge_id_conflict: 'intelligence.rules.merge.code.merge_id_conflict',
+  record_too_large: 'intelligence.rules.merge.code.record_too_large',
 };
+
+/**
+ * The only merge answers that name a merge a rollback could withdraw.
+ *
+ * An answer that says a batch was applied is the one statement that a merge is in force for some
+ * rules; a replay states the same about a merge already recorded. Every other answer either applied
+ * nothing (a refusal, a failure, `nothing_applied`) or has already been undone, so offering an undo
+ * there would promise a withdrawal the host has nothing to withdraw for. The test is positive on
+ * purpose: a code this build does not know keeps no control rather than promising an undo it cannot
+ * substantiate.
+ */
+const UNDOABLE_MERGE_CODES = new Set(['merged', 'already_merged']);
 
 /**
  * The two answers that describe an already-recorded merge rather than work this call did.
@@ -248,6 +313,9 @@ const ORIGIN_KEYS: Record<string, string> = {
 const HUMAN_ANSWER_KEYS: Record<string, string> = {
   rule_too_long: 'intelligence.rules.human.tooLong',
   human_rule_limit_reached: 'intelligence.rules.human.limitReached',
+  // One rule text is effective once per scope, whatever proposed it, so a human write of a text that
+  // is already in force is refused instead of becoming a second effective copy of that rule.
+  duplicate_rule_text: 'intelligence.rules.human.duplicate',
   scope_off: 'intelligence.rules.human.off',
 };
 
@@ -618,21 +686,49 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
   // A code the host names for its own sources is shown as it came: the one this build spells is
   // localized in the facts row, and a code from a newer host keeps its raw text.
   const sourceCodes = scanReport?.sourceCodes ?? [];
-  // What the admission gates did with the rows they saw: how many Sessions were really read, how
-  // many rows they refused, and which gate codes refused them. A host built before these fields
-  // existed sends none of them, which reads as "nothing refused" rather than as an invented count.
-  const readSessions = scanReport?.sessionsRead ?? 0;
+  // Three Session counters are three different facts, so they are shown as three instead of being
+  // folded into one "read" number. `listed` is how many Sessions the scope attributed to this
+  // workspace, `read` is how many of them really produced a page - their rows may still be refused
+  // or excluded, and that difference is exactly what `no_learnable_input` reports - and `settled`
+  // is how many advanced their cursor. Only the middle one falls back: a host built before the
+  // distinction sends no `sessionsRead`, so the settled count stands in for it rather than an
+  // invented zero.
+  const listedSessions = scanReport?.sessionsListed ?? 0;
+  const settledSessions = scanReport?.sessionsScanned ?? 0;
+  const readSessions = scanReport?.sessionsRead ?? settledSessions;
+  // A Session the pass left pending - a bound deferred it, or a read stopped - was not settled by this
+  // pass. It is neither "read and refused" nor "idle", and the sentence may not deny a read either: a
+  // bound can defer a Session after its page was read, so only the not-settled fact is stated.
+  const pendingSessions = scanReport?.sessionsPending ?? 0;
+  // An item excluded whole for its own length is not an admission refusal - the gates never saw it -
+  // so it is its own counter and its own count, and a host that reports no answer side reads as
+  // unreported rather than as zero.
+  const excludedPrompts = scanReport?.promptsExcluded ?? 0;
+  const excludedAnswers = excludedAnswersOf(scanReport);
+  const excludedRows = excludedPrompts + (excludedAnswers ?? 0);
+  // What the admission gates did with the rows they saw: how many rows they refused, and which gate
+  // codes refused them. A host built before these fields existed sends none of them, which reads as
+  // "nothing refused" rather than as an invented count.
   const rejectedRows = scanReport?.promptsRejected ?? 0;
   const unattestedRows = scanReport?.admittedUnattested ?? 0;
   const rejectionCounts = scanReport?.rejectionCounts ?? [];
+  // `no_learnable_input` states that the pass read material and learned nothing from it; the gate is
+  // only one of the reasons it can answer that. When no row was refused, the loss was the length
+  // exclusion, so the neutral sentence is used instead of a gate sentence that would name a refusal
+  // which never happened.
+  const scanCodeLabel = (report: WorkspaceIntelligenceScanReport) =>
+    report.code === 'no_learnable_input' && (report.promptsRejected ?? 0) === 0
+      ? t('intelligence.rules.code.no_learnable_input_neutral')
+      : label(CODE_KEYS, report.code);
   // The idle-Session line explains an empty pass, so it only speaks when that is the whole story:
-  // nothing read, nothing sent, nothing proposed, no source the pass could not read, and no row it
-  // read only to refuse. A pass whose read rows were all refused has its own line saying why, and
-  // saying the Sessions hold no turn beside it would contradict that.
+  // nothing read, nothing sent, nothing proposed, no source the pass could not read, no row it
+  // read only to refuse, and no Session a bound left for a later pass. A pass whose read rows were
+  // all refused has its own line saying why, and calling the Sessions idle beside it would
+  // contradict that.
   const emptyPass = !!scanReport && scanReport.candidates === 0 && scanReport.promptsSent === 0
     && scanReport.answersSent === 0;
   const quietIdleSessions = idleSessions > 0 && emptyPass && inconsistentSessions === 0
-    && rejectedRows === 0 && scanReport?.code !== 'no_learnable_input';
+    && rejectedRows === 0 && pendingSessions === 0 && scanReport?.code !== 'no_learnable_input';
   const busy = scanning || rescanner || merging || rollingBack || deciding !== null || adding;
   const failure = snapshot.status === 'failed' ? snapshot : undefined;
   const refused = snapshot.status === 'refused' ? snapshot : undefined;
@@ -713,14 +809,17 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
       {outcome?.kind === 'scan' && <dl className="project-intelligence__facts" data-intelligence-part="scanReport"
         data-scan-code={outcome.report.code}>
         <div><dt>{t('intelligence.rules.scanReport')}</dt>
-          <dd><code data-intelligence-part="scanCode">{label(CODE_KEYS, outcome.report.code)}</code></dd></div>
+          <dd><code data-intelligence-part="scanCode">{scanCodeLabel(outcome.report)}</code></dd></div>
         {outcome.report.modelId && <div><dt>{t('intelligence.rules.model')}</dt>
           <dd><code data-intelligence-part="scanModel">{outcome.report.modelId}</code></dd></div>}
         <div><dt>{t('intelligence.rules.sessions')}</dt>
-          <dd data-intelligence-part="scanSessions">{t('intelligence.rules.sessionsValue', {
-            listed: formatNumber(outcome.report.sessionsListed),
-            scanned: formatNumber(outcome.report.sessionsScanned),
-          })}</dd></div>
+          <dd data-intelligence-part="scanSessions" data-sessions-listed={listedSessions}
+            data-sessions-read={readSessions} data-sessions-settled={settledSessions}>
+            {t('intelligence.rules.sessionsValue', {
+              listed: formatNumber(listedSessions),
+              read: formatNumber(readSessions),
+              settled: formatNumber(settledSessions),
+            })}</dd></div>
         <div><dt>{t('intelligence.rules.prompts')}</dt>
           <dd data-intelligence-part="scanPrompts">{t('intelligence.rules.sentValue', {
             sent: formatNumber(outcome.report.promptsSent),
@@ -742,6 +841,27 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
         {outcome.report.storeCode && <div><dt>{t('intelligence.rules.storeCode')}</dt>
           <dd><code data-intelligence-part="scanStoreCode">{outcome.report.storeCode}</code></dd></div>}
       </dl>}
+      {outcome?.kind === 'scan' && pendingSessions > 0 && <p className="project-intelligence__status"
+        role="status" data-intelligence-part="scanPending" data-pending-sessions={pendingSessions}>
+        {/* A Session the pass left pending was not settled by this pass and is left for the next one,
+            which is the only fact the counters state: a bound can defer a Session whose page was
+            already read, so the line says nothing about reading or coverage, and it keeps the counts
+            from reading as an idle workspace. */}
+        {t('intelligence.rules.sessionsDeferred', { count: formatNumber(pendingSessions) })}
+      </p>}
+      {outcome?.kind === 'scan' && excludedRows > 0 && <p className="project-intelligence__status"
+        role="status" data-intelligence-part="scanExcluded" data-excluded-prompts={excludedPrompts}
+        data-excluded-answers={excludedAnswers === null ? 'unreported' : excludedAnswers}>
+        {/* Items excluded whole for their own length never reached the gates or the batch, so they
+            are counted here rather than inside the refusal line. The answer half only speaks when
+            the host reported it. */}
+        {excludedAnswers === null
+          ? t('intelligence.rules.excludedPrompts', { count: formatNumber(excludedPrompts) })
+          : t('intelligence.rules.excluded', {
+            prompts: formatNumber(excludedPrompts),
+            answers: formatNumber(excludedAnswers),
+          })}
+      </p>}
       {outcome?.kind === 'scan' && inconsistentSessions > 0 && <p className="project-intelligence__status"
         role="status" data-intelligence-part="scanSourcesInconsistent"
         data-source-codes={sourceCodes.length ? sourceCodes.join(' ') : 'session_source_inconsistent'}>
@@ -943,12 +1063,16 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
             && <p className="project-intelligence__status" data-intelligence-part="nothingToUndo">
               {t('intelligence.rules.merge.nothingToUndo')}
             </p>}
-          {!mergeSpent(outcome.merge.mergeId) && <div className="project-intelligence__status">
-            {/* Deliberately weaker than `canUndoMerge`: this line belongs to the answer just read,
-                and the listing is refetched the moment that answer arrives, so asking "is a rule in
-                force right now" here would blink the control out while the list reloads. If every
-                rule the merge applied is already out of force the confirmation can therefore count
-                zero and the call answers a no-op or `already_rolled_back`, changing nothing. */}
+          {UNDOABLE_MERGE_CODES.has(outcome.merge.code)
+            && !mergeSpent(outcome.merge.mergeId) && <div className="project-intelligence__status">
+            {/* Only an answer that states an applied batch may offer the undo of that merge, so a
+                refused or failed merge never shows a control whose confirmation could only count
+                zero. Deliberately weaker than `canUndoMerge` otherwise: this line belongs to the
+                answer just read, and the listing is refetched the moment that answer arrives, so
+                asking "is a rule in force right now" here would blink the control out while the
+                list reloads. If every rule the merge applied is already out of force the
+                confirmation can therefore count zero and the call answers a no-op or
+                `already_rolled_back`, changing nothing. */}
             <Button variant="text" size="sm" tone="danger" loading={rollingBack} disabled={busy}
               data-intelligence-part="mergeRollback" data-merge-id={outcome.merge.mergeId}
               aria-label={t('intelligence.rules.merge.rollbackAria', { mergeId: outcome.merge.mergeId })}

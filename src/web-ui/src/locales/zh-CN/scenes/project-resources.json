@@ -147,14 +147,17 @@
       "scanReport": "上次扫描",
       "model": "模型",
       "sessions": "会话",
-      "sessionsValue": "列出 {{listed}} · 读取 {{scanned}}",
+      "sessionsValue": "合格 {{listed}} · 读取 {{read}} · 结算 {{settled}}",
+      "sessionsDeferred": "{{count}} 个会话本轮未结算，留待后续扫描。",
+      "excluded": "因长度超限被整条排除：提问 {{prompts}} 条 · 回答 {{answers}} 条。这些条目没有发送，也没有进入学习。",
+      "excludedPrompts": "因长度超限被整条排除的提问有 {{count}} 条。这些条目没有发送，也没有进入学习。",
       "sourcesInconsistent": "本次扫描列出的会话中有 {{count}} 个无法被一致地读取，因此没有从它们学到任何规则。你已批准或自己编写的规则不受影响，仍然会被注入。",
       "sourcesWithoutTurns": "本次扫描列出的会话中有 {{count}} 个尚未保存任何回合，因此没有可学习的内容。这说明工作区尚无内容，并非读取失败，也不是错误。",
-      "rowsRejected": "本次扫描读取了 {{sessions}} 个会话，准入校验在它们成为规则前拒绝了 {{rejected}} 行。",
-      "admittedUnattested": "有 {{count}} 行通过准入，但没有携带提交记录，因此无法确认它们的来源。",
+      "rowsRejected": "本次扫描读取了 {{sessions}} 个会话；有 {{rejected}} 行在成为候选前被拒绝，按行计数，不区分来源；因超长被排除的条目不计入其中。",
+      "admittedUnattested": "有 {{count}} 行通过准入，但没有携带提交记录，因此无法确认来源；按行计数。",
       "prompts": "已发送提问",
       "answers": "已发送回答",
-      "sentValue": "发送 {{sent}} · 读取 {{examined}}",
+      "sentValue": "发送 {{sent}} · 纳入 {{examined}}",
       "candidates": "候选",
       "dedupCode": "重复检查",
       "releaseCode": "释放批次",
@@ -181,6 +184,7 @@
         "added": "规则已添加，现在已生效。",
         "tooLong": "这条规则太长了，请缩短后重试。",
         "limitReached": "本项目由你编写的规则已达到此版本允许的数量上限。",
+        "duplicate": "本项目已有一条文本完全相同的生效规则，因此没有写入新规则：同一段文本在一个项目中只生效一次。",
         "off": "本项目的工作区智能已关闭，因此无法在此编写规则。请先开启。",
         "otherCode": "宿主返回了 {{code}}。"
       },
@@ -235,7 +239,15 @@
           "rollback_not_allowed": "存储不允许回滚这次合并，未撤回任何内容。",
           "generation_timeout": "检查未能及时返回，未应用任何内容。",
           "provider_failed": "检查失败，未应用任何内容。",
-          "unusable_reply": "检查的返回结果无法使用，未应用任何内容。"
+          "unusable_reply": "检查的返回结果无法使用，未应用任何内容。",
+          "duplicate_rule_text": "未应用任何内容：这批要应用的提议里，有文本与本项目已生效规则完全相同，或同一批里有两条文本完全相同。同一段文本在一个项目中只生效一次，因此这些提议仍然只是提议。",
+          "source_revision_changed": "未应用任何内容：检查进行期间，本项目的候选记录发生了变化（有候选被记录、批准、拒绝、撤回或合并），因此这次检查的判定已经不能描述当前状态。整批合并被拒绝，没有生效，也没有移除任何候选；请重新运行合并。",
+          "control_generation_conflict": "未应用任何内容：本项目的治理模型在合并期间被更改，因此这次合并被拒绝，没有生效。请重新运行合并，让检查针对当前的模型。",
+          "decision_conflict": "未应用任何内容：这次合并要应用或要保留的候选已不在待确认状态（它已被决定或撤回），因此整批合并被拒绝。请重新运行合并。",
+          "unknown_candidate": "未应用任何内容：这次合并命名的候选已不在本项目的存储中，因此整批合并被拒绝。请重新运行合并。",
+          "plan_conflict": "未应用任何内容：这次合并的方案把同一个候选同时列为“要应用”和“要保留”，因此被拒绝。请重新运行合并。",
+          "merge_id_conflict": "未应用任何内容：这个合并标识已经记录了另一批不同的内容，因此这次合并被拒绝，没有生效。请重新运行合并。",
+          "record_too_large": "未应用任何内容：这次合并的方案超出了此版本允许的大小上限。请减少候选数量后重新运行合并。"
         }
       },
       "decision": {
@@ -247,6 +259,7 @@
         "candidateNotFound": "该候选已不存在，本次未写入任何内容。",
         "decisionConflict": "该候选当前状态不接受这项决定，本次未写入任何内容。列表已刷新，请重新确认后再试。",
         "duplicateCandidateConflict": "该候选标识下存储的规则与本次读取到的规则不一致，本次未写入任何内容。",
+        "duplicateRuleText": "未批准：本项目已有一条文本完全相同的生效规则，因此该候选没有生效，本次未写入任何内容。它仍然是待确认的提议，你仍然可以拒绝它。",
         "other": "宿主返回 {{reason}}，未写入其他内容。"
       },
       "refusal": {
@@ -263,6 +276,8 @@
         "no_candidates": "未发现候选",
         "no_input": "没有新的内容可读取",
         "no_learnable_input": "已读取回合，但全部被准入校验拒绝",
+        "no_learnable_input_neutral": "已读取内容，但没有可学习的内容",
+        "deferred": "本次扫描有内容留待之后的扫描：没有发送任何内容，也没有结算任何会话",
         "session_source_inconsistent": "部分会话无法被一致地读取",
         "model_unresolvable": "治理模型当前不可用",
         "scope_busy": "该项目正忙",

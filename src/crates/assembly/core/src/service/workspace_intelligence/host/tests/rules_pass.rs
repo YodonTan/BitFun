@@ -28,7 +28,7 @@ use crate::service::workspace_intelligence::rules_pass::{
     GENERATOR_PROVIDER_CODE, GENERATOR_TIMEOUT_CODE, MAX_PASS_ITEMS, MAX_PASS_ITEM_BYTES,
     MAX_PASS_REQUEST_BYTES, MAX_PASS_TOTAL_BYTES, SCAN_ANSWER_UNPROJECTABLE_CODE,
     SCAN_GENERATED_CODE, SCAN_INVALID_REPLY_CODE, SCAN_MODEL_UNRESOLVABLE_CODE,
-    SCAN_NO_CANDIDATES_CODE, SCAN_NO_INPUT_CODE, SCAN_NO_LEARNABLE_INPUT_CODE,
+    SCAN_DEFERRED_CODE, SCAN_NO_CANDIDATES_CODE, SCAN_NO_INPUT_CODE, SCAN_NO_LEARNABLE_INPUT_CODE,
     SCAN_REQUEST_TOO_LARGE_CODE, SCAN_SESSION_SOURCE_INCONSISTENT_CODE,
     SCAN_SOURCE_UNREADABLE_CODE, SCAN_STORE_REFUSED_CODE,
 };
@@ -52,7 +52,8 @@ use openbitfun_services_core::workspace_intelligence_rules_answers::{
     read_scan_state, record_answer, TrustedAnswerAuthor, TrustedAnswerRecord, MAX_ITEM_SEND_BYTES,
 };
 use openbitfun_services_core::workspace_intelligence_rules_sidecar::{
-    RulesSidecarStore, RULES_SIDECAR_SCHEMA_VERSION,
+    RulesSidecarExpectation, RulesSidecarOutcome, RulesSidecarStore, RulesUnverifiableReason,
+    RULES_SIDECAR_SCHEMA_VERSION,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -1912,8 +1913,8 @@ async fn a_bad_answer_does_not_starve_the_scope() {
         "with no new material at all, the unlearnable answer is the reason worth naming"
     );
     assert_eq!(
-        second.sessions_pending, 3,
-        "the bad Session is pending again and the two settled Sessions have nothing new"
+        second.sessions_pending, 1,
+        "only the bad Session is pending: a Session with nothing left to read is caught up, not deferred"
     );
     assert_eq!(host.settled(SESSION).await, None);
 }
@@ -3356,4 +3357,400 @@ async fn a_fatal_refusal_keeps_the_refusals_an_earlier_session_answered() {
         "and they are still split by reason, in the declared order"
     );
     assert_eq!(generator.calls(), 0, "nothing is generated: the pass stopped");
+}
+
+/// How many of these Sessions hold a settled position.
+async fn settled_sessions(host: &PassHost, session_ids: &[String]) -> usize {
+    let mut settled = 0;
+    for session_id in session_ids {
+        if host.settled(session_id).await.is_some() {
+            settled += 1;
+        }
+    }
+    settled
+}
+
+/// Blocks the window starvation: a scope with more Sessions than one window holds used to spend
+/// every pass on the same first sixteen, so the Sessions behind them were never read at all.
+///
+/// Eighteen Sessions with one learnable turn each: one pass walks one window of them and counts the
+/// two it did not reach as pending, and the pass after it starts where that window stopped, so no
+/// Session is left behind for good.
+#[tokio::test]
+async fn a_scope_wider_than_one_window_reaches_every_session() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let session_ids: Vec<String> = (0..18).map(|index| format!("session-{index:02}")).collect();
+    for session_id in &session_ids {
+        write_session(
+            &host.sessions_root,
+            session_id,
+            WORKSPACE,
+            &session_turns(session_id, 1),
+        )
+        .await;
+    }
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let first = run(&host, &generator).await;
+    assert_eq!(
+        first.sessions_listed, 18,
+        "the listed count is the eligible total, not the number one window holds"
+    );
+    assert_eq!(
+        first.sessions_scanned, MAX_PASS_SESSIONS,
+        "one pass walks one window and reads nothing outside it"
+    );
+    assert_eq!(first.prompts_sent, MAX_PASS_SESSIONS);
+    assert_eq!(
+        first.sessions_pending, 2,
+        "the Sessions this pass did not cover are pending, not absent"
+    );
+    assert_eq!(first.sessions_settled, MAX_PASS_SESSIONS);
+    assert_eq!(
+        settled_sessions(&host, &session_ids).await,
+        MAX_PASS_SESSIONS,
+        "the first pass settles exactly the Sessions it walked"
+    );
+
+    let _second = run(&host, &generator).await;
+    assert_eq!(
+        settled_sessions(&host, &session_ids).await,
+        18,
+        "the next pass starts where the last one stopped, so every Session is reached"
+    );
+
+    // A drained scope wider than one window never claims to have covered the whole listing: the
+    // Sessions outside the window stay pending, and the pass says it deferred rather than idle.
+    let third = run(&host, &generator).await;
+    assert_eq!(third.sessions_read, 0, "there is nothing left to read");
+    assert_eq!(third.sessions_scanned, 0);
+    assert_eq!(third.sessions_pending, 2);
+    assert_eq!(
+        third.code, SCAN_DEFERRED_CODE,
+        "a scope it did not finish walking is deferred, not idle"
+    );
+}
+
+/// Blocks the same starvation on the input side: a whole window of Sessions whose every turn the
+/// gates refuse used to be the entire listing, so the learnable Sessions behind them were never
+/// read.
+#[tokio::test]
+async fn a_window_of_refused_sessions_does_not_hide_the_learnable_ones() {
+    const HEALTHY_A: &str = "session-90";
+    const HEALTHY_B: &str = "session-91";
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let denied: Vec<(usize, Value)> = (0..DIAGNOSTIC_TURNS)
+        .map(|index| (index, provenance_record("bot")))
+        .collect();
+    for index in 0..MAX_PASS_SESSIONS {
+        write_real_shaped_session(
+            &host.sessions_root,
+            &format!("session-{index:02}"),
+            &denied,
+        )
+        .await;
+    }
+    write_session(
+        &host.sessions_root,
+        HEALTHY_A,
+        WORKSPACE,
+        &session_turns(HEALTHY_A, 1),
+    )
+    .await;
+    write_session(
+        &host.sessions_root,
+        HEALTHY_B,
+        WORKSPACE,
+        &session_turns(HEALTHY_B, 1),
+    )
+    .await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let first = run(&host, &generator).await;
+    assert_eq!(first.sessions_listed, MAX_PASS_SESSIONS + 2);
+    assert_eq!(
+        first.sessions_pending, 2,
+        "one window was walked, so the two Sessions behind it are pending"
+    );
+    assert!(
+        first.prompts_rejected >= (MAX_PASS_SESSIONS - 2) * DIAGNOSTIC_TURNS,
+        "the refused turns of the walked window are counted, not treated as absent input: {}",
+        first.prompts_rejected
+    );
+
+    // Whichever window this pass walked, the next one starts where it stopped, so the learnable pair
+    // is reached within one more pass - which is exactly what the fixed window could never do.
+    let _second = run(&host, &generator).await;
+    assert_eq!(
+        host.settled(HEALTHY_A).await,
+        Some(0),
+        "the Session behind the refused window settles"
+    );
+    assert_eq!(host.settled(HEALTHY_B).await, Some(0));
+    assert!(generator.calls() >= 1, "and it is really generated from");
+}
+
+/// Blocks the batch budget hiding the Sessions behind it: the pass stops when its batch is full and
+/// the next pass starts where this one stopped, so the deferred Session is read instead of waiting
+/// behind the ones that already settled.
+#[tokio::test]
+async fn a_full_batch_budget_defers_the_sessions_behind_it_and_the_next_pass_continues() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let session_ids: Vec<String> = (0..3).map(|index| format!("session-{index:02}")).collect();
+    for session_id in &session_ids {
+        write_session(
+            &host.sessions_root,
+            session_id,
+            WORKSPACE,
+            &session_turns(session_id, 20),
+        )
+        .await;
+    }
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let first = run(&host, &generator).await;
+    assert_eq!(first.code, SCAN_NO_CANDIDATES_CODE);
+    assert_eq!(first.prompts_sent, MAX_PASS_ITEMS, "the batch is full");
+    assert_eq!(first.sessions_scanned, 2, "two Sessions fill it");
+    assert_eq!(
+        first.sessions_pending, 1,
+        "the third Session is deferred, not missing"
+    );
+    assert_eq!(
+        host.settled(&session_ids[1]).await,
+        Some(11),
+        "the page that fit settles"
+    );
+    assert_eq!(host.settled(&session_ids[2]).await, None);
+
+    let second = run(&host, &generator).await;
+    assert_eq!(
+        second.sessions_scanned, 2,
+        "the deferred Session and the one with turns left"
+    );
+    assert_eq!(second.prompts_sent, 8 + 20, "the rest of the interval travels");
+    assert_eq!(second.sessions_pending, 0);
+    assert_eq!(settled_sessions(&host, &session_ids).await, 3);
+    assert_eq!(host.settled(&session_ids[2]).await, Some(19));
+
+    let third = run(&host, &generator).await;
+    assert_eq!(
+        third.code, SCAN_NO_INPUT_CODE,
+        "a fully settled scope is idle"
+    );
+    assert_eq!(
+        third.sessions_pending, 0,
+        "three caught-up Sessions are not three pending ones"
+    );
+    assert_eq!(third.sessions_read, 0);
+}
+
+/// Blocks a deferred Session losing what the page it read answered: the counters were folded only
+/// for the Sessions the pass could generate from, so a pending Session reported zero read.
+#[tokio::test]
+async fn a_deferred_session_still_reports_the_page_it_read() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    // Blank after projection: the store accepts the record and the projection refuses it, so this
+    // Session can never settle and stays pending with the page it read.
+    host.record_answer(SESSION, "answer-1", "   ").await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_ANSWER_UNPROJECTABLE_CODE);
+    assert_eq!(report.sessions_pending, 1, "the Session stays pending");
+    assert_eq!(
+        report.sessions_read, 1,
+        "the page it read is counted although nothing was sent"
+    );
+    assert_eq!(report.prompts_examined, 2, "with the items that page admitted");
+    assert_eq!(report.prompts_sent, 0, "nothing travels, so nothing settles");
+    assert_eq!(report.sessions_scanned, 0);
+    assert_eq!(generator.calls(), 0);
+    assert_eq!(host.settled(SESSION).await, None);
+}
+
+/// A Session whose every turn is excluded whole for its own length is *read*: the pass does not call
+/// it absent input, and the exclusion is reported on its own counter instead of as a gate refusal.
+#[tokio::test]
+async fn an_overlong_only_session_is_read_and_excluded_whole() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let over = turn(SESSION, 0, &"x".repeat(MAX_PASS_ITEM_BYTES + 1));
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &[over]).await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_NO_LEARNABLE_INPUT_CODE,
+        "an excluded record is read material this build will not learn from"
+    );
+    assert_eq!(report.sessions_read, 1);
+    assert_eq!(report.prompts_excluded, 1);
+    assert_eq!(
+        report.prompts_rejected, 0,
+        "an exclusion is not one of the admission refusals"
+    );
+    assert_eq!(report.prompts_sent, 0);
+    assert_eq!(report.candidates, 0);
+    assert_eq!(generator.calls(), 0);
+    assert_eq!(
+        host.settled(SESSION).await,
+        None,
+        "nothing is settled from a page that carried no learnable item"
+    );
+}
+
+/// Blocks any branch walking past the window: a quiet scope costs one read per Session it walks, so
+/// the bound holds even when every Session it reads turns out to hold nothing.
+#[tokio::test]
+async fn a_quiet_scope_wider_than_one_window_walks_one_window_and_defers_the_rest() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let session_ids: Vec<String> = (0..20).map(|index| format!("session-{index:03}")).collect();
+    for session_id in &session_ids {
+        write_session(&host.sessions_root, session_id, WORKSPACE, &[]).await;
+    }
+    let generator = FakeGenerator::returning(empty_reply());
+
+    for pass in 0..2 {
+        let report = run(&host, &generator).await;
+        assert_eq!(report.sessions_listed, 20);
+        assert_eq!(
+            report.sessions_without_turns, MAX_PASS_SESSIONS,
+            "pass {pass}: one window of empty Sessions is read and not one more"
+        );
+        assert_eq!(
+            report.sessions_pending,
+            20 - MAX_PASS_SESSIONS,
+            "pass {pass}: the Sessions outside the window are pending, not absent"
+        );
+        assert_eq!(report.sessions_read, 0, "an empty Session has no page");
+        assert_eq!(
+            report.code, SCAN_DEFERRED_CODE,
+            "pass {pass}: a scope the pass did not finish walking is deferred, not idle"
+        );
+        assert_eq!(generator.calls(), 0);
+    }
+}
+
+/// Blocks a pass whose only remaining fact is a deferral answering `no_input`: a Session the cursor
+/// owner recorded as unverifiable is not read at all, so calling that "nothing to read" hides a
+/// scope this build cannot get past.
+#[tokio::test]
+async fn a_pass_that_only_deferred_input_is_not_reported_as_no_input() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
+    // A Session the host recorded as unverifiable is never continued by a pass: rebasing it is the
+    // cursor owner's operation. The pass must name that deferral instead of reporting an empty scope.
+    let generation = host
+        .fixture
+        .control()
+        .read(&host.scope)
+        .await
+        .expect("the control record reads")
+        .expect("the control record exists")
+        .control_generation;
+    let marked = RulesSidecarStore::new(host.sidecar_root(), vec![RULES_SIDECAR_SCHEMA_VERSION])
+        .mark_unverifiable(
+            &host.scope,
+            &RulesSidecarExpectation {
+                file_revision: None,
+                control_generation: generation,
+            },
+            SESSION,
+            RulesUnverifiableReason::RevisionChanged,
+        )
+        .await
+        .expect("the mark applies");
+    assert!(matches!(marked, RulesSidecarOutcome::Applied { .. }));
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_DEFERRED_CODE,
+        "nothing was sent and the Session waits for a rebase: that is a deferral"
+    );
+    assert_eq!(report.sessions_listed, 1);
+    assert_eq!(report.sessions_pending, 1);
+    assert_eq!(
+        report.sessions_read, 0,
+        "an unverifiable Session is not read at all"
+    );
+    assert_eq!(report.prompts_sent, 0);
+    assert_eq!(generator.calls(), 0);
+    assert_eq!(host.settled(SESSION).await, None);
+}
+
+/// Blocks a fault pinning the window forever: a pass that stops on one Session's unreadable source
+/// still counts the Sessions it never reached as pending, and the next pass starts after the one that
+/// stopped it - so the Sessions behind the fault are read instead of waiting on it forever.
+#[tokio::test]
+async fn a_fault_in_the_window_does_not_pin_it_forever() {
+    const HEALTHY: &str = "session-b";
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    // session-a: its catalog claims a turn and the record it claims is gone, which is a source fault
+    // the pass cannot continue past.
+    write_session_with_catalog(
+        &host.sessions_root,
+        SESSION,
+        WORKSPACE,
+        &session_turns(SESSION, 1),
+        CatalogShape::Exact,
+    )
+    .await;
+    let turns_dir = SessionStorageLayout::new(&host.sessions_root).turns_dir(SESSION);
+    std::fs::remove_dir_all(&turns_dir).expect("prune the faulting fixture's turn files");
+    write_session(
+        &host.sessions_root,
+        HEALTHY,
+        WORKSPACE,
+        &session_turns(HEALTHY, 1),
+    )
+    .await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let first = run(&host, &generator).await;
+    assert_eq!(first.code, SCAN_SOURCE_UNREADABLE_CODE);
+    assert_eq!(first.sessions_listed, 2);
+    assert_eq!(
+        first.sessions_pending, 1,
+        "the Session the pass never reached is pending, not absent"
+    );
+    assert_eq!(
+        host.settled(HEALTHY).await,
+        None,
+        "the faulting Session came first, so this pass read nothing behind it"
+    );
+
+    // The next pass starts after the fault, so the Session behind it is read even though the fault is
+    // still there. Its material stays unlearned while a fatal source fault stops the pass - the pass
+    // that stops keeps nothing it collected - but the Sessions behind the fault are no longer starved
+    // of reading, and the reason stays named instead of turning into "nothing here".
+    let second = run(&host, &generator).await;
+    assert_eq!(second.code, SCAN_SOURCE_UNREADABLE_CODE);
+    assert_eq!(
+        second.sessions_read, 1,
+        "the Session behind the fault is read instead of waiting on it forever"
+    );
+    assert_eq!(
+        second.prompts_examined, 1,
+        "the turn behind the fault is examined by the admission gates"
+    );
+    assert_eq!(
+        second.source_codes,
+        vec![SCAN_SOURCE_UNREADABLE_CODE.to_owned()],
+        "the stop still names its reason instead of reading as an empty scope"
+    );
+    assert_eq!(
+        second.sessions_pending, 0,
+        "both Sessions of the window were walked, so nothing is left behind this time"
+    );
+    assert_eq!(
+        host.settled(HEALTHY).await,
+        None,
+        "a pass that stops on a fault keeps none of what it collected"
+    );
+    assert_eq!(generator.calls(), 0, "no batch was generated");
 }

@@ -692,6 +692,15 @@ pub enum CandidatesRefusal {
     HumanRuleTooLong,
     /// The scope already holds [`MAX_HUMAN_RULES`] rules, or [`MAX_HUMAN_RULES_BYTES`] of their text.
     HumanRuleLimitReached,
+    /// The request would make one rule text effective a second time.
+    DuplicateRuleText,
+    /// The document moved between the snapshot a merge classified and that merge's own write.
+    ///
+    /// A merge states verdicts about the effective set and the pending set it classified. If the
+    /// document changed while the model answered - a candidate recorded, approved, rejected,
+    /// withdrawn or merged by somebody else - those verdicts describe a state the document no
+    /// longer holds, so the whole merge is refused, nothing is applied and no candidate is removed.
+    SourceRevisionChanged,
 }
 
 impl CandidatesRefusal {
@@ -711,6 +720,8 @@ impl CandidatesRefusal {
             Self::BlankRule => "blank_rule",
             Self::HumanRuleTooLong => "rule_too_long",
             Self::HumanRuleLimitReached => "human_rule_limit_reached",
+            Self::DuplicateRuleText => "duplicate_rule_text",
+            Self::SourceRevisionChanged => "source_revision_changed",
         }
     }
 }
@@ -1021,16 +1032,19 @@ pub async fn record_pending_candidates(
 /// [`CandidateState::Approved`] with `origin = `[`CandidateOrigin::Human`] and cites no Session
 /// input. Nothing here resolves a model, classifies, merges or injects.
 ///
-/// - the text is stored **verbatim**: it is not trimmed, normalised or deduplicated against the
-///   rules already stored, because a human rule is the text the human wrote;
+/// - the text is stored **verbatim**: it is not trimmed, normalised or rewritten, so a text that
+///   differs from a stored one by a single byte is a different rule;
+/// - a text that is already in force is refused with [`CandidatesRefusal::DuplicateRuleText`]
+///   instead of becoming a second effective copy of one rule, whichever source proposed the copy
+///   already in force. The comparison is the stored text byte for byte, so this is identity of text
+///   and not semantic dedup: two differently worded rules saying the same thing are two rules,
+///   because only a model may call them equivalent and a model never decides what a human wrote;
 /// - only a blank or whitespace-only text is refused, with [`CandidatesRefusal::BlankRule`]; a text
 ///   longer than [`MAX_HUMAN_RULE_BYTES`] is [`CandidatesRefusal::HumanRuleTooLong`]; and a scope
 ///   already holding [`MAX_HUMAN_RULES`] rules or [`MAX_HUMAN_RULES_BYTES`] of their text is
 ///   [`CandidatesRefusal::HumanRuleLimitReached`]. Every refusal writes nothing at all;
 /// - the id is content-addressed over the text, so writing the identical rule again is a replay of
-///   the same candidate rather than a second copy of it. That is identity, not semantic dedup: two
-///   differently worded rules saying the same thing are two rules, because only a model may call
-///   them equivalent and a model never decides what a human wrote;
+///   the same candidate rather than a second copy of it;
 /// - the caps count the rules currently *in force*, so a revoked human rule releases its slot while
 ///   its record stays exactly as it was.
 ///
@@ -1070,6 +1084,15 @@ pub async fn append_human_rule(
         return Ok(CandidatesOutcome::Replayed {
             revision: document.file_revision,
         });
+    }
+    // A human rule is the human's authority over the wording, not over the fact: when a rule of
+    // exactly this text is already in force, the request is refused loudly instead of adding a
+    // second copy of it. The refusal is precise - byte-exact text - so a differently worded rule is
+    // always a new rule.
+    if effective_text_holder(&document.candidates, rule_text, None).is_some() {
+        return Ok(CandidatesOutcome::Rejected(
+            CandidatesRefusal::DuplicateRuleText,
+        ));
     }
     let in_force: Vec<&StoredCandidate> = document
         .candidates
@@ -1134,6 +1157,11 @@ pub async fn read_candidates(
 /// withdraws an approval, so revoking a proposal or a rejection is a conflict. A revoke is terminal
 /// in the same way a rejection is: nothing in this store takes a revoked candidate back. An id this
 /// scope does not hold is [`CandidatesRefusal::CandidateNotFound`].
+///
+/// An approval is refused with [`CandidatesRefusal::DuplicateRuleText`] when another candidate
+/// already holds exactly this rule text in force, because one rule text is effective once per
+/// scope. The candidate keeps its state, so a human may still reject it, and a rejection or a revoke
+/// is never blocked by this check: they only take a rule out.
 pub async fn decide_candidate(
     root: &Path,
     scope: &str,
@@ -1185,6 +1213,21 @@ pub async fn decide_candidate(
     if !allowed {
         return Ok(CandidatesOutcome::Rejected(
             CandidatesRefusal::DecisionConflict,
+        ));
+    }
+    // An approval of a text another candidate already holds in force would make the rule effective
+    // twice, so it is refused and writes nothing. Rejecting and revoking stay available: they only
+    // ever take a rule out, and neither can create a duplicate.
+    if decision == CandidateDecision::Approve
+        && effective_text_holder(
+            &document.candidates,
+            &document.candidates[index].rule_text,
+            Some(candidate_id),
+        )
+        .is_some()
+    {
+        return Ok(CandidatesOutcome::Rejected(
+            CandidatesRefusal::DuplicateRuleText,
         ));
     }
     let decided_at_revision = document
@@ -1361,7 +1404,10 @@ pub async fn read_increments(
 /// # The fold rule
 ///
 /// 1. Only a candidate a human approved is effective. A pending proposal, a rejection and a revoke
-///    are never effective, and none of them ever retires anything.
+///    are never effective, and none of them ever retires anything. Every entry the store writes
+///    keeps one rule text effective at most once (see [`decide_candidate`]); a document written
+///    before that check can still hold two copies of one text, and both are reported exactly as
+///    stored, because a read never repairs what a user's document states.
 /// 2. A dedup verdict never removes an approval. An [`CandidateState::Approved`] candidate stays in
 ///    force whatever a classifier says about it, and only [`decide_candidate`] with
 ///    [`CandidateDecision::Revoke`] takes it out - a verdict is a statement about a rule, not a
@@ -1387,9 +1433,14 @@ pub async fn read_effective_set(
     workspace_id: &str,
 ) -> Result<EffectiveRuleSet, CandidatesError> {
     let path = candidate_path(root, scope)?;
-    let Some(document) = load(&path, scope, workspace_id).await? else {
-        return Ok(EffectiveRuleSet::default());
-    };
+    match load(&path, scope, workspace_id).await? {
+        Some(document) => Ok(effective_set_of(&document)),
+        None => Ok(EffectiveRuleSet::default()),
+    }
+}
+
+/// The effective set one loaded document holds.
+fn effective_set_of(document: &CandidatesDocument) -> EffectiveRuleSet {
     // Rule 3: the highest sequence that names a candidate is its verdict. The log is appended in
     // order, so a plain scan keeps the last one and never re-reads an earlier statement.
     let mut verdicts: BTreeMap<&str, &StoredDedupIncrement> = BTreeMap::new();
@@ -1450,7 +1501,40 @@ pub async fn read_effective_set(
             retired_to: retired_to.to_string(),
         });
     }
-    Ok(set)
+    set
+}
+
+/// One scope's merge input, read as one document snapshot.
+///
+/// The effective set is exactly the one a merge asks its classifier about, and `revision` is the
+/// document revision that same read observed. A merge hands the revision back to
+/// [`record_offline_merge`], so a document that moved while the model answered refuses the whole
+/// merge instead of applying verdicts about a state that no longer exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeInput {
+    /// Rules that are effective right now, in projection order.
+    pub effective: Vec<EffectiveRule>,
+    /// Revision of the document this snapshot read; `0` when no document exists.
+    pub revision: u64,
+}
+
+/// Reads the input one offline merge classifies, together with the revision it was read at.
+///
+/// The two halves come from one load, so the effective set and the revision always describe the
+/// same document state. A scope with no document answers an empty set at revision `0`.
+pub async fn read_merge_input(
+    root: &Path,
+    scope: &str,
+    workspace_id: &str,
+) -> Result<MergeInput, CandidatesError> {
+    let path = candidate_path(root, scope)?;
+    Ok(match load(&path, scope, workspace_id).await? {
+        Some(document) => MergeInput {
+            effective: effective_set_of(&document).effective,
+            revision: document.file_revision,
+        },
+        None => MergeInput::default(),
+    })
 }
 
 /// Appends one offline merge and approves the candidates it applies.
@@ -1462,9 +1546,17 @@ pub async fn read_effective_set(
 ///   scope does not hold is [`CandidatesRefusal::UnknownCandidate`]; an id a human or an earlier
 ///   merge already decided is [`CandidatesRefusal::DecisionConflict`]; an id both applied and
 ///   proposed by one plan is [`CandidatesRefusal::PlanConflict`]. Every refusal writes nothing;
+/// - a plan may not make one rule text effective twice: an applied candidate whose text another
+///   candidate already holds in force, or whose text another candidate of the same plan also
+///   applies, is [`CandidatesRefusal::DuplicateRuleText`] for the whole plan, so no merge record is
+///   written and every candidate the plan names keeps the state it had;
 /// - the record states the model id, the source revision and the control generation the caller
 ///   passed, so an audit reader can tell which classification produced which rule without this
 ///   store resolving or comparing any of them;
+/// - the caller states the document revision it classified ([`read_merge_input`]). A document that
+///   moved since - a candidate recorded, decided or merged by somebody else - refuses the whole
+///   merge with [`CandidatesRefusal::SourceRevisionChanged`], so no verdict about a state that no
+///   longer exists is applied and no candidate is removed by the refusal;
 /// - the call is idempotent by `merge_id`: the same id with the same plan answers
 ///   [`CandidatesOutcome::Replayed`] and writes nothing, while the same id with a different plan is
 ///   refused with [`CandidatesRefusal::MergeIdConflict`];
@@ -1482,6 +1574,7 @@ pub async fn record_offline_merge(
     model_id: &str,
     source_revision: &str,
     plan: &OfflineMergePlan,
+    expected_revision: u64,
 ) -> Result<CandidatesOutcome, CandidatesError> {
     let path = candidate_path(root, scope)?;
     if let Some(refusal) = merge_plan_refusal(plan, model_id, source_revision) {
@@ -1520,7 +1613,19 @@ pub async fn record_offline_merge(
             false => CandidatesOutcome::Rejected(CandidatesRefusal::MergeIdConflict),
         });
     }
+    // The document the plan describes is the one this caller classified. If it moved - a candidate
+    // recorded, decided or merged by somebody else - every verdict in the plan is about a state the
+    // document no longer holds, so the whole merge is refused. The refusal writes nothing and
+    // removes nothing: each candidate keeps exactly the state the concurrent writer left.
+    if document.file_revision != expected_revision {
+        return Ok(CandidatesOutcome::Rejected(
+            CandidatesRefusal::SourceRevisionChanged,
+        ));
+    }
     if let Some(refusal) = merge_state_refusal(&document, plan) {
+        return Ok(CandidatesOutcome::Rejected(refusal));
+    }
+    if let Some(refusal) = merge_text_refusal(&document, plan) {
         return Ok(CandidatesOutcome::Rejected(refusal));
     }
     let decided_at_revision = document
@@ -1792,6 +1897,57 @@ fn merge_state_refusal(
         if plan.applied.contains(&proposal.candidate_id) {
             return Some(CandidatesRefusal::PlanConflict);
         }
+    }
+    None
+}
+
+/// The effective candidate that already holds `rule_text`, if one does.
+///
+/// One rule text is effective at most once per scope, whatever provenance proposed it: a
+/// `candidate_id` covers the provenance as well as the text, so one rule a prompt and an answer both
+/// propose is two ids and would otherwise become two effective copies of one rule.
+///
+/// The comparison is byte-exact. A text that differs in case, spacing or length is a different rule
+/// and is approved like any other, so this never swallows a legitimate approval; and a document
+/// written before this check may already hold duplicates, which are read exactly as stored rather
+/// than repaired. `exempt` names the candidate being decided, because a candidate never conflicts
+/// with itself.
+fn effective_text_holder<'a>(
+    candidates: &'a [StoredCandidate],
+    rule_text: &str,
+    exempt: Option<&str>,
+) -> Option<&'a StoredCandidate> {
+    candidates.iter().find(|stored| {
+        Some(stored.candidate_id.as_str()) != exempt
+            && stored.state == CandidateState::Approved
+            && stored.rule_text == rule_text
+    })
+}
+
+/// Whether one merge plan would make one rule text effective more than once.
+///
+/// [`merge_state_refusal`] has already established that every applied candidate of the plan exists
+/// and is pending, so this only compares text: against the scope's effective set, and among the
+/// plan's own candidates, because one batch applying two copies of one text is the same defect as
+/// two batches doing it.
+fn merge_text_refusal(
+    document: &CandidatesDocument,
+    plan: &OfflineMergePlan,
+) -> Option<CandidatesRefusal> {
+    let mut in_plan: Vec<&str> = Vec::new();
+    for candidate_id in &plan.applied {
+        let candidate = document
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.candidate_id == candidate_id)
+            .expect("the plan was verified against this document");
+        let already_effective =
+            effective_text_holder(&document.candidates, &candidate.rule_text, Some(candidate_id))
+                .is_some();
+        if already_effective || in_plan.contains(&candidate.rule_text.as_str()) {
+            return Some(CandidatesRefusal::DuplicateRuleText);
+        }
+        in_plan.push(candidate.rule_text.as_str());
     }
     None
 }
@@ -3327,6 +3483,10 @@ mod tests {
             MODEL,
             "source-revision-1",
             plan,
+            read_merge_input(root, SCOPE, WORKSPACE)
+                .await
+                .expect("the merge input reads")
+                .revision,
         )
         .await
         .expect("record offline merge")
@@ -3408,6 +3568,62 @@ mod tests {
         assert_eq!(entry.rolled_back_by, None, "the merge is in force");
     }
 
+    /// Blocks the regression where a merge states verdicts about a document that moved while the
+    /// model answered: the write is refused, nothing is applied, no merge is recorded and no
+    /// candidate is removed.
+    #[tokio::test]
+    async fn a_merge_refuses_a_document_that_moved_after_the_snapshot_it_classified() {
+        let root = temp_root();
+        let unique = candidate("run the focused test first");
+        let arrived = candidate("prefer unit tests");
+        applied(record(root.path(), &[unique.clone()]).await);
+        let classified_at = read_merge_input(root.path(), SCOPE, WORKSPACE)
+            .await
+            .expect("the merge input reads")
+            .revision;
+
+        // A concurrent generation records one more proposal after the snapshot was read.
+        applied(record(root.path(), &[arrived.clone()]).await);
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+
+        let outcome = record_offline_merge(
+            root.path(),
+            SCOPE,
+            WORKSPACE,
+            GENERATION,
+            MODEL,
+            "source-revision-1",
+            &plan("merge-moved", &[unique.candidate_id.as_str()], &[]),
+            classified_at,
+        )
+        .await
+        .expect("the store answers");
+
+        assert_eq!(
+            outcome,
+            CandidatesOutcome::Rejected(CandidatesRefusal::SourceRevisionChanged)
+        );
+        assert_eq!(
+            bytes(&path).await,
+            before,
+            "a refused merge writes nothing at all"
+        );
+        assert_eq!(
+            state_of(root.path(), &unique.candidate_id).await,
+            (CandidateState::Pending, None),
+            "the candidate it would have applied stays pending"
+        );
+        assert_eq!(
+            state_of(root.path(), &arrived.candidate_id).await,
+            (CandidateState::Pending, None),
+            "the candidate that arrived meanwhile is not removed"
+        );
+        assert!(
+            merges(root.path()).await.is_empty(),
+            "no audit record is written for a refused merge"
+        );
+    }
     /// Blocks the regression where a retried merge is recorded twice, and the one where a changed
     /// plan under one id silently rewrites the audit of the first.
     #[tokio::test]
@@ -3680,6 +3896,7 @@ mod tests {
                 MODEL,
                 "source-revision-1",
                 &plan("merge-2", &[], &[(unique.candidate_id.as_str(), "unique")]),
+                0,
             )
             .await
             .err()
@@ -4276,5 +4493,243 @@ mod tests {
         let rewritten = document(root.path(), SCOPE).await;
         assert_eq!(rewritten["candidates"][0]["origin"], json!("human"));
         assert_eq!(rewritten["candidates"][0]["state"], json!("revoked"));
+    }
+
+    // -- one rule text is effective once ------------------------------------------------
+    //
+    // A candidate id covers the provenance as well as the text, so one rule proposed by two
+    // sources is two ids. Without a text check both approvals become effective and the projection
+    // carries one rule twice. Every path into the effective set is blocked here, byte-exact: a text
+    // that differs by one byte is a different rule, so a legitimate approval is never swallowed.
+
+    /// The reported regression: one rule text proposed from two different sources. Recording both
+    /// stays legal - a proposal is not effective - but approving the second copy is refused and
+    /// writes nothing, so the rule can only ever be in force once.
+    #[tokio::test]
+    async fn an_approval_of_a_text_that_is_already_effective_is_refused() {
+        let root = temp_root();
+        let text = "run the focused test first";
+        let first = PendingCandidate::content_addressed(text, vec![prompt_identity(0)], Vec::new());
+        let second =
+            PendingCandidate::content_addressed(text, vec![answer_identity("answer-1")], Vec::new());
+        assert_ne!(
+            first.candidate_id, second.candidate_id,
+            "the provenance is part of the id, which is why a text check is needed"
+        );
+        applied(record(root.path(), &[first.clone(), second.clone()]).await);
+        applied(decide(root.path(), &first.candidate_id, CandidateDecision::Approve).await);
+
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        assert_eq!(
+            refusal(decide(root.path(), &second.candidate_id, CandidateDecision::Approve).await)
+                .code(),
+            "duplicate_rule_text"
+        );
+        assert_eq!(bytes(&path).await, before, "a refused approval writes nothing");
+        assert_eq!(
+            candidate_of(root.path(), &second.candidate_id).await.state,
+            CandidateState::Pending,
+            "the refused copy stays a proposal a human may still reject"
+        );
+        assert_eq!(
+            effective(root.path()).await,
+            vec![(first.candidate_id, text.to_string())],
+            "the rule is in force exactly once"
+        );
+    }
+
+    /// The same block on the human path: the model rule is already effective, so the human wording
+    /// of it is refused loudly with a stable code instead of quietly adding a second copy.
+    #[tokio::test]
+    async fn a_human_rule_that_duplicates_an_effective_rule_is_refused() {
+        let root = temp_root();
+        let text = "run the focused test first";
+        let proposal = candidate(text);
+        applied(record(root.path(), &[proposal.clone()]).await);
+        applied(decide(root.path(), &proposal.candidate_id, CandidateDecision::Approve).await);
+
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        assert_eq!(
+            refusal(add_human(root.path(), text).await).code(),
+            "duplicate_rule_text"
+        );
+        assert_eq!(bytes(&path).await, before, "a refused human rule writes nothing");
+        assert_eq!(
+            stored(root.path()).await.candidates.len(),
+            1,
+            "no second copy of the rule is stored"
+        );
+        assert_eq!(
+            effective(root.path()).await,
+            vec![(proposal.candidate_id, text.to_string())]
+        );
+    }
+
+    /// And in the other direction, where the human rule came first: a human rule leads the
+    /// effective set, so a model proposal of the same text cannot be approved on top of it.
+    #[tokio::test]
+    async fn a_model_rule_that_duplicates_a_human_rule_cannot_be_approved() {
+        let root = temp_root();
+        let text = "prefer the smallest change";
+        applied(add_human(root.path(), text).await);
+        let human_id = stored(root.path()).await.candidates[0].candidate_id.clone();
+        let proposal = candidate(text);
+        applied(record(root.path(), &[proposal.clone()]).await);
+
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        assert_eq!(
+            refusal(decide(root.path(), &proposal.candidate_id, CandidateDecision::Approve).await)
+                .code(),
+            "duplicate_rule_text"
+        );
+        assert_eq!(bytes(&path).await, before);
+        assert_eq!(
+            effective(root.path()).await,
+            vec![(human_id, text.to_string())]
+        );
+    }
+
+    /// The merge path blocks the same way, and blocks whole: a plan that would apply a second copy
+    /// of an effective text writes neither an approval nor an audit record, so no merge record can
+    /// claim a state the document does not hold.
+    #[tokio::test]
+    async fn a_merge_that_would_apply_an_already_effective_text_is_refused() {
+        let root = temp_root();
+        let text = "run the focused test first";
+        let first = PendingCandidate::content_addressed(text, vec![prompt_identity(0)], Vec::new());
+        let second =
+            PendingCandidate::content_addressed(text, vec![answer_identity("answer-1")], Vec::new());
+        applied(record(root.path(), &[first.clone(), second.clone()]).await);
+        applied(decide(root.path(), &first.candidate_id, CandidateDecision::Approve).await);
+
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        assert_eq!(
+            refusal(
+                record_merge(
+                    root.path(),
+                    &plan("merge-1", &[second.candidate_id.as_str()], &[])
+                )
+                .await
+            )
+            .code(),
+            "duplicate_rule_text"
+        );
+        assert_eq!(bytes(&path).await, before, "a refused merge writes nothing");
+        assert!(
+            merges(root.path()).await.is_empty(),
+            "the refused plan leaves no audit record claiming it applied the candidate"
+        );
+        assert_eq!(
+            candidate_of(root.path(), &second.candidate_id).await.state,
+            CandidateState::Pending
+        );
+    }
+
+    /// Two copies inside one plan are the same defect as two copies across plans: the batch is
+    /// refused whole, because applying both would make one merge record create two copies of one
+    /// rule.
+    #[tokio::test]
+    async fn a_merge_that_applies_two_copies_of_one_text_is_refused() {
+        let root = temp_root();
+        let text = "run the focused test first";
+        let first = PendingCandidate::content_addressed(text, vec![prompt_identity(0)], Vec::new());
+        let second =
+            PendingCandidate::content_addressed(text, vec![answer_identity("answer-1")], Vec::new());
+        applied(record(root.path(), &[first.clone(), second.clone()]).await);
+
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        assert_eq!(
+            refusal(
+                record_merge(
+                    root.path(),
+                    &plan(
+                        "merge-1",
+                        &[first.candidate_id.as_str(), second.candidate_id.as_str()],
+                        &[]
+                    )
+                )
+                .await
+            )
+            .code(),
+            "duplicate_rule_text"
+        );
+        assert_eq!(bytes(&path).await, before);
+        assert!(merges(root.path()).await.is_empty());
+        assert!(
+            effective(root.path()).await.is_empty(),
+            "neither copy became effective"
+        );
+    }
+
+    /// The block is byte-exact, so a rule that only reads similarly is a different rule: case,
+    /// inner spacing and trailing spacing are all separate, legitimate approvals and none of them
+    /// is swallowed.
+    #[tokio::test]
+    async fn a_text_that_differs_by_one_byte_is_a_different_rule() {
+        let root = temp_root();
+        let variants = [
+            "prefer the smallest change",
+            "prefer the smallest  change",
+            "Prefer the smallest change",
+            "prefer the smallest change ",
+        ];
+        for (index, text) in variants.iter().enumerate() {
+            let proposal =
+                PendingCandidate::content_addressed(*text, vec![prompt_identity(index)], Vec::new());
+            applied(record(root.path(), &[proposal.clone()]).await);
+            applied(decide(root.path(), &proposal.candidate_id, CandidateDecision::Approve).await);
+        }
+        assert_eq!(
+            effective(root.path()).await.len(),
+            variants.len(),
+            "every byte-distinct text is approved, so no legitimate approval is swallowed"
+        );
+    }
+
+    /// A document written before this check can already hold two effective copies of one text. It
+    /// is read exactly as it was stored - both copies, no refusal, no rewrite - because
+    /// compatibility means never reinterpreting stored data, not repairing it behind the user.
+    #[tokio::test]
+    async fn a_document_that_already_holds_duplicate_rule_text_still_reads() {
+        let root = temp_root();
+        let text = "run the focused test first";
+        let first = PendingCandidate::content_addressed(text, vec![prompt_identity(0)], Vec::new());
+        let second =
+            PendingCandidate::content_addressed(text, vec![answer_identity("answer-1")], Vec::new());
+        applied(record(root.path(), &[first, second]).await);
+
+        // Write the shape an earlier build produced: two approvals of the same text.
+        let mut legacy: CandidatesDocument = serde_json::from_value(document(root.path(), SCOPE).await)
+            .expect("the written document decodes");
+        let revision = legacy.file_revision;
+        for stored in legacy.candidates.iter_mut() {
+            stored.state = CandidateState::Approved;
+            stored.decided_at_revision = Some(revision);
+        }
+        legacy.checkpoint_digest = checkpoint(&legacy).expect("checkpoint the legacy document");
+        write_document(
+            root.path(),
+            SCOPE,
+            &serde_json::to_value(&legacy).expect("encode the legacy document"),
+        )
+        .await;
+
+        let path = scoped_path(root.path(), SCOPE);
+        let before = bytes(&path).await;
+        assert_eq!(
+            effective(root.path()).await.len(),
+            2,
+            "stored duplicates are still reported, not hidden by the new check"
+        );
+        assert_eq!(
+            bytes(&path).await,
+            before,
+            "reading never repairs a stored document"
+        );
     }
 }

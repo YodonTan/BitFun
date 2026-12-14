@@ -43,7 +43,7 @@ const scan = (overrides: Partial<WorkspaceIntelligenceScanReport> = {}): Workspa
   code: 'generated', modelId: 'gpt-5', sessionsListed: 3, sessionsScanned: 2, promptsExamined: 5,
   answersExamined: 1, promptsSent: 4, answersSent: 1, promptsExcluded: 0, candidates: 2,
   sessionsSettled: 1, sessionsPending: 1, released: 0, releaseCode: null, dedupCode: 'dedup_failed',
-  storeCode: null, sessionsRead: 0, promptsRejected: 0, admittedUnattested: 0, rejectionCounts: [],
+  storeCode: null, sessionsRead: 2, promptsRejected: 0, admittedUnattested: 0, rejectionCounts: [],
   ...overrides,
 });
 const rescan = (overrides: Partial<WorkspaceIntelligenceRescanReport> = {}): WorkspaceIntelligenceRescanReport => ({
@@ -181,7 +181,12 @@ it('runs one scan and reports the codes and counts the pass answered', async () 
   expect(part('scanReport')?.getAttribute('data-scan-code')).toBe('generated');
   expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.generated');
   expect(part('scanModel')?.textContent).toBe('gpt-5');
-  expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(3|2)');
+  // Three Session counters, three numbers: what the scope attributed here, what really produced a
+  // page, and what advanced. They are never folded into one "read" figure.
+  expect(part('scanSessions')?.getAttribute('data-sessions-listed')).toBe('3');
+  expect(part('scanSessions')?.getAttribute('data-sessions-read')).toBe('2');
+  expect(part('scanSessions')?.getAttribute('data-sessions-settled')).toBe('2');
+  expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(3|2|2)');
   expect(part('scanPrompts')?.textContent).toBe('intelligence.rules.sentValue(4|5)');
   expect(part('scanAnswers')?.textContent).toBe('intelligence.rules.sentValue(1|1)');
   expect(part('scanCandidates')?.textContent).toBe('2');
@@ -221,6 +226,7 @@ it('explains a pass whose read turns the admission gate refused', async () => {
   await click(part('scan'));
   // The overall code is the sentence this build spells, never the raw code.
   expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.no_learnable_input');
+  expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(2|1|1)');
   const note = part('scanRejected');
   expect(note?.getAttribute('role')).toBe('status');
   expect(note?.textContent).toContain('intelligence.rules.rowsRejected(1|3)');
@@ -331,11 +337,13 @@ it('says the listed sessions store no turn yet instead of calling that a read fa
 it('keeps a plain no-input pass without rejections as it was', async () => {
   mocks.scanRules.mockResolvedValue(scan({ code: 'no_input', candidates: 0, promptsSent: 0,
     answersSent: 0, promptsExamined: 0, answersExamined: 0, sessionsScanned: 0, sessionsRead: 0,
-    promptsRejected: 0, rejectionCounts: [] }));
+    sessionsPending: 0, promptsRejected: 0, rejectionCounts: [] }));
   await render();
   await click(part('scan'));
   expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.no_input');
   expect(part('scanRejected')).toBeNull();
+  expect(part('scanPending')).toBeNull();
+  expect(part('scanExcluded')).toBeNull();
   expect(part('scanUnattested')).toBeNull();
   expect(part('scanWithoutTurns')).toBeNull();
   expect(part('rulesFailure')).toBeNull();
@@ -361,8 +369,239 @@ it('renders a report from a host that sends none of the new fields as it always 
   expect(part('scanUnattested')).toBeNull();
   expect(part('scanReport')?.getAttribute('data-scan-code')).toBe('generated');
   expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.generated');
-  expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(3|2)');
+  // A host that predates the distinction sends no `sessionsRead`, so the settled count stands in
+  // for it instead of an invented zero.
+  expect(part('scanSessions')?.getAttribute('data-sessions-read')).toBe('2');
+  expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(3|2|2)');
   expect(part('scanCandidates')?.textContent).toBe('2');
+});
+
+// The pass's Session counters are three facts and are never folded into one. `listed` is what the
+// scope attributed to this workspace, `read` is what really produced a page, and `settled` is what
+// advanced; only `read` may fall back, and only when a host that predates it sends no value.
+it('reports eligible, read and settled sessions as three counts and falls back only when unread',
+  async () => {
+    mocks.scanRules.mockResolvedValue(scan({ sessionsListed: 3, sessionsRead: 2, sessionsScanned: 1 }));
+    await render();
+    await click(part('scan'));
+    const value = part('scanSessions');
+    expect(value?.getAttribute('data-sessions-listed')).toBe('3');
+    expect(value?.getAttribute('data-sessions-read')).toBe('2');
+    expect(value?.getAttribute('data-sessions-settled')).toBe('1');
+    expect(value?.textContent).toBe('intelligence.rules.sessionsValue(3|2|1)');
+
+    // An older host sends no `sessionsRead` at all: the settled count stands in for it, so the row
+    // keeps rendering exactly as it always did instead of claiming a zero read.
+    await act(async () => { root.render(<span />); });
+    mocks.scanRules.mockResolvedValue(scan({ sessionsListed: 3, sessionsRead: undefined,
+      sessionsScanned: 2 }));
+    await render();
+    await click(part('scan'));
+    expect(part('scanSessions')?.getAttribute('data-sessions-read')).toBe('2');
+    expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(3|2|2)');
+
+    // A pass that read material and settled nothing says both numbers rather than one.
+    await act(async () => { root.render(<span />); });
+    mocks.scanRules.mockResolvedValue(scan({ code: 'no_learnable_input', candidates: 0, promptsSent: 0,
+      answersSent: 0, promptsExamined: 0, answersExamined: 0, promptsRejected: 0, sessionsListed: 2,
+      sessionsRead: 2, sessionsScanned: 0, sessionsPending: 0 }));
+    await render();
+    await click(part('scan'));
+    expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(2|2|0)');
+  });
+
+// A Session a bound deferred was not settled by this pass, which is a different state from "read and
+// refused" and from idle: it gets its own line and the idle sentence stays back. The line deliberately
+// says nothing about reading or coverage - a bound can defer a Session after its page was read.
+it('says the sessions a bound deferred instead of calling them idle', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_input', candidates: 0, promptsSent: 0,
+    answersSent: 0, promptsExamined: 0, answersExamined: 0, sessionsListed: 4, sessionsRead: 0,
+    sessionsScanned: 0, sessionsPending: 3, sessionsWithoutTurns: 0, sessionsInconsistent: 0,
+    dedupCode: null }));
+  await render();
+  await click(part('scan'));
+  const note = part('scanPending');
+  expect(note?.getAttribute('role')).toBe('status');
+  expect(note?.getAttribute('data-pending-sessions')).toBe('3');
+  expect(note?.textContent).toBe('intelligence.rules.sessionsDeferred(3)');
+  expect(part('rulesFailure')).toBeNull();
+
+  // A deferral is not idleness: the idle sentence explains why a pass covered nothing, and this pass
+  // never got to the deferred Sessions, so that sentence would contradict it.
+  await act(async () => { root.render(<span />); });
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_input', candidates: 0, promptsSent: 0,
+    answersSent: 0, promptsExamined: 0, answersExamined: 0, sessionsRead: 0, sessionsScanned: 0,
+    sessionsPending: 1, sessionsWithoutTurns: 2, dedupCode: null }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanPending')).not.toBeNull();
+  expect(part('scanWithoutTurns')).toBeNull();
+
+  // A bound can defer a Session after its page was read, so a pass with both a read count and a
+  // pending count still says only that it did not cover or settle those Sessions: the counts are the
+  // pass's own, and the sentence makes no claim about how much of them was read.
+  await act(async () => { root.render(<span />); });
+  mocks.scanRules.mockResolvedValue(scan({ code: 'batch_deferred', candidates: 0, promptsSent: 0,
+    answersSent: 0, promptsExamined: 0, answersExamined: 0, sessionsListed: 3, sessionsRead: 3,
+    sessionsScanned: 0, sessionsPending: 3 }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(3|3|0)');
+  expect(part('scanPending')?.getAttribute('data-pending-sessions')).toBe('3');
+  expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.deferred');
+
+  // A pass that deferred nothing says nothing about deferral.
+  await act(async () => { root.render(<span />); });
+  mocks.scanRules.mockResolvedValue(scan({ sessionsPending: 0 }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanPending')).toBeNull();
+});
+
+it('reads a pass a bound deferred as a deferral instead of its raw code', async () => {
+  // The two codes this build spells, plus the name a host may give the same answer: all three read
+  // as a deferred pass rather than as raw text, and none of them claims anything was read.
+  for (const code of ['budget_deferred', 'batch_deferred', 'scan_deferred']) {
+    await act(async () => { root.render(<span />); });
+    mocks.scanRules.mockResolvedValue(scan({ code, candidates: 0, promptsSent: 0, answersSent: 0,
+      promptsExamined: 0, answersExamined: 0, sessionsListed: 3, sessionsRead: 0, sessionsScanned: 0,
+      sessionsPending: 3 }));
+    await render();
+    await click(part('scan'));
+    expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.deferred');
+    expect(part('scanPending')?.getAttribute('data-pending-sessions')).toBe('3');
+  }
+});
+
+// An item excluded whole for its own length never reached the gates, so a pass whose only loss was
+// length must not be painted as a gate that refused rows it never saw.
+it('keeps an overlong-only pass neutral instead of naming a gate that refused nothing', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_learnable_input', candidates: 0, promptsSent: 0,
+    answersSent: 0, promptsExamined: 0, answersExamined: 0, sessionsListed: 2, sessionsRead: 2,
+    sessionsScanned: 0, sessionsPending: 0, promptsRejected: 0, rejectionCounts: [],
+    promptsExcluded: 3, dedupCode: null }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.no_learnable_input_neutral');
+  const excluded = part('scanExcluded');
+  expect(excluded?.getAttribute('role')).toBe('status');
+  expect(excluded?.getAttribute('data-excluded-prompts')).toBe('3');
+  // A host that sends no answer-side count is not reported as having excluded zero answers.
+  expect(excluded?.getAttribute('data-excluded-answers')).toBe('unreported');
+  expect(excluded?.textContent).toBe('intelligence.rules.excludedPrompts(3)');
+  expect(part('scanRejected')).toBeNull();
+  expect(part('scanWithoutTurns')).toBeNull();
+  expect(part('rulesFailure')).toBeNull();
+
+  // A pass that really refused rows keeps the gate sentence: there the refusal happened.
+  await act(async () => { root.render(<span />); });
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_learnable_input', promptsExcluded: 1,
+    promptsRejected: 1, rejectionCounts: [{ code: 'denied_submission_kind', count: 1 }] }));
+  await render();
+  await click(part('scan'));
+  expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.no_learnable_input');
+  expect(part('scanExcluded')?.getAttribute('data-excluded-prompts')).toBe('1');
+});
+
+it('names the answer items a host excluded for their length beside the prompt ones', async () => {
+  const report = scan({ code: 'no_learnable_input', candidates: 0, promptsSent: 0, answersSent: 0,
+    promptsExamined: 0, answersExamined: 0, promptsRejected: 0, promptsExcluded: 2, dedupCode: null });
+  // The answer-side counter is on the host's wire; this build's own report type predates it, so the
+  // fixture writes it the way a newer host would send it.
+  mocks.scanRules.mockResolvedValue({ ...report, answersExcluded: 1 });
+  await render();
+  await click(part('scan'));
+  const excluded = part('scanExcluded');
+  expect(excluded?.getAttribute('data-excluded-prompts')).toBe('2');
+  expect(excluded?.getAttribute('data-excluded-answers')).toBe('1');
+  expect(excluded?.textContent).toBe('intelligence.rules.excluded(2|1)');
+});
+
+// The counts a user reads have to mean what the host counts, and the neutral lines have to stay
+// neutral: no sentence may attribute a row to a source the pass never named.
+it('keeps the report wording about counts and neutral about sources', () => {
+  const rules = englishRules() as { sessionsValue: string; sessionsDeferred: string;
+    sentValue: string; rowsRejected: string; admittedUnattested: string;
+    excludedPrompts: string; excluded: string; code: Record<string, string> };
+  // Three Session counters, three placeholders.
+  expect(rules.sessionsValue).toContain('{{listed}}');
+  expect(rules.sessionsValue).toContain('{{read}}');
+  expect(rules.sessionsValue).toContain('{{settled}}');
+  // A deferred Session is stated as one fact this pass really holds - it did not settle it and left it
+  // for a later scan - so the sentence says neither "not read" nor "not covered": a bound can defer a
+  // Session whose page was already read, and "neither covered nor settled" would still deny that read.
+  expect(rules.sessionsDeferred).toContain('{{count}}');
+  expect(rules.sessionsDeferred).toMatch(/not settled/i);
+  expect(rules.sessionsDeferred).toMatch(/left for the (next|later) (scan|pass)/i);
+  expect(rules.sessionsDeferred).not.toMatch(/not read|never read|covered/i);
+  expect(rules.sessionsDeferred).not.toMatch(/\bidle\b|empty workspace/i);
+  // `examined` is the amount the gates admitted, not a second "read" of the same rows.
+  expect(rules.sentValue).toContain('{{sent}}');
+  expect(rules.sentValue).toContain('{{examined}}');
+  expect(rules.sentValue).toMatch(/admitted/i);
+  expect(rules.sentValue).not.toMatch(/\bread\b/i);
+  // The refused and unattested counts are per row, and neither names a source.
+  for (const text of [rules.rowsRejected, rules.admittedUnattested]) {
+    expect(text).toMatch(/per row/i);
+    expect(text).not.toMatch(/\bprompts?\b|\banswers?\b/i);
+  }
+  expect(rules.rowsRejected).toContain('{{sessions}}');
+  expect(rules.rowsRejected).toContain('{{rejected}}');
+  // A length exclusion is its own count and is not folded into the refusal count.
+  expect(rules.rowsRejected).toMatch(/excluded for their length/i);
+  expect(rules.excludedPrompts).toContain('{{count}}');
+  expect(rules.excludedPrompts).toMatch(/not sent|did not enter/i);
+  expect(rules.excluded).toContain('{{prompts}}');
+  expect(rules.excluded).toContain('{{answers}}');
+  // The neutral reading of `no_learnable_input` names no gate, while the gate reading does.
+  expect(rules.code.no_learnable_input_neutral).not.toMatch(/gate|refus/i);
+  expect(rules.code.no_learnable_input).toMatch(/gate|refus/i);
+});
+
+// One rule text is effective once per project, so the three paths that could write a second copy say
+// that fact in their own words and each keeps the state the refusal left behind.
+it('spells the duplicate rule text refusal on the three paths that can meet it', () => {
+  const rules = englishRules() as { human: Record<string, string>;
+    decision: Record<string, string>; merge: { code: Record<string, string> } };
+  const texts = [rules.human.duplicate, rules.decision.duplicateRuleText,
+    rules.merge.code.duplicate_rule_text];
+  expect(new Set(texts).size).toBe(3);
+  for (const text of texts) {
+    // Every one names the reason - the same text is already in force - rather than a fault.
+    expect(text).toMatch(/already in force|in force with exactly this text/i);
+    expect(text).not.toMatch(/\bwithdrawn?\b|\bremoved?\b|\bdeleted?\b/i);
+  }
+  // A human write wrote no second rule.
+  expect(rules.human.duplicate).toMatch(/no new rule was written/i);
+  // An approval that was refused leaves the proposal a proposal, which a human may still reject.
+  expect(rules.decision.duplicateRuleText).toMatch(/still a pending proposal/i);
+  expect(rules.decision.duplicateRuleText).toMatch(/still reject/i);
+  // A refused merge applied nothing.
+  expect(rules.merge.code.duplicate_rule_text).toMatch(/nothing was applied/i);
+  expect(rules.merge.code.duplicate_rule_text).toMatch(/still proposals/i);
+});
+
+// The review refusals say which state the merge was refused against, in their own words, and every
+// one of them states that no rule changed.
+it('spells the merge review refusals and says none of them changed a rule', () => {
+  const rules = englishRules() as { merge: { code: Record<string, string> } };
+  const codes = ['source_revision_changed', 'control_generation_conflict', 'decision_conflict',
+    'unknown_candidate', 'plan_conflict', 'merge_id_conflict', 'record_too_large'];
+  const texts = codes.map(code => rules.merge.code[code]);
+  expect(new Set(texts).size).toBe(codes.length);
+  for (const text of texts) {
+    // Each is an answer that the batch did not go through, not a fault report.
+    expect(text).toMatch(/^Nothing was applied/i);
+  }
+  const text = (code: string) => rules.merge.code[code];
+  expect(text('source_revision_changed')).toMatch(/candidate record changed/i);
+  expect(text('source_revision_changed')).toMatch(/no candidate was removed/i);
+  expect(text('control_generation_conflict')).toMatch(/governance model changed/i);
+  expect(text('decision_conflict')).toMatch(/no longer pending/i);
+  expect(text('unknown_candidate')).toMatch(/no longer in this project's store/i);
+  expect(text('plan_conflict')).toMatch(/both applied and kept/i);
+  expect(text('merge_id_conflict')).toMatch(/different plan/i);
+  expect(text('record_too_large')).toMatch(/size/i);
 });
 
 it('says the subtitle that rules are learned only when the user asks', async () => {
@@ -641,6 +880,25 @@ it('reports a refused decision as the store code that settled nothing', async ()
   expect(all('candidate')).toHaveLength(1);
 });
 
+// One rule text is effective once per project, so an approval of a second candidate carrying that
+// text is refused as an answer: nothing is written and the candidate stays the proposal it was.
+it('refuses an approval whose rule text is already in force and keeps the candidate', async () => {
+  mocks.listRuleCandidates.mockResolvedValue(list({ pending: [candidate()] }));
+  mocks.decideRuleCandidate.mockResolvedValue({ candidateId: 'candidate-1',
+    code: 'duplicate_rule_text', state: 'unchanged', revision: null, effective: false });
+  await render();
+  await click(part('approve'));
+  const decision = part('decision');
+  expect(decision?.getAttribute('role')).toBe('status');
+  expect(decision?.getAttribute('data-decision-code')).toBe('duplicate_rule_text');
+  expect(decision?.getAttribute('data-decision-state')).toBe('unchanged');
+  expect(decision?.getAttribute('data-decision-effective')).toBe('false');
+  expect(decision?.textContent).toBe('intelligence.rules.decision.duplicateRuleText');
+  // A refusal is not a failure, and the proposal is still listed as one.
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(all('candidate')).toHaveLength(1);
+});
+
 it('merges once, reports what the merge did, and names the rules it applied', async () => {
   mocks.listRuleCandidates.mockResolvedValueOnce(list({ pending: [candidate()] }))
     .mockResolvedValueOnce(list({ effective: [candidate()] }));
@@ -781,6 +1039,52 @@ it('renders a merge with nothing pending as a result without an audit claim', as
   expect(part('mergeOutcome')?.textContent).toBe('intelligence.rules.merge.code.already_merged');
   expect(part('mergeReplay')?.textContent).toBe('intelligence.rules.merge.replayed');
   expect(part('mergeRollback')).not.toBeNull();
+});
+
+it('renders a merge refused for duplicate rule text as an answer that applied nothing', async () => {
+  // The store refuses the whole batch when one applied proposal would make a second effective copy
+  // of a text already in force (or two proposals in the batch carry the same text).
+  mocks.mergeRuleCandidates.mockResolvedValue(merge({ code: 'duplicate_rule_text',
+    mergeId: 'merge-4', applied: [], proposals: [] }));
+  await render();
+  await click(part('merge'));
+  expect(part('mergeResult')?.getAttribute('data-merge-code')).toBe('duplicate_rule_text');
+  expect(part('mergeOutcome')?.getAttribute('role')).toBe('status');
+  expect(part('mergeOutcome')?.textContent).toBe('intelligence.rules.merge.code.duplicate_rule_text');
+  expect(part('mergeCounts')?.textContent).toBe('intelligence.rules.merge.counts(0|0)');
+  // Refused, not failed: no alert and no applied rule.
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(all('mergedRule')).toHaveLength(0);
+});
+
+// Every review refusal the store and the control fence answer is stated in its own sentence, and
+// none of them offers an undo: the batch was refused, so there is no merge to withdraw.
+it('states each merge review refusal and offers no undo on any of them', async () => {
+  const keyOf: Record<string, string> = {
+    source_revision_changed: 'intelligence.rules.merge.code.source_revision_changed',
+    control_generation_conflict: 'intelligence.rules.merge.code.control_generation_conflict',
+    decision_conflict: 'intelligence.rules.merge.code.decision_conflict',
+    unknown_candidate: 'intelligence.rules.merge.code.unknown_candidate',
+    plan_conflict: 'intelligence.rules.merge.code.plan_conflict',
+    merge_id_conflict: 'intelligence.rules.merge.code.merge_id_conflict',
+    record_too_large: 'intelligence.rules.merge.code.record_too_large',
+  };
+  for (const [code, key] of Object.entries(keyOf)) {
+    await act(async () => { root.render(<span />); });
+    // A refusal names the merge it was about and states that nothing was applied.
+    mocks.mergeRuleCandidates.mockResolvedValue(merge({ code, mergeId: 'merge-5',
+      applied: [], proposals: [] }));
+    await render();
+    await click(part('merge'));
+    expect(part('mergeResult')?.getAttribute('data-merge-code')).toBe(code);
+    expect(part('mergeOutcome')?.textContent).toBe(key);
+    expect(part('mergeCounts')?.textContent).toBe('intelligence.rules.merge.counts(0|0)');
+    expect(all('mergedRule')).toHaveLength(0);
+    // The undo belongs to an answer that says it applied a batch, so a refusal shows no control that
+    // would confirm a withdrawal of zero rules.
+    expect(part('mergeRollback')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  }
 });
 
 it('keeps an unknown merge code as its raw text inside one generic sentence', async () => {
@@ -1067,6 +1371,28 @@ it('keeps the list and names the code a refused rule answered', async () => {
   }
   // Each refusal answered exactly one request, and no refusal triggers a second one.
   expect(sent).toBe(3);
+});
+
+// The store refuses a second effective copy of one rule text on all three paths that could write
+// one, and each answer keeps its own state: a human write wrote nothing, an approval left the
+// proposal pending, a merge applied nothing.
+it('refuses a duplicate rule text on the human, approval and merge paths', async () => {
+  mocks.listRuleCandidates.mockResolvedValue(list({
+    effective: [candidate({ candidateId: 'rule-1', ruleText: 'Always run the narrow suite.' })],
+  }));
+  mocks.addWorkspaceIntelligenceRule.mockResolvedValue({ code: 'duplicate_rule_text',
+    rule: candidate() });
+  await render();
+  await type('Always run the narrow suite.');
+  await click(part('humanAdd'));
+  const answer = part('humanAnswer');
+  expect(answer?.getAttribute('data-human-code')).toBe('duplicate_rule_text');
+  expect(answer?.textContent).toContain('intelligence.rules.human.duplicate');
+  // The code stays visible, and the rule this refusal did not change is still in force.
+  expect(answer?.querySelector('[data-intelligence-part="humanAnswerCode"]')?.textContent)
+    .toBe('duplicate_rule_text');
+  expect(all('effectiveRule')).toHaveLength(1);
+  expect(container.querySelector('[role="alert"]')).toBeNull();
 });
 
 it('labels a learned rule as AI and an unreported origin as AI too', async () => {

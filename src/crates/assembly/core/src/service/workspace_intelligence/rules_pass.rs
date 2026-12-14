@@ -138,8 +138,26 @@ use super::session_source::{
 };
 use super::trusted_answers::project_answer_page;
 
-/// Sessions one pass lists and walks at most.
+/// Sessions one pass walks, in every branch and with no exception.
+///
+/// It is also the size of the window the rotation moves: a scope with more Sessions than this walks
+/// a window of them, and the next pass of the same scope starts where this one stopped, so a Session
+/// whose every row is refused - or a window that fills the batch budget - cannot keep the Sessions
+/// behind it unread. The offset is process state only ([`SESSION_WINDOW_ROTATION`]); a restart
+/// begins at the catalogue's first Session again, which is allowed because a pass over an already
+/// settled Session settles nothing twice.
+///
+/// The bound is hard because reading a Session is IO, and a pass that walked past it "because it
+/// found nothing" would make a quiet or fully refused scope the most expensive one to scan. A scope
+/// wider than this counts the Sessions outside its window in [`ScanReport::sessions_pending`] and
+/// covers them on later passes.
 pub(crate) const MAX_PASS_SESSIONS: usize = 16;
+
+/// Scopes whose window offset this process remembers.
+///
+/// It bounds the rotation table: a process that scanned more scopes than this forgets the least
+/// recently used one, which costs at most one pass starting at the catalogue's first Session.
+const MAX_ROTATION_SCOPES: usize = 64;
 /// Items one pass's batch may carry, prompt and answer items together.
 pub(crate) const MAX_PASS_ITEMS: usize = 32;
 /// Sum of the batch's item text bytes.
@@ -183,6 +201,13 @@ pub(crate) const SCAN_NO_INPUT_CODE: &str = "no_input";
 /// input" for it would be answering a question the pass never asked. Nothing is settled here
 /// either - there is nothing to generate from - so the interval stays pending.
 pub(crate) const SCAN_NO_LEARNABLE_INPUT_CODE: &str = "no_learnable_input";
+/// Nothing was sent because this pass could not take what the scope still holds.
+///
+/// It is the honest answer for a pass that read nothing and still leaves work behind: a Session the
+/// cursor owner recorded as unverifiable, or one whose interval produced no page this pass could
+/// report. It is deliberately not [`SCAN_NO_INPUT_CODE`]: the scope is not idle, this pass simply
+/// took nothing, and nothing is settled either.
+pub(crate) const SCAN_DEFERRED_CODE: &str = "scan_deferred";
 /// The control record names no model reference, or the one it names no longer resolves.
 pub(crate) const SCAN_MODEL_UNRESOLVABLE_CODE: &str = "model_unresolvable";
 /// The reply was not the documented document.
@@ -317,7 +342,11 @@ pub(crate) struct ScanReport {
     pub(crate) code: String,
     /// The model reference this pass generated with, when it got that far.
     pub(crate) model_id: Option<String>,
-    /// Sessions the scope's listing attributed to this workspace.
+    /// Sessions the scope's listing attributed to this workspace, before any window or budget.
+    ///
+    /// It is the eligible total, not the number of Sessions one pass walks: a scope wider than a
+    /// pass answers how much there was to look at, and [`Self::sessions_pending`] says how much of
+    /// it stayed for later.
     pub(crate) sessions_listed: usize,
     /// Sessions whose prompt page covered its frozen bound this pass.
     pub(crate) sessions_scanned: usize,
@@ -362,9 +391,14 @@ pub(crate) struct ScanReport {
     pub(crate) candidates: usize,
     /// Sessions whose cursors advanced.
     pub(crate) sessions_settled: usize,
-    /// Sessions left pending because a bound deferred them or a read stopped.
+    /// Sessions this pass did not settle and could not finish.
+    ///
+    /// It is the Sessions the walk never reached - outside the window, or behind a full batch - plus
+    /// the ones a bound, a hole, a source fault or an unlearnable answer left pending. A Session with
+    /// nothing left to read is **not** here: it is caught up, and counting it would make a drained
+    /// scope look stalled for as long as it stays quiet.
     pub(crate) sessions_pending: usize,
-    /// Sessions this pass listed whose own storage genuinely holds no turn.
+    /// Sessions this pass walked whose own storage genuinely holds no turn.
     ///
     /// It is the "idle, not broken" half of the fault distinction: such a Session has no `turns`
     /// entry at all, so reading it as `no_input` is the truth. A Session whose turn storage cannot
@@ -446,6 +480,80 @@ pub(crate) struct RulesRejectionCount {
     pub(crate) count: usize,
 }
 
+/// The Session-window rotation of this process: one offset per scope, most recently used first.
+///
+/// It is deliberate process state, not stored state. It decides only *which* Sessions one pass
+/// starts at, never which input is pending, so losing it - a restart - costs freshness and no
+/// correctness: a pass over an already settled Session settles nothing twice, and the scope is
+/// drained by the same rotation a pass later. No lock is held across an await: the offset is read
+/// before the pass reads anything and written after it stops.
+static SESSION_WINDOW_ROTATION: std::sync::Mutex<Vec<(String, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The rotation table, with a poisoned lock treated as an empty one.
+fn rotation_table() -> std::sync::MutexGuard<'static, Vec<(String, usize)>> {
+    SESSION_WINDOW_ROTATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The first slot of this scope's listing one pass walks.
+///
+/// A scope whose last pass covered its whole listing starts at the catalogue's first Session again,
+/// so a scope small enough for one window keeps the catalogue's own order; a scope whose last pass
+/// stopped inside the listing continues where it stopped.
+fn session_window_start(scope_id: &str, listed: usize) -> usize {
+    if listed == 0 {
+        return 0;
+    }
+    let start = rotation_table()
+        .iter()
+        .find(|(scope, _)| scope == scope_id)
+        .map(|(_, offset)| offset % listed)
+        .unwrap_or(0);
+
+    start
+}
+
+/// Records where the next pass of this scope starts, after it walked `walked` slots from `start`.
+///
+/// A pass that walked nothing keeps whatever its scope had, and a pass that covered the whole
+/// listing forgets the offset: there is no remainder to start at, and every Session of the scope
+/// will be looked at again from the head next time.
+fn advance_session_window(scope_id: &str, listed: usize, start: usize, walked: usize) {
+    if listed == 0 || walked == 0 {
+        return;
+    }
+    if walked >= listed {
+        rotation_table().retain(|(scope, _)| scope != scope_id);
+        return;
+    }
+    let next = (start + walked) % listed;
+    let mut table = rotation_table();
+    table.retain(|(scope, _)| scope != scope_id);
+    if table.len() >= MAX_ROTATION_SCOPES {
+        table.pop();
+    }
+
+    table.insert(0, (scope_id.to_owned(), next));
+}
+
+/// Folds one read page into the report: read, admitted, excluded, and what the gates refused.
+///
+/// A Session this pass can generate from and one it must leave pending both go through here: the
+/// page was read either way, and a deferral is not a reason to lose the facts it answered.
+fn observe_page(
+    report: &mut ScanReport,
+    admission: &mut RulesInputCounters,
+    page: &RulesPagedBatch,
+) {
+    report.sessions_read += 1;
+    report.prompts_examined += page.items.len();
+    report.prompts_excluded += page.excluded_overlong.len();
+    admission.merge(&page.counters);
+    materialize_admission(report, admission);
+}
+
 /// The candidates this scope holds as pending proposals, in recording order.
 ///
 /// Read-only and side-effect free: it neither approves, injects nor rewrites anything. It reads the
@@ -495,6 +603,8 @@ struct SessionRefusal {
     store_code: Option<String>,
     /// Sessions this refusal leaves pending, which the report counts.
     pending_sessions: usize,
+    /// The page the Session read before this refusal, when it got that far.
+    page: Option<RulesPagedBatch>,
 }
 
 impl SessionRefusal {
@@ -504,6 +614,7 @@ impl SessionRefusal {
             code: code.to_owned(),
             store_code: None,
             pending_sessions: 0,
+            page: None,
         }
     }
 
@@ -513,18 +624,25 @@ impl SessionRefusal {
             code: SCAN_STORE_REFUSED_CODE.to_owned(),
             store_code: Some(store_code.to_owned()),
             pending_sessions: 0,
+            page: None,
         }
+    }
+
+    /// The page this refusal read, taken out so the report can fold it before the report is built.
+    fn take_page(&mut self) -> Option<RulesPagedBatch> {
+        self.page.take()
     }
 
     /// An answer the store handed over and the projection refused, which leaves the Session pending.
     ///
     /// The count of refused answers itself is not carried: no surface renders it, and the one fact
     /// a caller acts on is that this Session is still pending and why.
-    fn unprojectable_answer() -> Self {
+    fn unprojectable_answer(page: RulesPagedBatch) -> Self {
         Self {
             code: SCAN_ANSWER_UNPROJECTABLE_CODE.to_owned(),
             store_code: None,
             pending_sessions: 1,
+            page: Some(page),
         }
     }
 
@@ -538,6 +656,7 @@ impl SessionRefusal {
             code: code.to_owned(),
             store_code: None,
             pending_sessions: 1,
+            page: None,
         }
     }
 
@@ -761,7 +880,6 @@ pub(crate) async fn scan_rules_once_with_deadline(
                 && !session.has_parent_relationship
         })
         .map(|session| session.session_id.clone())
-        .take(MAX_PASS_SESSIONS)
         .collect();
 
     let sidecar_root = paths.workspace_intelligence_rules_sidecar_dir();
@@ -778,17 +896,31 @@ pub(crate) async fn scan_rules_once_with_deadline(
     let mut frozen = FreezeLedger::default();
     let mut remaining_items = MAX_PASS_ITEMS;
     let mut remaining_bytes = MAX_PASS_TOTAL_BYTES;
+    // How many Sessions this pass walked, and how many of those had nothing left to read.
+    let mut walked = 0usize;
+    let mut caught_up = 0usize;
+    // Items a page admitted and this pass could not take: a deferred page never settles, so its
+    // items stay unsent - and that is a deferral, not a scope with nothing to learn from.
+    let mut deferred_items = 0usize;
     // What the eligibility projection answered for every turn the pages read, folded across the
     // Sessions. It is reporting only: no cursor, no acceptance and no generation reads it.
     let mut admission = RulesInputCounters::default();
     // The code of the last deferral that leaves a Session pending, so a pass with no material at all
     // can name the reason instead of reporting a blanket absence of input.
     let mut unprojectable: Option<String> = None;
-    for session_id in &sessions {
+    // The walk covers this pass's window and stops there: a Session is read only inside it, so one
+    // pass costs one window of IO whatever the scope holds. It also stops when the batch is full.
+    // The Sessions it did not reach stay pending for the next pass, whose window starts where this
+    // one stopped - that rotation is what keeps the Sessions behind a refused or budget-filling
+    // window reachable at all.
+    let window_start = session_window_start(&scope_id, sessions.len());
+    while walked < sessions.len() && walked < MAX_PASS_SESSIONS {
         if remaining_items == 0 || remaining_bytes == 0 {
-            report.sessions_pending += 1;
-            continue;
+            break;
         }
+        let session_id = &sessions[(window_start + walked) % sessions.len()];
+
+        walked += 1;
         let bounds = cursor_bounds(remaining_items, remaining_bytes);
         let collected_session = collect_session(
             &sessions_root,
@@ -806,16 +938,9 @@ pub(crate) async fn scan_rules_once_with_deadline(
         .await;
         match collected_session {
             Ok(Collected::Input(input)) => {
-                report.sessions_read += 1;
-                report.prompts_examined += input.page.items.len();
-                report.prompts_excluded += input.page.excluded_overlong.len();
+                observe_page(&mut report, &mut admission, &input.page);
                 report.answers_examined += input.answer_items;
                 report.answers_excluded += input.answer_excluded;
-                admission.merge(&input.page.counters);
-                // Kept current at every page, not only at the end of the loop: a later Session's
-                // fatal refusal returns from inside this loop, and a surface must still see what the
-                // pages that were read already answered.
-                materialize_admission(&mut report, &admission);
                 remaining_items = remaining_items.saturating_sub(input.items.len());
                 remaining_bytes = remaining_bytes
                     .saturating_sub(input.items.iter().map(|item| item.raw_bytes).sum());
@@ -825,58 +950,78 @@ pub(crate) async fn scan_rules_once_with_deadline(
             // its own so a surface can tell "this workspace has nothing yet" from "this workspace's
             // storage could not be read", which is the distinction the answer to a user depends on.
             Ok(Collected::NoTurn) => report.sessions_without_turns += 1,
-            Ok(Collected::Pending) => report.sessions_pending += 1,
+            // A deferred Session takes no material, but the page it walked still answered something:
+            // a deferral is not a reason to lose what the admission gates said about those turns.
+            Ok(Collected::Pending(page)) => {
+                report.sessions_pending += 1;
+                if let Some(page) = page.as_ref() {
+                    deferred_items += page.items.len();
+                    observe_page(&mut report, &mut admission, page);
+                }
+            }
+            // Every turn this Session stores is already settled: it is caught up, not deferred, so it
+            // moves neither counter. Counting it would make a drained scope look stalled for as long
+            // as it stays quiet.
+            Ok(Collected::Settled) => caught_up += 1,
             // One Session's unlearnable answer or unreadable source must not starve the scope: it is
             // counted as pending, its frozen bounds stay in the ledger for the release below, and the
             // pass carries on with the Sessions behind it in the catalogue's own order.
-            Err(refusal) if refusal.leaves_the_session_pending() => {
-                report.sessions_pending += refusal.pending_sessions;
-                if is_source_fault(&refusal.code) {
-                    report.sessions_inconsistent += refusal.pending_sessions;
-                    report.source_codes.push(refusal.code.clone());
+            Err(mut refusal) => {
+                // A refusal that comes after a page was read still carries that page: the pass stops
+                // (or leaves its Session pending) for a reason of its own, and the facts that page
+                // answered must not disappear with it.
+                if let Some(page) = refusal.take_page() {
+                    observe_page(&mut report, &mut admission, &page);
                 }
-                unprojectable.get_or_insert(refusal.code);
-            }
-            Err(refusal) => {
-                // A fatal refusal still names the Session it came from, so a surface that sees the
-                // pass stop can see that its source, not its content, was the reason.
-                if is_source_fault(&refusal.code) {
-                    report.sessions_inconsistent += 1;
-                    report.source_codes.push(refusal.code.clone());
+                if refusal.leaves_the_session_pending() {
+                    report.sessions_pending += refusal.pending_sessions;
+                    if is_source_fault(&refusal.code) {
+                        report.sessions_inconsistent += refusal.pending_sessions;
+                        report.source_codes.push(refusal.code.clone());
+                    }
+                    unprojectable.get_or_insert(refusal.code);
+                } else {
+                    // A fatal refusal still names the Session it came from, so a surface that sees the
+                    // pass stop can see that its source, not its content, was the reason.
+                    if is_source_fault(&refusal.code) {
+                        report.sessions_inconsistent += 1;
+                        report.source_codes.push(refusal.code.clone());
+                    }
+                    let mut report = refusal.into_report(report);
+                    // A pass that stops on one Session's fault still leaves the rest of its window
+                    // and the rest of the listing unread. Those Sessions are pending for the next
+                    // pass, and the next pass starts after the one that stopped this pass - so a
+                    // fault cannot pin the same window, and the Sessions behind it are read.
+                    report.sessions_pending += sessions.len().saturating_sub(walked);
+                    advance_session_window(&scope_id, sessions.len(), window_start, walked);
+                    return frozen
+                        .release(
+                            &sidecar,
+                            &answers_root,
+                            &scope_id,
+                            workspace_id,
+                            control.generation,
+                            report,
+                        )
+                        .await;
                 }
-                let report = refusal.into_report(report);
-                return frozen
-                    .release(
-                        &sidecar,
-                        &answers_root,
-                        &scope_id,
-                        workspace_id,
-                        control.generation,
-                        report,
-                    )
-                    .await;
             }
         }
     }
+    // The Sessions this pass did not reach stay pending for the next one, whose window starts here.
+    report.sessions_pending += sessions.len().saturating_sub(walked);
+    advance_session_window(&scope_id, sessions.len(), window_start, walked);
 
     let mut items: Vec<RulesInputItem> = Vec::new();
     for input in &collected {
         items.extend(input.items.iter().cloned());
     }
     if items.is_empty() {
-        // Three answers are possible here, and a surface has to be able to tell them apart. A
-        // Session that stored no turn is `no_input`: there was nothing to read. A pass whose pages
-        // were read and whose every turn the admission gates refused is `no_learnable_input`: the
-        // material is there and this build will not learn from it, which is not the same answer. A
-        // Session deferred because an answer of it can never be learned names that reason instead,
-        // because it is the one a user can act on.
-        report.code = unprojectable.clone().unwrap_or_else(|| {
-            if report.prompts_rejected > 0 || report.sessions_read > 0 {
-                SCAN_NO_LEARNABLE_INPUT_CODE.to_owned()
-            } else {
-                SCAN_NO_INPUT_CODE.to_owned()
-            }
-        });
+        report.code = empty_pass_code(
+            unprojectable.as_deref(),
+            deferred_items,
+            &report,
+        );
         return frozen
             .release(
                 &sidecar,
@@ -893,7 +1038,7 @@ pub(crate) async fn scan_rules_once_with_deadline(
         // Every page was bounded by the remaining budget, so a deferral here means the pages and
         // the batch disagree. This pass never sends a partial batch.
         report.code = SCAN_BATCH_DEFERRED_CODE.to_owned();
-        report.sessions_pending = report.sessions_listed;
+        report.sessions_pending = unsettled_sessions(&report, caught_up);
         return frozen
             .release(
                 &sidecar,
@@ -1040,7 +1185,7 @@ pub(crate) async fn scan_rules_once_with_deadline(
             // The model cited input this batch never carried. Nothing is dropped silently and
             // nothing is accepted or recorded.
             report.code = SCAN_PROVENANCE_OUTSIDE_PAGE_CODE.to_owned();
-            report.sessions_pending = report.sessions_listed;
+            report.sessions_pending = unsettled_sessions(&report, caught_up);
             return frozen
                 .release(
                     &sidecar,
@@ -1270,6 +1415,51 @@ fn materialize_admission(report: &mut ScanReport, admission: &RulesInputCounters
     report.rejection_counts = rejection_counts_of(admission);
 }
 
+/// The answer of a pass that assembled no batch at all.
+///
+/// The order is the one a user can act on, and each step exists because a surface that showed only
+/// "no input" for it would be answering a question the pass never asked:
+///
+/// 1. a Session this pass left pending for a reason of its own names that reason (`answer_not_
+///    projectable`, `session_source_inconsistent`, `source_unreadable`, ...);
+/// 2. input that was read and admitted but could not be taken is a **deferral** -
+///    [`SCAN_DEFERRED_CODE`] - never a refusal: the material is learnable and this pass ran out of
+///    room, and calling it "nothing to learn from" would point a user at the wrong fix;
+/// 3. a pass whose pages held no admitted item at all, because the gates refused every turn or the
+///    per-item bound excluded it whole, is [`SCAN_NO_LEARNABLE_INPUT_CODE`]: that is a fact about the
+///    input;
+/// 4. a pass that read nothing and still left Sessions unread or pending is a deferral too;
+/// 5. only a pass that read nothing and left nothing behind is [`SCAN_NO_INPUT_CODE`].
+fn empty_pass_code(
+    unprojectable: Option<&str>,
+    deferred_items: usize,
+    report: &ScanReport,
+) -> String {
+    if let Some(code) = unprojectable {
+        return code.to_owned();
+    }
+    if deferred_items > 0 {
+        return SCAN_DEFERRED_CODE.to_owned();
+    }
+    if report.prompts_rejected > 0 || report.sessions_read > 0 {
+        return SCAN_NO_LEARNABLE_INPUT_CODE.to_owned();
+    }
+    if report.sessions_pending > 0 {
+        return SCAN_DEFERRED_CODE.to_owned();
+    }
+    SCAN_NO_INPUT_CODE.to_owned()
+}
+
+/// Sessions a pass that ends without a single acceptance leaves behind.
+///
+/// Nothing was settled, so every Session that is neither caught up nor idle is still pending; a
+/// caught-up one has nothing to settle and an idle one never had.
+fn unsettled_sessions(report: &ScanReport, caught_up: usize) -> usize {
+    report
+        .sessions_listed
+        .saturating_sub(caught_up + report.sessions_without_turns)
+}
+
 /// The report's rejection rows: one per non-zero reason, in the declared code order.
 ///
 /// The order comes from [`TURN_LEVEL_REJECTION_REASONS`] rather than from the order the pass
@@ -1350,10 +1540,41 @@ fn provenance_of(workspace_id: &str, session_id: &str) -> RulesSessionProvenance
 enum Collected {
     /// Its interval was read, and these items are part of this pass's batch.
     Input(SessionInput),
-    /// It has nothing left to read, its next turn is a gap, or a bound deferred it.
-    Pending,
+    /// It has something left this pass could not take, with the page it read before it stopped.
+    ///
+    /// The page is carried even though nothing of it is generated: a deferral is not a reason to
+    /// lose what the read answered about the turns it did look at. `None` means the read stopped
+    /// before it produced a page at all - its first selected turn is a hole, or a stored bound it
+    /// has to be rebased from.
+    Pending(Option<RulesPagedBatch>),
+    /// Every turn it stores is already settled: it is caught up, not deferred.
+    Settled,
     /// Its own storage holds no turn record at all.
     NoTurn,
+}
+
+/// Whether a Session has nothing left to read.
+///
+/// It is the "caught up" answer: nothing is stored after the settled position and the probe proved
+/// it - no record it could not read, no bound that cut the read short. A read that deferred, hit its
+/// own IO ceiling or could not prove a record is not this: it still holds something this pass could
+/// not take, so its Session stays pending.
+///
+/// The position right after a settled one answering "a hole" is the same answer here, because that
+/// position is neither stored nor named by the Session's catalog: it is the end of what this
+/// Session holds, not a stall the next pass could get past. A position the catalog does name and no
+/// file holds is the opposite case and answers it as an unreadable record instead.
+fn is_drained(probe: &SessionIntervalRead, settled: Option<&RulesCursorPoint>) -> bool {
+    if probe.deferred || probe.raw_limit_reached || !probe.unreadable.is_empty() {
+        return false;
+    }
+    match settled {
+        None => probe.turns.is_empty() && probe.gap.is_none(),
+        Some(point) => !probe
+            .turns
+            .iter()
+            .any(|turn| turn.turn_index > point.turn_index),
+    }
 }
 
 /// Collects one Session: freeze the bound, read the interval, freeze the answer shard.
@@ -1388,7 +1609,7 @@ async fn collect_session(
     if cursors.as_ref().is_some_and(|cursors| cursors.unverifiable.is_some()) {
         // A Session this host recorded as unverifiable is never continued by a pass; rebasing it is
         // the cursor owner's operation, not a generation's.
-        return Ok(Collected::Pending);
+        return Ok(Collected::Pending(None));
     }
     let settled = cursors.as_ref().and_then(|cursors| cursors.settled.clone());
 
@@ -1422,13 +1643,16 @@ async fn collect_session(
                 return Err(SessionRefusal::pass(SCAN_SOURCE_UNREADABLE_CODE));
             }
             let Some(upper) = freeze_upper_bound(&probe.turns, settled.as_ref(), bounds) else {
-                // Nothing is left for this Session, or its very next turn is a gap - unless it
-                // stores no turn at all, which the pass counts as an idle Session rather than a
-                // pending one.
+                // Three facts leave nothing to freeze, and they are not the same answer: a Session
+                // that stores no turn is idle, one whose every stored turn is already settled is
+                // caught up, and one whose very next turn is a hole (or whose read was cut) is
+                // deferred.
                 return Ok(if probe.stores_no_turn {
                     Collected::NoTurn
+                } else if is_drained(&probe, settled.as_ref()) {
+                    Collected::Settled
                 } else {
-                    Collected::Pending
+                    Collected::Pending(None)
                 });
             };
             freeze_store(
@@ -1472,9 +1696,9 @@ async fn collect_session(
                 .await;
                 Err(SessionRefusal::pass(SCAN_SOURCE_UNREADABLE_CODE))
             }
-            // A bound deferred this interval: it stays pending for a later pass and nothing is
-            // settled for it.
-            RulesScanFailure::BudgetDeferred => Ok(Collected::Pending),
+            // A bound deferred this interval: it stays pending for a later pass, nothing is settled
+            // for it, and the page it did read is still reported.
+            RulesScanFailure::BudgetDeferred => Ok(Collected::Pending(Some(page))),
             RulesScanFailure::Timeout => Err(SessionRefusal::pass(GENERATOR_TIMEOUT_CODE)),
             RulesScanFailure::Cancelled => Err(SessionRefusal::pass(GENERATOR_CANCELLED_CODE)),
             RulesScanFailure::ServiceFailure | RulesScanFailure::ValidationFailed => {
@@ -1489,7 +1713,9 @@ async fn collect_session(
         };
     }
     if !page.reached_upper {
-        return Ok(Collected::Pending);
+        // The walk stopped short of its bound - in front of a hole, or because the read was cut - so
+        // nothing of it may settle; the page travels with the deferral so the pass still reports it.
+        return Ok(Collected::Pending(Some(page)));
     }
 
     // The answer half of the same Session, frozen before anything is generated from it. The store
@@ -1522,7 +1748,7 @@ async fn collect_session(
                 // never reported - so this Session stays pending instead: the pass counts it and
                 // carries on with the rest, and the ledger gives the bound it just froze back when
                 // the pass ends, so nothing is settled and the next pass reads the same shard.
-                return Err(SessionRefusal::unprojectable_answer());
+                return Err(SessionRefusal::unprojectable_answer(page));
             }
             answer_count = projected.items.len();
             answer_items = projected.items;
@@ -1915,4 +2141,68 @@ fn batch_source_revision(batch: &RulesPromptBatch) -> String {
         hasher.update([0u8]);
     }
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A report that read what the arguments state and counted nothing else.
+    fn report_with(rejected: usize, read: usize, pending: usize) -> ScanReport {
+        let mut report = ScanReport::refused(SCAN_NO_INPUT_CODE);
+        report.prompts_rejected = rejected;
+        report.sessions_read = read;
+        report.sessions_pending = pending;
+        report
+    }
+
+    /// Blocks the regression where a page that admitted input and could not be taken is reported as
+    /// a scope with nothing to learn from: the Session was read, only its items were deferred.
+    #[test]
+    fn a_deferred_page_with_admitted_items_is_reported_as_deferred() {
+        assert_eq!(
+            empty_pass_code(None, 3, &report_with(0, 1, 1)),
+            SCAN_DEFERRED_CODE,
+            "input was read and admitted, so this pass deferred it instead of refusing it"
+        );
+    }
+
+    /// The order of the answer, one case per step: a user's next action differs for every one.
+    #[test]
+    fn the_empty_pass_answer_names_the_fact_a_user_can_act_on() {
+        assert_eq!(
+            empty_pass_code(
+                Some(SCAN_ANSWER_UNPROJECTABLE_CODE),
+                2,
+                &report_with(4, 2, 1)
+            ),
+            SCAN_ANSWER_UNPROJECTABLE_CODE,
+            "a Session left pending for its own reason names that reason"
+        );
+        assert_eq!(
+            empty_pass_code(None, 1, &report_with(4, 1, 1)),
+            SCAN_DEFERRED_CODE,
+            "admitted input this pass could not take is a deferral even beside refused turns"
+        );
+        assert_eq!(
+            empty_pass_code(None, 0, &report_with(4, 1, 0)),
+            SCAN_NO_LEARNABLE_INPUT_CODE,
+            "a page read and refused whole is a fact about the input"
+        );
+        assert_eq!(
+            empty_pass_code(None, 0, &report_with(0, 1, 0)),
+            SCAN_NO_LEARNABLE_INPUT_CODE,
+            "an item excluded whole for its own length is the same answer"
+        );
+        assert_eq!(
+            empty_pass_code(None, 0, &report_with(0, 0, 2)),
+            SCAN_DEFERRED_CODE,
+            "nothing read and something left behind is a deferral"
+        );
+        assert_eq!(
+            empty_pass_code(None, 0, &report_with(0, 0, 0)),
+            SCAN_NO_INPUT_CODE,
+            "nothing read and nothing left behind is an idle scope"
+        );
+    }
 }

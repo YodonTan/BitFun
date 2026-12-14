@@ -42,7 +42,7 @@
 //! returns. A projection reads the resulting effective set through its own entry point.
 
 use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
-    read_effective_set, read_merges, record_offline_merge, record_pending_candidates,
+    read_merge_input, read_merges, record_offline_merge, record_pending_candidates,
     rollback_offline_merge, CandidatesOutcome, OfflineMergePlan, OfflineMergeProposal,
     PendingCandidate,
 };
@@ -50,6 +50,7 @@ use sha2::{Digest, Sha256};
 
 use crate::infrastructure::PathManager;
 
+use super::control::{ControlAuthority, LockedControlObservation};
 use super::rules_dedup::{DedupRequest, DedupRule, RulesSemanticDedup};
 use super::scope::WorkspaceControlScope;
 
@@ -79,6 +80,90 @@ const MERGE_ID_TAG: &str = "rules-offline-merge-v1";
 
 /// The domain tag the source revision is derived under.
 const SOURCE_REVISION_TAG: &str = "rules-offline-merge-source-v1";
+
+/// Stable code of a merge whose control record moved while the classification ran.
+///
+/// It is the control owner's own generation-conflict code rather than a new one: the merge was
+/// admitted for one control generation, the record the write re-read carries another, and the same
+/// code a control writer sees for that fact is what this merge reports.
+pub(crate) const MERGE_CONTROL_GENERATION_CONFLICT_CODE: &str = "control_generation_conflict";
+
+/// The owner recheck every merge runs at its write, after the classification returned.
+///
+/// The production implementation takes the scope's own control lock, re-reads the record and
+/// refuses a scope that was closed, rebound to another model or advanced past the generation the
+/// merge was admitted under. Holding the lock across the classification is forbidden, so this is a
+/// seam: it is called only once the model answered, and the guard it returns is held only across the
+/// store write that follows.
+#[async_trait::async_trait]
+pub(crate) trait MergeControlFence: Send + Sync {
+    /// Takes the fence and reports whether the admitted scope is still the one it would write.
+    ///
+    /// `Err` carries the stable code the merge reports instead of writing.
+    async fn lock_unchanged(
+        &self,
+        scope: &WorkspaceControlScope,
+        workspace_id: &str,
+        control_generation: u64,
+        model_id: &str,
+    ) -> Result<MergeFence, &'static str>;
+}
+
+/// The control fence one merge holds across its store write.
+///
+/// It carries no statement of its own: the guard is held for its `Drop`, which releases the scope's
+/// control lock, and nothing reads it.
+pub(crate) struct MergeFence {
+    /// Held only for its `Drop`; never persisted and never inspected.
+    #[allow(dead_code)]
+    guard: Option<LockedControlObservation>,
+}
+
+impl MergeFence {
+    /// A fence whose guard is still held, so the write that follows is linearized behind it.
+    pub(crate) fn holding(locked: LockedControlObservation) -> Self {
+        Self {
+            guard: Some(locked),
+        }
+    }
+
+    /// A fence with nothing to release, for the cases that state the control facts instead of
+    /// taking a real lock.
+    #[cfg(test)]
+    pub(crate) fn released() -> Self {
+        Self { guard: None }
+    }
+}
+
+/// The stable refusal one control recheck reports, if any.
+///
+/// A merge may only write while the scope is still exactly the one it was admitted for: the same
+/// control generation, still switched on and still bound to the model reference the classification
+/// used. Anything else means the world moved under the model, so the whole merge is refused rather
+/// than writing rules for a scope that no longer exists. The refusal changes no candidate: it closes
+/// nothing, deletes nothing and leaves every pending proposal exactly as stored.
+pub(crate) fn control_recheck_refusal(
+    authority: &ControlAuthority,
+    enabled: Option<bool>,
+    model_ref: Option<&str>,
+    control_generation: u64,
+    model_id: &str,
+) -> Option<&'static str> {
+    match authority {
+        ControlAuthority::Observed { generation, .. } if *generation == control_generation => {}
+        ControlAuthority::Observed { .. } => return Some(MERGE_CONTROL_GENERATION_CONFLICT_CODE),
+        ControlAuthority::NotObserved | ControlAuthority::Unavailable { .. } => {
+            return Some(super::rules_pass::SCAN_CONTROL_UNAVAILABLE_CODE)
+        }
+    }
+    if enabled != Some(true) {
+        return Some(super::rescan::SCOPE_NOT_INTELLIGENT_CODE);
+    }
+    if model_ref != Some(model_id) {
+        return Some(super::rules_pass::SCAN_MODEL_UNRESOLVABLE_CODE);
+    }
+    None
+}
 
 /// What one merge or rollback did.
 ///
@@ -136,6 +221,7 @@ pub(crate) async fn merge_offline_batch(
     model_id: &str,
     source_revision: &str,
     dedup: &dyn RulesSemanticDedup,
+    fence: &dyn MergeControlFence,
     candidates: &[PendingCandidate],
 ) -> MergeReport {
     let scope_id = scope.as_str();
@@ -162,11 +248,13 @@ pub(crate) async fn merge_offline_batch(
     }
 
     // 2. The classification sees the proposals and the rules that are effective right now, and
-    // nothing else: a pending proposal is not context.
-    let effective = match read_effective_set(&root, &scope_id, workspace_id).await {
-        Ok(set) => set.effective,
+    // nothing else: a pending proposal is not context. The same read states the document revision
+    // this input was taken at, which is what the write below compares against.
+    let input = match read_merge_input(&root, &scope_id, workspace_id).await {
+        Ok(input) => input,
         Err(error) => return MergeReport::refused("", error.code()),
     };
+    let classified_at = input.revision;
     let request = DedupRequest {
         model_id: model_id.to_owned(),
         candidates: candidates
@@ -176,7 +264,8 @@ pub(crate) async fn merge_offline_batch(
                 rule_text: candidate.rule_text.clone(),
             })
             .collect(),
-        effective: effective
+        effective: input
+            .effective
             .into_iter()
             .map(|rule| DedupRule {
                 candidate_id: rule.candidate_id,
@@ -237,8 +326,6 @@ pub(crate) async fn merge_offline_batch(
         }
     };
 
-    // 4. The plan and the approvals are one store write, so a merge is either fully recorded or not
-    // recorded at all.
     let merge_id = merge_id_for(
         control_generation,
         model_id,
@@ -257,7 +344,23 @@ pub(crate) async fn merge_offline_batch(
             })
             .collect(),
     };
-    match record_offline_merge(
+    // 4. The owner recheck, taken only now: the classification above may have reached a model, and
+    // the control record is never held across that. From here until the write returns, the scope's
+    // own control lock is held, so a close, a rebind or a generation move either happened before
+    // this point - and refuses the merge - or waits until after the write.
+    let fence = match fence
+        .lock_unchanged(scope, workspace_id, control_generation, model_id)
+        .await
+    {
+        Ok(fence) => fence,
+        Err(code) => return MergeReport::refused(&merge_id, code),
+    };
+
+    // 5. The plan and the approvals are one store write, so a merge is either fully recorded or not
+    // recorded at all. It is taken under the control fence and against the document revision this
+    // merge classified: a candidate set or effective set that moved while the model answered
+    // refuses the whole merge, and no candidate is removed by that refusal.
+    let outcome = record_offline_merge(
         &root,
         &scope_id,
         workspace_id,
@@ -265,9 +368,13 @@ pub(crate) async fn merge_offline_batch(
         model_id,
         source_revision,
         &plan,
+        classified_at,
     )
-    .await
-    {
+    .await;
+    // The fence's one job was to order this write against every writer of the same control record.
+    // It is released as soon as the write returned, before the report is built.
+    drop(fence);
+    match outcome {
         Ok(CandidatesOutcome::Applied { .. }) => MergeReport {
             code,
             merge_id,
@@ -395,12 +502,20 @@ fn merge_id_for(
 #[cfg(test)]
 mod tests {
     use super::{
-        merge_offline_batch, rollback, MergeReport, MERGE_APPLIED_CODE, MERGE_NOTHING_APPLIED_CODE,
-        MERGE_REPLAYED_CODE, MERGE_UNCLASSIFIED_CODE, MERGE_UNUSABLE_CODE, ROLLBACK_APPLIED_CODE,
-        ROLLBACK_REPLAYED_CODE,
+        control_recheck_refusal, merge_offline_batch, rollback, MergeControlFence, MergeFence,
+        MergeReport, MERGE_APPLIED_CODE, MERGE_CONTROL_GENERATION_CONFLICT_CODE,
+        MERGE_NOTHING_APPLIED_CODE, MERGE_REPLAYED_CODE, MERGE_UNCLASSIFIED_CODE, MERGE_UNUSABLE_CODE,
+        ROLLBACK_APPLIED_CODE, ROLLBACK_REPLAYED_CODE,
+    };
+    use crate::service::workspace_intelligence::control::{
+        ControlAuthority, ControlUnavailableFault,
+    };
+    use crate::service::workspace_intelligence::rescan::SCOPE_NOT_INTELLIGENT_CODE;
+    use crate::service::workspace_intelligence::rules_pass::{
+        SCAN_CONTROL_UNAVAILABLE_CODE, SCAN_MODEL_UNRESOLVABLE_CODE,
     };
     use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
-        decide_candidate, read_candidates, read_effective, read_effective_set, read_merges,
+        decide_candidate, read_candidates, read_effective, read_merges,
         record_pending_candidates, CandidateDecision, CandidateProvenance, CandidateState,
         DedupIncrement, DedupVerdict, OfflineMergeProposal, PendingCandidate, StoredOfflineMerge,
     };
@@ -556,9 +671,75 @@ mod tests {
         }
     }
 
-    async fn merge(
+    /// A fence that holds nothing: the merge cases that care about the control record state its
+    /// facts through their own fence, and every other case only exercises the store write.
+    struct AllowFence;
+
+    #[async_trait::async_trait]
+    impl MergeControlFence for AllowFence {
+        async fn lock_unchanged(
+            &self,
+            _scope: &WorkspaceControlScope,
+            _workspace_id: &str,
+            _control_generation: u64,
+            _model_id: &str,
+        ) -> Result<MergeFence, &'static str> {
+            Ok(MergeFence::released())
+        }
+    }
+
+    /// A fence that reports the control owner's refusal instead of taking the lock.
+    struct RefusingFence(&'static str);
+
+    #[async_trait::async_trait]
+    impl MergeControlFence for RefusingFence {
+        async fn lock_unchanged(
+            &self,
+            _scope: &WorkspaceControlScope,
+            _workspace_id: &str,
+            _control_generation: u64,
+            _model_id: &str,
+        ) -> Result<MergeFence, &'static str> {
+            Err(self.0)
+        }
+    }
+
+    /// A fence that models a concurrent writer moving the candidate document while the model
+    /// answered: it records one more proposal before it reports the scope unchanged.
+    struct MovingDocumentFence<'a> {
+        paths: &'a PathManager,
+        scope: String,
+        extra: PendingCandidate,
+    }
+
+    #[async_trait::async_trait]
+    impl MergeControlFence for MovingDocumentFence<'_> {
+        async fn lock_unchanged(
+            &self,
+            _scope: &WorkspaceControlScope,
+            _workspace_id: &str,
+            control_generation: u64,
+            model_id: &str,
+        ) -> Result<MergeFence, &'static str> {
+            record_pending_candidates(
+                &candidates_root(self.paths),
+                &self.scope,
+                WORKSPACE,
+                control_generation,
+                model_id,
+                SOURCE_REVISION,
+                std::slice::from_ref(&self.extra),
+            )
+            .await
+            .expect("the concurrent write records");
+            Ok(MergeFence::released())
+        }
+    }
+
+    async fn merge_with(
         paths: &PathManager,
         dedup: &FakeDedup,
+        fence: &dyn MergeControlFence,
         candidates: &[PendingCandidate],
     ) -> MergeReport {
         merge_offline_batch(
@@ -569,9 +750,18 @@ mod tests {
             MODEL,
             SOURCE_REVISION,
             dedup,
+            fence,
             candidates,
         )
         .await
+    }
+
+    async fn merge(
+        paths: &PathManager,
+        dedup: &FakeDedup,
+        candidates: &[PendingCandidate],
+    ) -> MergeReport {
+        merge_with(paths, dedup, &AllowFence, candidates).await
     }
 
     async fn effective(paths: &PathManager) -> Vec<(String, String)> {
@@ -791,6 +981,157 @@ mod tests {
         assert!(effective(&paths).await.is_empty());
     }
 
+    /// Blocks the regression where a merge writes after the scope it was admitted for moved: the
+    /// control facts are the ones the owner recheck reads, and only the stated scope lets a write
+    /// through.
+    #[test]
+    fn a_control_recheck_refuses_every_scope_that_is_no_longer_the_admitted_one() {
+        let observed = |generation: u64| ControlAuthority::Observed {
+            generation,
+            schema_version: Some(1),
+        };
+        assert_eq!(
+            control_recheck_refusal(
+                &observed(GENERATION),
+                Some(true),
+                Some(MODEL),
+                GENERATION,
+                MODEL
+            ),
+            None,
+            "the admitted scope keeps its merge"
+        );
+        assert_eq!(
+            control_recheck_refusal(
+                &observed(GENERATION + 1),
+                Some(true),
+                Some(MODEL),
+                GENERATION,
+                MODEL
+            ),
+            Some(MERGE_CONTROL_GENERATION_CONFLICT_CODE),
+            "a generation that moved refuses the merge"
+        );
+        assert_eq!(
+            control_recheck_refusal(&observed(GENERATION), Some(false), None, GENERATION, MODEL),
+            Some(SCOPE_NOT_INTELLIGENT_CODE),
+            "a scope switched off refuses the merge"
+        );
+        assert_eq!(
+            control_recheck_refusal(&observed(GENERATION), None, None, GENERATION, MODEL),
+            Some(SCOPE_NOT_INTELLIGENT_CODE),
+            "a scope with no switch refuses the merge"
+        );
+        assert_eq!(
+            control_recheck_refusal(
+                &observed(GENERATION),
+                Some(true),
+                Some("model-2"),
+                GENERATION,
+                MODEL
+            ),
+            Some(SCAN_MODEL_UNRESOLVABLE_CODE),
+            "a rebind to another model refuses the merge it did not classify with"
+        );
+        assert_eq!(
+            control_recheck_refusal(&observed(GENERATION), Some(true), None, GENERATION, MODEL),
+            Some(SCAN_MODEL_UNRESOLVABLE_CODE),
+            "a cleared model reference refuses the merge"
+        );
+        assert_eq!(
+            control_recheck_refusal(
+                &ControlAuthority::NotObserved,
+                Some(true),
+                Some(MODEL),
+                GENERATION,
+                MODEL
+            ),
+            Some(SCAN_CONTROL_UNAVAILABLE_CODE),
+            "a record that vanished refuses the merge"
+        );
+        assert_eq!(
+            control_recheck_refusal(
+                &ControlAuthority::Unavailable {
+                    fault: ControlUnavailableFault::Storage
+                },
+                None,
+                None,
+                GENERATION,
+                MODEL
+            ),
+            Some(SCAN_CONTROL_UNAVAILABLE_CODE),
+            "an unreadable record refuses the merge"
+        );
+    }
+
+    /// Blocks the regression where a merge refused by the recheck still applies a rule, records an
+    /// audit entry or removes the proposal it was about.
+    #[tokio::test]
+    async fn a_merge_refused_by_the_recheck_writes_nothing_and_keeps_every_proposal() {
+        let (_fixture, paths) = fixture();
+        let unique = candidate("run the focused test first", 0);
+        let dedup = FakeDedup::all_unique();
+
+        let report = merge_with(
+            &paths,
+            &dedup,
+            &RefusingFence(MERGE_CONTROL_GENERATION_CONFLICT_CODE),
+            std::slice::from_ref(&unique),
+        )
+        .await;
+
+        assert_eq!(report.code, MERGE_CONTROL_GENERATION_CONFLICT_CODE);
+        assert!(report.applied.is_empty(), "nothing is applied");
+        assert!(report.proposals.is_empty());
+        assert_eq!(
+            dedup.calls(),
+            1,
+            "the classification ran before the recheck refused the write"
+        );
+        assert_eq!(
+            state_of(&paths, &unique.candidate_id).await,
+            CandidateState::Pending,
+            "the refusal neither decides nor deletes the proposal"
+        );
+        assert!(effective(&paths).await.is_empty());
+        assert!(
+            merges(&paths).await.is_empty(),
+            "no audit record claims a merge that never happened"
+        );
+    }
+
+    /// Blocks the regression where a merge applies verdicts about a document that moved while the
+    /// model answered: the write is refused as a whole and both writers' proposals stay pending.
+    #[tokio::test]
+    async fn a_merge_refuses_a_document_that_moved_while_the_model_classified() {
+        let (_fixture, paths) = fixture();
+        let unique = candidate("run the focused test first", 0);
+        let arrived = candidate("prefer unit tests", 1);
+        let dedup = FakeDedup::all_unique();
+        let fence = MovingDocumentFence {
+            paths: &paths,
+            scope: scope_id(),
+            extra: arrived.clone(),
+        };
+
+        let report = merge_with(&paths, &dedup, &fence, std::slice::from_ref(&unique)).await;
+
+        assert_eq!(report.code, "source_revision_changed");
+        assert!(report.applied.is_empty(), "nothing is applied");
+        assert!(report.proposals.is_empty());
+        assert_eq!(
+            state_of(&paths, &unique.candidate_id).await,
+            CandidateState::Pending,
+            "the candidate this merge classified stays pending"
+        );
+        assert_eq!(
+            state_of(&paths, &arrived.candidate_id).await,
+            CandidateState::Pending,
+            "the candidate that arrived meanwhile is not removed"
+        );
+        assert!(effective(&paths).await.is_empty());
+        assert!(merges(&paths).await.is_empty());
+    }
     /// Blocks the regression where a failed classification fails the whole merge and loses the
     /// proposals, instead of recording them as proposals with the port's own code.
     #[tokio::test]
