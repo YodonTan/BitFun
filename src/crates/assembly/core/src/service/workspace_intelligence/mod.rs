@@ -130,6 +130,13 @@
 //! revision expectation. Neither module creates a partition, upgrades a v1 record,
 //! derives a scope from a path, shares a record across workspaces or reaches a model.
 //!
+//! The feature-free `context_assembly` module is the WP4.0b-1 contract: which context segments one
+//! request carries, in which order, and under which identity key. It renders no text, places no
+//! `cache_control` breakpoint, creates no store, reads no store, calls no model and performs no
+//! retrieval. It plans nothing for an `Off` or `Baseline` scope and nothing for an ordinary business
+//! session, and approved rules stay in their own projection with only their version facts travelling
+//! with a plan.
+//!
 //! The gated `legacy_preview` module is the read-only WP2.3 preview of the legacy
 //! Memory rows and files. It attributes a row only through the row's own
 //! `workspace_path`, never derives a scope from a path, never creates, repairs or
@@ -350,6 +357,16 @@ pub(crate) mod scoped_read;
 // is shared with `scoped_read` so the written and the parsed codes cannot drift.
 #[allow(dead_code)]
 pub(crate) mod entries_contract;
+// WP4.0b-1 (52A) context-assembly contract: the segment order and the identity key of every segment
+// one request carries, plus the pre-send re-check of the rule version a plan was planned under.
+// Pure like `cognition` and `cursor` - it renders no text, places no `cache_control` breakpoint,
+// creates no store, reads no store, calls no model and performs no retrieval - and feature-free on
+// purpose, because it is a contract rather than a capability slice. The rule-version half already
+// has its consumer: `rules_injection` re-checks a planned tail against it before every send. The
+// segment half still has none - the shared baseline, the session-private increments and the
+// retrieval bypass are later slices.
+#[allow(dead_code)]
+pub(crate) mod context_assembly;
 // WP2.4 human entry IO: the only content writer in the tree. Gated on the commit
 // primitive that owns the merged entries-plus-cursor transaction, and on
 // `agent-runtime` for the Tokio runtime primitives (`tokio::task::spawn_blocking`

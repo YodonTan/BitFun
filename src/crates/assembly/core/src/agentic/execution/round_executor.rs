@@ -1003,6 +1003,11 @@ impl RoundExecutor {
         let max_attempts = Self::MAX_STREAM_ATTEMPTS;
         let mut local_attempt_index = 0usize;
         let mut retry_reason = None;
+        // The credential of the rules tail this request's prompt carries. Every attempt re-reads it
+        // and may replace the prompt it owns, so the request never depends on a process-wide Session
+        // entry that a later assembly, a compaction or an eviction could have moved.
+        #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+        let mut rules_credential = context.rules_credential.clone();
         let (stream_result, send_to_stream_ms, stream_processing_ms, ttft_ms, final_trace_handle) = loop {
             let source = account_source.as_ref();
             let attempt_number = lifecycle.begin_attempt();
@@ -1150,6 +1155,70 @@ impl RoundExecutor {
             }) {
                 request_context.minimum_non_image_input_tokens = 0;
             }
+            // The last controllable point before a request leaves the process. The workspace rules
+            // tail this prompt carries was composed long before this attempt, so the prompt is
+            // re-assembled here on the first send and on every retry, from the tail-less core the
+            // credential carries and under the authorization that is in force now: a revoked rule,
+            // a switched-off scope or a store this host can no longer read never reach the model,
+            // and the round still runs. A request that does not carry the prompt its credential
+            // owns can be neither corrected nor accounted for, so it is abandoned instead of sent.
+            // Nothing is held across the network.
+            #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+            let rules_send_ticket = {
+                use crate::service::workspace_intelligence::rules_injection::{self, SendGate};
+                // The prompt this credential owns is found by identity, never by searching a request
+                // for a tail: a request that does not carry it can neither be corrected nor
+                // accounted for, so it is abandoned before it is opened.
+                let owned = |messages: &[AIMessage], prompt: &str| {
+                    messages.iter().position(|message| {
+                        message.role == "system" && message.content.as_deref() == Some(prompt)
+                    })
+                };
+                match rules_credential.take() {
+                    None => None,
+                    Some(credential) => {
+                        match rules_injection::revalidate_before_send(&credential).await {
+                            SendGate::Send {
+                                ticket,
+                                credential: rechecked,
+                            } => {
+                                if owned(&ai_messages, credential.composed_prompt()).is_none() {
+                                    warn!(
+                                        "Workspace rules prompt is not part of this request; it is not sent: session_id={}",
+                                        context.session_id
+                                    );
+                                    return Err(OpenBitFunError::validation(format!(
+                                        "The request of session {} does not carry the workspace rules prompt it was assembled with",
+                                        context.session_id
+                                    )));
+                                }
+                                rules_credential = Some(rechecked);
+                                Some(ticket)
+                            }
+                            SendGate::Rewrite {
+                                composed,
+                                prompt,
+                                ticket,
+                                credential: rechecked,
+                            } => {
+                                let Some(index) = owned(&ai_messages, &composed) else {
+                                    warn!(
+                                        "Workspace rules prompt is not part of this request; it is not sent: session_id={}",
+                                        context.session_id
+                                    );
+                                    return Err(OpenBitFunError::validation(format!(
+                                        "The request of session {} does not carry the workspace rules prompt it was assembled with",
+                                        context.session_id
+                                    )));
+                                };
+                                ai_messages[index].content = Some(prompt);
+                                rules_credential = Some(rechecked);
+                                ticket
+                            }
+                        }
+                    }
+                }
+            };
             let send_future = ai_client.send_message_stream_once_with_request_context(
                 ai_messages.clone(),
                 tool_definitions.clone(),
@@ -1165,6 +1234,13 @@ impl RoundExecutor {
             };
             let (stream_response, send_to_stream_ms) = match send_result {
                 Ok(response) => {
+                    // The request really reached a model, so the tail it carried is delivered now -
+                    // and only now. A confirmation that arrives after a newer plan or a compaction
+                    // is dropped by the owner instead of rewriting what the model was shown.
+                    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+                    if let Some(ticket) = rules_send_ticket {
+                        crate::service::workspace_intelligence::rules_injection::note_sent(ticket);
+                    }
                     let send_to_stream_ms = elapsed_ms_u64(request_started_at);
                     debug!(
                         "AI stream opened: session_id={}, round_id={}, round_attempt={}, local_retry={}/{}, send_to_stream_ms={}",
@@ -3138,6 +3214,8 @@ pub(super) mod tests {
             terminal_port: None,
             remote_exec_port: None,
             recover_partial_on_cancel: false,
+            #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+            rules_credential: None,
         }
     }
 
@@ -3164,6 +3242,15 @@ pub(super) mod tests {
             Self::with_options(replies, false, Some(seconds))
         }
 
+        /// A fixture that runs `hook` after it recorded a request and before it answers, so a test
+        /// can change the world between two attempts of one round.
+        pub(in crate::agentic::execution) fn with_request_hook(
+            replies: Vec<(u16, String)>,
+            hook: impl Fn(usize) + Send + Sync + 'static,
+        ) -> Self {
+            Self::with_hook(replies, false, None, None, Some(Arc::new(hook)))
+        }
+
         fn with_options(
             replies: Vec<(u16, String)>,
             keep_open: bool,
@@ -3177,6 +3264,16 @@ pub(super) mod tests {
             keep_open: bool,
             retry_after: Option<u64>,
             timing_delays: Option<(Duration, Duration)>,
+        ) -> Self {
+            Self::with_hook(replies, keep_open, retry_after, timing_delays, None)
+        }
+
+        fn with_hook(
+            replies: Vec<(u16, String)>,
+            keep_open: bool,
+            retry_after: Option<u64>,
+            timing_delays: Option<(Duration, Duration)>,
+            hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
         ) -> Self {
             use std::io::{BufRead, Read, Write};
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -3197,6 +3294,7 @@ pub(super) mod tests {
             let opened = opened_streams.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
+            let hooked = hook.clone();
             assert!(!replies.is_empty());
             let thread = std::thread::spawn(move || {
                 while !stopped.load(Ordering::Relaxed) {
@@ -3235,10 +3333,14 @@ pub(super) mod tests {
                     let mut body = vec![0; content_length];
                     reader.read_exact(&mut body).unwrap();
                     let mut requests = captured.lock().unwrap();
+                    let ordinal = requests.len();
                     let index = requests.len().min(replies.len() - 1);
                     requests.push(serde_json::from_slice(&body).unwrap());
                     captured_headers.lock().unwrap().push(request_headers);
                     drop(requests);
+                    if let Some(hook) = &hooked {
+                        hook(ordinal);
+                    }
                     let (status, body) = &replies[index];
                     let content_type = if *status == 200 {
                         "text/event-stream"
@@ -9325,5 +9427,500 @@ pub(super) mod tests {
             dir.path().join("state.json"),
         );
         assert_eq!(next.reservation.binding.model_id, "a");
+    }
+
+    /// One workspace-intelligence scope over its own temporary user root, with one effective rule.
+    ///
+    /// It drives the real anchor, the real control record and the real candidate store, so the
+    /// send boundary is answered by the same reads production performs.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    struct RulesScope {
+        dir: tempfile::TempDir,
+        paths: crate::infrastructure::PathManager,
+        scope: String,
+        workspace: String,
+    }
+
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    async fn rules_scope(workspace: &str) -> RulesScope {
+        use crate::service::workspace_intelligence::host::WorkspaceIntelligenceHost;
+        use crate::service::workspace_intelligence::host_binding::LOCAL_EXECUTION_DOMAIN;
+        use crate::service::workspace_intelligence::scope::{
+            HostExecutionDomainKey, WorkspaceControlScope,
+        };
+        use openbitfun_services_core::workspace_intelligence_host_anchor::{
+            HostAnchorEnsure, HostAnchorStore,
+        };
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::append_human_rule;
+        use openbitfun_services_core::workspace_intelligence_store::{
+            ControlFieldUpdate, ControlGenerationExpectation, WorkspaceIntelligenceControlPatch,
+            WorkspaceIntelligenceStore,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths =
+            crate::infrastructure::PathManager::with_user_root_for_tests(dir.path().join("user"));
+        let anchor = HostAnchorStore::new(WorkspaceIntelligenceHost::anchor_root_for_tests(&paths));
+        let host_id = match anchor.ensure().await.unwrap() {
+            HostAnchorEnsure::Created(anchor) | HostAnchorEnsure::Existing(anchor) => {
+                anchor.host_id().to_owned()
+            }
+        };
+        let host = HostExecutionDomainKey::new(&host_id, LOCAL_EXECUTION_DOMAIN).unwrap();
+        let scope = WorkspaceControlScope::new(&host, workspace).unwrap().as_str();
+        WorkspaceIntelligenceStore::new(paths.workspace_intelligence_control_dir(), vec![1])
+            .update(
+                &scope,
+                ControlGenerationExpectation::Absent,
+                WorkspaceIntelligenceControlPatch {
+                    enabled: ControlFieldUpdate::Set(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        append_human_rule(
+            &paths.workspace_intelligence_rules_candidates_dir(),
+            &scope,
+            workspace,
+            1,
+            "keep the focused test green",
+        )
+        .await
+        .unwrap();
+        RulesScope {
+            dir,
+            paths,
+            scope,
+            workspace: workspace.to_owned(),
+        }
+    }
+
+    /// Turns the switch off (or back on) in the stored control record without moving its
+    /// generation.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    fn set_scope_enabled(paths: &crate::infrastructure::PathManager, enabled: bool) {
+        let mut records: Vec<std::path::PathBuf> = std::fs::read_dir(
+            paths.workspace_intelligence_control_dir(),
+        )
+        .expect("the control root exists")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
+        .collect();
+        records.sort();
+        assert_eq!(records.len(), 1, "exactly one control record");
+        let path = records.pop().unwrap();
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        document["enabled"] = serde_json::Value::Bool(enabled);
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    }
+
+    /// Turns the switch off in the stored control record without moving its generation.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    fn switch_scope_off(paths: &crate::infrastructure::PathManager) {
+        set_scope_enabled(paths, false);
+    }
+
+    /// The system prompt one captured request carried.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    fn system_prompt_of(request: &serde_json::Value) -> String {
+        request["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// One request that carries the real composed prompt, the real workspace and the credential of
+    /// that prompt, exactly as the engine hands it to the round executor.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    fn rules_round_context(
+        scope: &RulesScope,
+        session: &str,
+        credential: crate::service::workspace_intelligence::rules_injection::RulesCredential,
+    ) -> super::RoundContext {
+        let mut context = test_round_context();
+        context.session_id = session.to_owned();
+        context.workspace = Some(crate::agentic::workspace::WorkspaceBinding::new(
+            Some(scope.workspace.clone()),
+            scope.dir.path().to_path_buf(),
+        ));
+        context.rules_credential = Some(credential);
+        context
+    }
+
+    /// Blocks an authorized request reaching a model without its rules, and blocks a delivered tail
+    /// being forgotten: only a request that really reached a model records what the model was shown.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[tokio::test]
+    async fn a_confirmed_send_carries_the_rules_and_records_the_delivery() {
+        let scope = rules_scope("workspace-round-commit").await;
+        let session = "session-round-commit";
+        let (composed, assembled, credential) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                "core".to_owned(),
+                &scope.paths,
+                session,
+                &scope.workspace,
+            )
+            .await;
+        assert!(assembled.text.is_some(), "the prompt carries a rules tail");
+
+        let server = RetryTestServer::new(vec![retry_test_success()]);
+        test_round_executor()
+            .execute_round(
+                server.client(),
+                rules_round_context(&scope, session, credential.expect("a bound scope")),
+                vec![
+                    super::AIMessage::system(composed.clone()),
+                    super::AIMessage::user("Send the turn".into()),
+                ],
+                None,
+                None,
+            )
+            .await
+            .expect("an authorized turn is sent");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            system_prompt_of(&requests[0]),
+            composed,
+            "the request carries the composed prompt"
+        );
+        assert!(system_prompt_of(&requests[0]).contains("keep the focused test green"));
+        drop(requests);
+
+        let (_, next, _) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                "core".to_owned(),
+                &scope.paths,
+                session,
+                &scope.workspace,
+            )
+            .await;
+        assert_eq!(
+            next.appended, None,
+            "the confirmed delivery is remembered, so the next assembly appends nothing"
+        );
+    }
+
+    /// Blocks a revoked rule reaching a model through a prompt that was already assembled, and
+    /// blocks the boundary killing a turn whose authorization moved.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[tokio::test]
+    async fn a_revocation_before_the_send_reassembles_the_prompt_and_the_round_runs() {
+        let scope = rules_scope("workspace-round-revoke").await;
+        let session = "session-round-revoke";
+        let (composed, _, credential) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                "core".to_owned(),
+                &scope.paths,
+                session,
+                &scope.workspace,
+            )
+            .await;
+        assert!(composed.contains("keep the focused test green"));
+
+        // A human withdraws the rule after the prompt was assembled and before the send.
+        let candidate = openbitfun_services_core::workspace_intelligence_rules_candidate_store::read_merge_input(
+            &scope.paths.workspace_intelligence_rules_candidates_dir(),
+            &scope.scope,
+            &scope.workspace,
+        )
+        .await
+        .expect("the store reads")
+        .effective
+        .first()
+        .expect("one effective rule")
+        .candidate_id
+        .clone();
+        openbitfun_services_core::workspace_intelligence_rules_candidate_store::decide_candidate(
+            &scope.paths.workspace_intelligence_rules_candidates_dir(),
+            &scope.scope,
+            &scope.workspace,
+            &candidate,
+            openbitfun_services_core::workspace_intelligence_rules_candidate_store::CandidateDecision::Revoke,
+        )
+        .await
+        .expect("the revoke is recorded");
+
+        let server = RetryTestServer::new(vec![retry_test_success()]);
+        test_round_executor()
+            .execute_round(
+                server.client(),
+                rules_round_context(&scope, session, credential.expect("a bound scope")),
+                vec![
+                    super::AIMessage::system(composed.clone()),
+                    super::AIMessage::user("Send the turn".into()),
+                ],
+                None,
+                None,
+            )
+            .await
+            .expect("a re-assembled prompt still sends");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let sent = system_prompt_of(&requests[0]);
+        assert!(
+            !sent.contains("keep the focused test green"),
+            "the revoked rule never reaches the model: {sent}"
+        );
+        assert!(sent.starts_with("core"), "the tail-less core is kept: {sent}");
+    }
+
+    /// Blocks a switched-off scope still sending the tail its prompt was assembled with.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[tokio::test]
+    async fn a_scope_switched_off_before_the_send_strips_the_tail_and_the_round_runs() {
+        let scope = rules_scope("workspace-round-off").await;
+        let session = "session-round-off";
+        let (composed, _, credential) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                "core".to_owned(),
+                &scope.paths,
+                session,
+                &scope.workspace,
+            )
+            .await;
+        assert!(composed.contains("keep the focused test green"));
+
+        switch_scope_off(&scope.paths);
+
+        let server = RetryTestServer::new(vec![retry_test_success()]);
+        test_round_executor()
+            .execute_round(
+                server.client(),
+                rules_round_context(&scope, session, credential.expect("a bound scope")),
+                vec![
+                    super::AIMessage::system(composed.clone()),
+                    super::AIMessage::user("Send the turn".into()),
+                ],
+                None,
+                None,
+            )
+            .await
+            .expect("a stripped prompt still sends");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            system_prompt_of(&requests[0]),
+            "core",
+            "an off scope carries the tail-less core and nothing else"
+        );
+    }
+
+    /// Blocks a retry sending a tail whose authorization moved while the first attempt failed.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[tokio::test]
+    async fn a_retry_reassembles_the_prompt_before_it_sends_again() {
+        let scope = rules_scope("workspace-round-retry").await;
+        let session = "session-round-retry";
+        let (composed, _, credential) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                "core".to_owned(),
+                &scope.paths,
+                session,
+                &scope.workspace,
+            )
+            .await;
+        assert!(composed.contains("keep the focused test green"));
+
+        let paths = scope.paths.clone();
+        let server = RetryTestServer::with_request_hook(
+            vec![
+                (
+                    429,
+                    json!({"error":{"code":"rate_limit_exceeded","message":"Rate limited"}})
+                        .to_string(),
+                ),
+                retry_test_success(),
+            ],
+            move |ordinal| {
+                if ordinal == 0 {
+                    switch_scope_off(&paths);
+                }
+            },
+        );
+        test_round_executor()
+            .execute_round(
+                server.client(),
+                rules_round_context(&scope, session, credential.expect("a bound scope")),
+                vec![
+                    super::AIMessage::system(composed.clone()),
+                    super::AIMessage::user("Send the turn".into()),
+                ],
+                None,
+                None,
+            )
+            .await
+            .expect("the retry re-assembles instead of failing the turn");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "the retry still reached the provider");
+        assert!(
+            system_prompt_of(&requests[0]).contains("keep the focused test green"),
+            "the first attempt was authorized when it was sent"
+        );
+        assert_eq!(
+            system_prompt_of(&requests[1]),
+            "core",
+            "the retry carries the tail-less core: the tail is no longer authorized"
+        );
+    }
+
+    /// Blocks a request whose prompt the boundary cannot rebind from reaching a model at all.
+    ///
+    /// The boundary replaces the prompt it owns by identity. A request that does not carry that
+    /// prompt cannot be corrected, and the boundary may not guess which message to rewrite: the
+    /// attempt is abandoned before the request is opened, so nothing of an authorization that moved
+    /// can still reach the model.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[tokio::test]
+    async fn a_request_the_boundary_cannot_rebind_never_reaches_a_model() {
+        let scope = rules_scope("workspace-round-unbound").await;
+        let session = "session-round-unbound";
+        let (composed, _, credential) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                "core".to_owned(),
+                &scope.paths,
+                session,
+                &scope.workspace,
+            )
+            .await;
+        let credential = credential.expect("a rules-bound scope answers a credential");
+
+        // The authorization moves, so this attempt must be re-assembled - and the request carries a
+        // prompt this credential does not own, so it cannot be corrected.
+        switch_scope_off(&scope.paths);
+
+        let server = RetryTestServer::new(vec![retry_test_success()]);
+        let error = test_round_executor()
+            .execute_round(
+                server.client(),
+                rules_round_context(&scope, session, credential),
+                vec![
+                    super::AIMessage::system(format!("{composed}\n\n- a tail nobody authorized")),
+                    super::AIMessage::user("Send the turn".into()),
+                ],
+                None,
+                None,
+            )
+            .await
+            .expect_err("a request the boundary cannot rebind is abandoned before it is opened");
+        assert!(
+            server.requests.lock().unwrap().is_empty(),
+            "no request may reach a model when this one cannot be corrected: {error}"
+        );
+    }
+
+    /// Blocks a delivery being recorded for a request that never carried the tail.
+    ///
+    /// A credential asserts that its request carries the prompt it owns. When it does not, the
+    /// boundary cannot prove what the request would deliver, so it neither sends nor confirms.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[tokio::test]
+    async fn a_send_is_never_confirmed_for_a_request_that_does_not_carry_the_tail() {
+        let scope = rules_scope("workspace-round-unowned").await;
+        let session = "session-round-unowned";
+        let (_, _, credential) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                "core".to_owned(),
+                &scope.paths,
+                session,
+                &scope.workspace,
+            )
+            .await;
+        let credential = credential.expect("a rules-bound scope answers a credential");
+
+        let server = RetryTestServer::new(vec![retry_test_success()]);
+        test_round_executor()
+            .execute_round(
+                server.client(),
+                rules_round_context(&scope, session, credential),
+                vec![
+                    super::AIMessage::system("core".to_owned()),
+                    super::AIMessage::user("Send the turn".into()),
+                ],
+                None,
+                None,
+            )
+            .await
+            .expect_err("a request that does not carry the prompt it was bound to is not sent");
+        assert!(
+            server.requests.lock().unwrap().is_empty(),
+            "the boundary may not send a request it cannot account for"
+        );
+
+        let (_, next, _) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                "core".to_owned(),
+                &scope.paths,
+                session,
+                &scope.workspace,
+            )
+            .await;
+        assert!(
+            next.appended.is_some(),
+            "a request that never carried the tail delivered nothing"
+        );
+    }
+
+    /// Blocks a send that carries no tail being recorded as a delivery.
+    ///
+    /// The delivered projection may only move through a request that really carried a tail, so a
+    /// prompt stripped at the boundary leaves the Session exactly as it was.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    #[tokio::test]
+    async fn a_send_that_carries_no_tail_records_no_delivery() {
+        let scope = rules_scope("workspace-round-stripped").await;
+        let session = "session-round-stripped";
+        let (composed, _, credential) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                "core".to_owned(),
+                &scope.paths,
+                session,
+                &scope.workspace,
+            )
+            .await;
+        let credential = credential.expect("a rules-bound scope answers a credential");
+        assert!(composed.contains("keep the focused test green"));
+
+        switch_scope_off(&scope.paths);
+
+        let server = RetryTestServer::new(vec![retry_test_success()]);
+        test_round_executor()
+            .execute_round(
+                server.client(),
+                rules_round_context(&scope, session, credential),
+                vec![
+                    super::AIMessage::system(composed.clone()),
+                    super::AIMessage::user("Send the turn".into()),
+                ],
+                None,
+                None,
+            )
+            .await
+            .expect("a stripped prompt still sends");
+        assert_eq!(
+            system_prompt_of(&server.requests.lock().unwrap()[0]),
+            "core",
+            "the request carried no tail"
+        );
+
+        // The scope is switched back on: a send that carried no tail recorded nothing, so the next
+        // assembly must still answer the whole section instead of an append to text no model read.
+        set_scope_enabled(&scope.paths, true);
+        let (_, next, _) =
+            crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
+                "core".to_owned(),
+                &scope.paths,
+                session,
+                &scope.workspace,
+            )
+            .await;
+        assert!(
+            next.appended.is_some(),
+            "a request that carried no tail delivered nothing"
+        );
     }
 }

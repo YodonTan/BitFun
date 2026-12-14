@@ -997,20 +997,50 @@ async fn an_automatic_compaction_resets_the_delivered_rules_projection() {
     let messages = messages();
     let session = prefetch_session(&engine, temp.path(), &messages).await;
 
+    // One turn is only delivered once its request really reached a model, so a turn this fixture
+    // sends is composed and then confirmed at the send boundary.
+    async fn sent_turn(
+        paths: &crate::infrastructure::PathManager,
+        session: &str,
+    ) -> (String, rules_injection::RulesTail) {
+        let (composed, tail, credential) =
+            rules_injection::system_prompt_with_rules(CORE.to_owned(), paths, session, WORKSPACE)
+                .await;
+        let Some(credential) = credential else {
+            return (composed, tail);
+        };
+        // The boundary re-assembles the prompt under the authorization in force and answers what
+        // this request really carries; the delivery is recorded from the ticket it answers.
+        match rules_injection::revalidate_before_send(&credential).await {
+            rules_injection::SendGate::Send { ticket, .. } => {
+                assert!(
+                    rules_injection::note_sent(ticket),
+                    "a confirmed send records the delivery"
+                );
+                (composed, tail)
+            }
+            rules_injection::SendGate::Rewrite { prompt, ticket, .. } => {
+                if let Some(ticket) = ticket {
+                    assert!(
+                        rules_injection::note_sent(ticket),
+                        "a re-assembled send records what it delivered"
+                    );
+                }
+                (prompt, tail)
+            }
+        }
+    }
+
     // One online turn delivers the section and remembers it as delivered: the turn after it has
     // nothing new to append, which is the state a compaction has to discard.
-    let (first_prompt, first) =
-        rules_injection::system_prompt_with_rules(CORE.to_owned(), &paths, &session, WORKSPACE)
-            .await;
+    let (first_prompt, first) = sent_turn(&paths, &session).await;
     assert_eq!(
         first.code, PROJECTION_COMPLETE_CODE,
         "the first delivery is the whole section"
     );
     assert!(first_prompt.contains("run the focused test first"));
     assert!(first_prompt.contains("prefer unit tests"));
-    let (_, quiet) =
-        rules_injection::system_prompt_with_rules(CORE.to_owned(), &paths, &session, WORKSPACE)
-            .await;
+    let (_, quiet) = sent_turn(&paths, &session).await;
     assert_eq!(
         quiet.code, NOTHING_TO_APPEND_CODE,
         "the Session is in the delivered state before the compaction"
@@ -1036,9 +1066,7 @@ async fn an_automatic_compaction_resets_the_delivered_rules_projection() {
     );
 
     // The next assembly rebuilds the section at the front from the currently effective set alone.
-    let (second_prompt, second) =
-        rules_injection::system_prompt_with_rules(CORE.to_owned(), &paths, &session, WORKSPACE)
-            .await;
+    let (second_prompt, second) = sent_turn(&paths, &session).await;
     assert_eq!(
         second.code, PROJECTION_COMPLETE_CODE,
         "an automatic compaction is a rebuild, not an append over the summary"
@@ -1065,11 +1093,124 @@ async fn an_automatic_compaction_resets_the_delivered_rules_projection() {
 
     // The rebuilt section is what the Session has been shown now, so the turn after it appends
     // nothing: a refactor that kept the old delivered state would append here.
-    let (_, next) =
+    let (_, next, _) =
         rules_injection::system_prompt_with_rules(CORE.to_owned(), &paths, &session, WORKSPACE)
             .await;
     assert_eq!(
         next.code, NOTHING_TO_APPEND_CODE,
         "the delivered state was reset to the rebuilt section"
+    );
+}
+
+/// Blocks a compaction summary request carrying this turn's workspace rules tail, and blocks that
+/// send being recorded as a conversation delivery.
+///
+/// The request this drives is the real one `CompressionJob` opens: a summary is not a projection, so
+/// it carries the tail-less core of the turn that triggered it and the rules reach a model only
+/// through a turn. Nothing about that send may move the delivered projection, because no model was
+/// shown the rules as part of this conversation.
+#[cfg(all(
+    feature = "workspace-intelligence-host",
+    feature = "agent-runtime",
+    feature = "test-support"
+))]
+#[tokio::test]
+async fn a_compression_summary_request_carries_no_rules_tail_and_records_no_delivery() {
+    use crate::service::workspace_intelligence::host_fixture::{
+        enable_workspace, seed_local_workspace, test_path_manager,
+    };
+    use crate::service::workspace_intelligence::rules_injection;
+    use openbitfun_services_core::workspace_intelligence_rules_candidate_store::append_human_rule;
+
+    const WORKSPACE: &str = "workspace-summary-request";
+    const SESSION: &str = "session-summary-request";
+    const RULE: &str = "keep the focused test green";
+
+    let (_temp, engine) = engine();
+    let user_root = _temp.path().join("summary-rules");
+    std::fs::create_dir_all(&user_root).unwrap();
+    let paths = test_path_manager(&user_root);
+    seed_local_workspace(&paths, WORKSPACE, &_temp.path().join("summary-workspace"))
+        .await
+        .expect("one local workspace");
+    enable_workspace(&paths, WORKSPACE)
+        .await
+        .expect("the scope enables");
+    let scope = crate::service::workspace_intelligence::scoped_read_io::resolve_scope_handle(
+        &paths, WORKSPACE,
+    )
+    .await
+    .expect("the scope resolves")
+    .1
+    .as_str()
+    .to_owned();
+    append_human_rule(
+        &paths.workspace_intelligence_rules_candidates_dir(),
+        &scope,
+        WORKSPACE,
+        1,
+        RULE,
+    )
+    .await
+    .expect("the human rule is recorded");
+
+    // The turn this compression belongs to really composed a rules tail.
+    let (composed, _, credential) =
+        rules_injection::system_prompt_with_rules("core".to_owned(), &paths, SESSION, WORKSPACE)
+            .await;
+    assert!(
+        composed.contains(RULE),
+        "the turn's prompt carries the rules in force: {composed}"
+    );
+    let scaffold = TurnPromptScaffold {
+        system_prompt_message: Message::system(composed.clone()),
+        prepended_prompt_reminders: PrependedPromptReminders::default(),
+        core_system_prompt: "core".to_owned(),
+        #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+        rules_credential: credential,
+    };
+
+    let mut conversation = messages();
+    conversation[0] = Message::system(composed.clone());
+    let (projected, _) = ExecutionEngine::compression_runtime_messages(&conversation, &scaffold);
+
+    let server = RetryTestServer::new(vec![retry_test_success()]);
+    let job = CompressionJob::new(
+        engine.context_compressor.clone(),
+        SESSION,
+        128_000,
+        ContextCompressor::DEFAULT_RECENT_CONTEXT_TOKENS,
+        CompressionModelSummaryInput {
+            ai_client: server.client(),
+            model_request_context: &ModelRequestContext::default(),
+            runtime_messages: &projected,
+            dialog_turn_id: "turn",
+            workspace: None,
+            workspace_services: None,
+            tool_definitions: &None,
+            prepended_prompt_reminders: &PrependedPromptReminders::default(),
+            primary_supports_image_understanding: false,
+            trace_config: None,
+        },
+    );
+    job.run_manual().await.expect("the summary request runs");
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "one summary request reached the provider");
+    let wire = requests[0].to_string();
+    assert!(
+        !wire.contains(RULE),
+        "a summary request carries no workspace rule: {wire}"
+    );
+    drop(requests);
+
+    // The compression send is not a conversation delivery: the assembly this turn planned was never
+    // sent to a turn, so the next assembly still answers the whole section.
+    let (_, next, _) =
+        rules_injection::system_prompt_with_rules("core".to_owned(), &paths, SESSION, WORKSPACE)
+            .await;
+    assert!(
+        next.appended.is_some(),
+        "a compression send delivered nothing to the conversation"
     );
 }

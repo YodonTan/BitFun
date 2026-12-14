@@ -422,6 +422,14 @@ struct CompressionRuntimeScaffold {
 struct TurnPromptScaffold {
     system_prompt_message: Message,
     prepended_prompt_reminders: PrependedPromptReminders,
+    /// The tail-less core this scaffold was composed from. A request that must not carry this turn's
+    /// rules tail - a compaction summary - sends this instead of the composed prompt.
+    core_system_prompt: String,
+    /// The credential of the workspace rules tail this scaffold carries, when it carries one. It
+    /// travels with the scaffold into the request that will carry the prompt.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    rules_credential:
+        Option<crate::service::workspace_intelligence::rules_injection::RulesCredential>,
 }
 
 #[derive(Debug, Clone)]
@@ -658,6 +666,9 @@ struct TurnPromptScaffoldInput<'a> {
     model_name: &'a str,
     current_agent: &'a dyn crate::agentic::agents::Agent,
     context: &'a ExecutionContext,
+    /// Whether this scaffold carries this turn's workspace rules tail. A conversation stage does; a
+    /// compaction summary stage does not, because a summary is not a projection.
+    compose_workspace_rules: bool,
 }
 
 struct FinalizeRoundInput<'a> {
@@ -679,6 +690,10 @@ struct FinalizeRoundInput<'a> {
         Option<Arc<dyn crate::infrastructure::ai::account_client_source::AccountClientSource>>,
     channel_client_source:
         Option<Arc<crate::infrastructure::ai::channel_client_source::ChannelClientSource>>,
+    /// The credential of the rules tail the finalize request carries, when it carries one.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    rules_credential:
+        Option<crate::service::workspace_intelligence::rules_injection::RulesCredential>,
 }
 
 #[path = "compression_job.rs"]
@@ -1934,12 +1949,13 @@ impl ExecutionEngine {
         input: TurnPromptScaffoldInput<'_>,
     ) -> OpenBitFunResult<TurnPromptScaffold> {
         debug!(
-            "Resolving turn prompt scaffold: session_id={}, turn_id={}, stage={}, agent={}, model={}",
+            "Resolving turn prompt scaffold: session_id={}, turn_id={}, stage={}, agent={}, model={}, workspace_rules={}",
             input.context.session_id,
             input.context.dialog_turn_id,
             input.stage,
             input.current_agent.name(),
-            input.model_name
+            input.model_name,
+            input.compose_workspace_rules
         );
 
         let prompt_context = Self::build_prompt_context(
@@ -1966,8 +1982,12 @@ impl ExecutionEngine {
                 None,
             )
             .await?;
-        let system_prompt = self
-            .with_workspace_rules(
+        let core_system_prompt = system_prompt.clone();
+        // A compaction summary is not a conversation delivery: it carries the core alone, binds no
+        // credential and plans nothing, so the rules reach a model only through a turn.
+        #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+        let (system_prompt, rules_credential) = if input.compose_workspace_rules {
+            self.with_workspace_rules(
                 system_prompt,
                 &input.context.session_id,
                 input
@@ -1976,7 +1996,10 @@ impl ExecutionEngine {
                     .as_ref()
                     .and_then(|workspace| workspace.workspace_id.as_deref()),
             )
-            .await;
+            .await
+        } else {
+            (system_prompt, None)
+        };
 
         Self::log_turn_prompt_scaffold(
             &input.context.session_id,
@@ -1989,6 +2012,9 @@ impl ExecutionEngine {
         Ok(TurnPromptScaffold {
             system_prompt_message: Message::system(system_prompt),
             prepended_prompt_reminders,
+            core_system_prompt,
+            #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+            rules_credential,
         })
     }
 
@@ -2000,6 +2026,9 @@ impl ExecutionEngine {
     /// entry can never hand a turn a rules section that contradicts the effective set, because the
     /// section is recomputed from a fresh read on every assembly.
     ///
+    /// The credential that comes back binds the composed prompt to the request it belongs to: the
+    /// send boundary re-assembles it from the tail-less core under the authorization in force.
+    ///
     /// A turn with no workspace, and a build without the workspace intelligence host, answer the
     /// core unchanged and read nothing.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
@@ -2008,12 +2037,15 @@ impl ExecutionEngine {
         core: String,
         session_id: &str,
         workspace_id: Option<&str>,
-    ) -> String {
+    ) -> (
+        String,
+        Option<crate::service::workspace_intelligence::rules_injection::RulesCredential>,
+    ) {
         let Some(workspace_id) = workspace_id else {
-            return core;
+            return (core, None);
         };
         let paths = self.session_manager.path_manager();
-        let (prompt, tail) =
+        let (prompt, tail, credential) =
             crate::service::workspace_intelligence::rules_injection::system_prompt_with_rules(
                 core,
                 paths.as_ref(),
@@ -2027,18 +2059,7 @@ impl ExecutionEngine {
                 session_id, tail.code
             );
         }
-        prompt
-    }
-
-    /// A build without the workspace intelligence host composes no rules tail.
-    #[cfg(not(all(feature = "workspace-intelligence-host", feature = "agent-runtime")))]
-    async fn with_workspace_rules(
-        &self,
-        core: String,
-        _session_id: &str,
-        _workspace_id: Option<&str>,
-    ) -> String {
-        core
+        (prompt, credential)
     }
 
     fn log_turn_prompt_scaffold(
@@ -2092,6 +2113,29 @@ impl ExecutionEngine {
             }
             _ => messages.insert(0, scaffold.system_prompt_message.clone()),
         }
+    }
+
+    /// The conversation a compaction request may see, and the system prompt it carries: this turn's
+    /// system prompt without the rules tail it composed.
+    ///
+    /// A summary is not a projection - the compaction discards the delivered text and the next
+    /// assembly rebuilds the currently effective set at the front - so the summary request carries the
+    /// tail-less core alone. The head message keeps its identity: only its content changes, so
+    /// compression planning, prefetch admission and context rebasing still compare the same ordered
+    /// message ids.
+    fn compression_runtime_messages(
+        messages: &[Message],
+        scaffold: &TurnPromptScaffold,
+    ) -> (Vec<Message>, Message) {
+        let mut projected = messages.to_vec();
+        let system_prompt_message = match projected.first_mut() {
+            Some(first_message) if first_message.role == MessageRole::System => {
+                first_message.content = MessageContent::Text(scaffold.core_system_prompt.clone());
+                first_message.clone()
+            }
+            _ => Message::system(scaffold.core_system_prompt.clone()),
+        };
+        (projected, system_prompt_message)
     }
 
     /// Use the same tool visibility policy as the execution manifest. Image
@@ -2485,6 +2529,8 @@ impl ExecutionEngine {
             terminal_port: input.context.terminal_port.clone(),
             remote_exec_port: input.context.remote_exec_port.clone(),
             recover_partial_on_cancel: input.context.recover_partial_on_cancel,
+            #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+            rules_credential: input.rules_credential.clone(),
         };
 
         self.round_executor
@@ -3030,6 +3076,7 @@ impl ExecutionEngine {
                 tool_listing_sections,
                 runtime_context_needs,
                 stage: "compression_scaffold",
+                compose_workspace_rules: false,
             })
             .await?;
 
@@ -3962,6 +4009,7 @@ impl ExecutionEngine {
                 tool_listing_sections: tool_listing_sections.clone(),
                 runtime_context_needs,
                 stage: "turn_start",
+                compose_workspace_rules: true,
             })
             .await?;
 
@@ -4442,6 +4490,7 @@ impl ExecutionEngine {
                             tool_listing_sections: tool_listing_sections.clone(),
                             runtime_context_needs,
                             stage: "round_model_switch",
+                            compose_workspace_rules: true,
                         })
                         .await?;
                     Self::apply_turn_prompt_scaffold_to_messages(
@@ -4572,6 +4621,7 @@ impl ExecutionEngine {
                             tool_listing_sections: tool_listing_sections.clone(),
                             runtime_context_needs,
                             stage: "model_pool_switch",
+                            compose_workspace_rules: true,
                         })
                         .await?;
                 }
@@ -4734,6 +4784,10 @@ impl ExecutionEngine {
                         ai_client.as_ref(),
                     )
                     .await;
+                    // A speculative summary is the same request the formal one sends: it carries the
+                    // tail-less core of this turn, never its rules tail.
+                    let (compression_messages, _) =
+                        Self::compression_runtime_messages(&messages, &turn_prompt_scaffold);
                     let job = CompressionJob::new(
                         self.context_compressor.clone(),
                         &context.session_id,
@@ -4742,7 +4796,7 @@ impl ExecutionEngine {
                         CompressionModelSummaryInput {
                             ai_client: ai_client.clone(),
                             model_request_context: &model_request_context,
-                            runtime_messages: &messages,
+                            runtime_messages: &compression_messages,
                             dialog_turn_id: &context.dialog_turn_id,
                             workspace: context.workspace.as_ref(),
                             workspace_services: context.workspace_services.as_ref(),
@@ -4787,17 +4841,19 @@ impl ExecutionEngine {
                     token_pressure.usage_ratio * 100.0
                 );
 
+                let (compression_messages, compression_system_prompt) =
+                    Self::compression_runtime_messages(&messages, &turn_prompt_scaffold);
                 match self
                     .compress_messages(
                         &context.session_id,
                         &context.dialog_turn_id,
                         "auto",
-                        messages.clone(),
+                        compression_messages,
                         token_pressure,
                         baseline_ai_client.clone(),
                         &model_request_context,
                         &tool_definitions,
-                        turn_prompt_scaffold.system_prompt_message.clone(),
+                        compression_system_prompt,
                         &turn_prompt_scaffold.prepended_prompt_reminders,
                         baseline_supports_image_understanding,
                         context.workspace.as_ref(),
@@ -4833,6 +4889,7 @@ impl ExecutionEngine {
                                 tool_listing_sections: tool_listing_sections.clone(),
                                 runtime_context_needs,
                                 stage: "after_context_compression",
+                                compose_workspace_rules: true,
                             })
                             .await?;
                         Self::apply_turn_prompt_scaffold_to_messages(
@@ -4976,6 +5033,8 @@ impl ExecutionEngine {
                 terminal_port: context.terminal_port.clone(),
                 remote_exec_port: context.remote_exec_port.clone(),
                 recover_partial_on_cancel: context.recover_partial_on_cancel,
+                #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+                rules_credential: turn_prompt_scaffold.rules_credential.clone(),
             };
             if let Some(selected) = active_round_model.as_mut() {
                 ai_client = selected.client.install(&mut round_context);
@@ -5131,17 +5190,19 @@ impl ExecutionEngine {
                         Self::MAX_MAIN_CONTEXT_OVERFLOW_RECOVERIES,
                         err
                     );
+                    let (compression_messages, compression_system_prompt) =
+                        Self::compression_runtime_messages(&messages, &turn_prompt_scaffold);
                     match self
                         .compress_messages(
                             &context.session_id,
                             &context.dialog_turn_id,
                             "context_overflow_recovery",
-                            messages.clone(),
+                            compression_messages,
                             send_pressure,
                             baseline_ai_client.clone(),
                             &model_request_context,
                             &tool_definitions,
-                            turn_prompt_scaffold.system_prompt_message.clone(),
+                            compression_system_prompt,
                             &turn_prompt_scaffold.prepended_prompt_reminders,
                             baseline_supports_image_understanding,
                             context.workspace.as_ref(),
@@ -5185,6 +5246,7 @@ impl ExecutionEngine {
                                     tool_listing_sections: tool_listing_sections.clone(),
                                     runtime_context_needs,
                                     stage: "after_context_overflow_recovery",
+                                    compose_workspace_rules: true,
                                 })
                                 .await?;
                             Self::apply_turn_prompt_scaffold_to_messages(
@@ -5925,6 +5987,8 @@ impl ExecutionEngine {
                         reminder_text: finalize_reminder,
                         tool_definitions: tool_definitions.clone(),
                         context_window,
+                        #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+                        rules_credential: turn_prompt_scaffold.rules_credential.clone(),
                     })
                     .await?;
 
@@ -5959,6 +6023,8 @@ impl ExecutionEngine {
                             reminder_text: finalize_reminder,
                             tool_definitions: tool_definitions.clone(),
                             context_window,
+                            #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+                            rules_credential: turn_prompt_scaffold.rules_credential.clone(),
                         })
                         .await?;
                     if !retry_result.had_assistant_text
@@ -8499,6 +8565,9 @@ mod tests {
         let scaffold = TurnPromptScaffold {
             system_prompt_message: Message::system("new system prompt".to_string()),
             prepended_prompt_reminders: PrependedPromptReminders::default(),
+            core_system_prompt: "new system prompt".to_string(),
+            #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+            rules_credential: None,
         };
         let mut messages = vec![
             Message::system("old system prompt".to_string()),
@@ -8518,6 +8587,9 @@ mod tests {
         let scaffold = TurnPromptScaffold {
             system_prompt_message: Message::system("new system prompt".to_string()),
             prepended_prompt_reminders: PrependedPromptReminders::default(),
+            core_system_prompt: "new system prompt".to_string(),
+            #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+            rules_credential: None,
         };
         let mut messages = vec![Message::user("hello".to_string())];
 
@@ -9288,8 +9360,10 @@ mod tests {
         }
         let withdrawn = approved[1].clone();
 
-        // The first assembly delivers both rules and the Session is remembered as having seen them.
-        let (first, first_tail) = rules_injection::system_prompt_with_rules(
+        // The first assembly plans both rules for a prompt this fixture never sends: the Session is
+        // therefore not remembered as having seen them, which is exactly the state a compaction has
+        // to discard.
+        let (first, first_tail, _) = rules_injection::system_prompt_with_rules(
             CORE.to_owned(),
             &paths,
             SESSION,
@@ -9342,7 +9416,7 @@ mod tests {
 
         // The next assembly rebuilds at the front: the withdrawn rule is gone from the text a model
         // would read, and nothing is appended to the section the summary replaced.
-        let (second, second_tail) = rules_injection::system_prompt_with_rules(
+        let (second, second_tail, _) = rules_injection::system_prompt_with_rules(
             CORE.to_owned(),
             &paths,
             SESSION,
@@ -9393,6 +9467,236 @@ mod tests {
         assert!(
             replaced < invalidated && invalidated < reset,
             "the projection reset follows the context replacement and the cache invalidation"
+        );
+    }
+
+    /// Diagnostic: pins where the rules tail is composed and where the last controllable send
+    /// boundary really is.
+    ///
+    /// The tail is composed once per scaffold stage, and the request is sent much later: inside the
+    /// round executor's attempt loop, which also owns the retries after a channel or account
+    /// failure. Streaming starts at that send, so this attempt loop - not the assembly - is the
+    /// last place that can still refuse a prompt.
+    #[test]
+    fn the_rules_tail_is_composed_per_scaffold_stage_and_sent_from_the_attempt_loop() {
+        let engine = include_str!("execution_engine.rs");
+        // Production only: the test modules below declare their own calls.
+        let production = engine
+            .split("#[path = \"compression_tests.rs\"]")
+            .next()
+            .expect("the source reads");
+        for stage in [
+            "turn_start",
+            "round_model_switch",
+            "model_pool_switch",
+            "after_context_compression",
+            "after_context_overflow_recovery",
+        ] {
+            assert!(
+                production.contains(&format!("stage: \"{stage}\"")),
+                "the {stage} stage composes a rules tail"
+            );
+        }
+        assert!(
+            production.contains("stage: \"compression_scaffold\""),
+            "the compaction stage resolves its own scaffold"
+        );
+        assert!(
+            production.contains("compose_workspace_rules: false,"),
+            "a compaction summary carries the tail-less core alone"
+        );
+        assert!(
+            production.contains("with_workspace_rules("),
+            "the scaffold is what carries the rules tail"
+        );
+
+        let round = include_str!("round_executor.rs");
+        let attempt = round
+            .find("let attempt_number = lifecycle.begin_attempt();")
+            .expect("the round loops over attempts");
+        let cancelled = round
+            .find("if cancel_token.is_cancelled() {")
+            .expect("a cancel is checked before an attempt");
+        let send = round
+            .find("let send_future = ai_client.send_message_stream_once_with_request_context(")
+            .expect("the attempt sends through the adapter");
+        assert!(
+            attempt < cancelled && cancelled < send,
+            "the cancel check is the last gate before the send of an attempt"
+        );
+    }
+
+    /// Blocks a rules tail reaching a model after its rule was withdrawn.
+    ///
+    /// A revoke, a cancel or an off switch between the assembly and the send must be visible at
+    /// the boundary that can still refuse the request. That boundary is the attempt loop, which
+    /// also owns the retries: a re-check placed in the engine would not cover a retry that reuses
+    /// an already assembled prompt. The behavioural cases in `round_executor::tests` drive this
+    /// boundary; this pins that the loop really owns both halves of it.
+    #[test]
+    fn the_send_boundary_rechecks_before_every_attempt_and_confirms_after_the_send() {
+        let round = include_str!("round_executor.rs");
+        let send = round
+            .find("let send_future = ai_client.send_message_stream_once_with_request_context(")
+            .expect("the attempt sends through the adapter");
+        let recheck = round.find("rules_injection::revalidate_before_send(");
+        assert!(
+            recheck.is_some_and(|index| index < send),
+            "the attempt loop must re-read the effective rules before it sends, so a rule withdrawn \
+             after the assembly never reaches the model"
+        );
+        let confirm = round.find("rules_injection::note_sent(");
+        assert!(
+            confirm.is_some_and(|index| index > send),
+            "a request that reached a model is what records the delivery"
+        );
+    }
+
+    /// Blocks a compaction request carrying this turn's workspace rules tail.
+    ///
+    /// A summary is not a projection: the compaction discards the delivered text and the next
+    /// assembly rebuilds the currently effective set at the front. A compression request therefore
+    /// carries the tail-less core alone, binds no credential and plans no delivery - the rules reach
+    /// a model only through a turn, and a compression send is never a conversation delivery.
+    #[cfg(all(
+        feature = "workspace-intelligence-host",
+        feature = "agent-runtime",
+        feature = "test-support"
+    ))]
+    #[tokio::test]
+    async fn the_compression_scaffold_carries_the_tail_less_core_and_binds_no_credential() {
+        use crate::service::workspace_intelligence::host_fixture::{
+            enable_workspace, seed_local_workspace,
+        };
+        use crate::service::workspace_intelligence::rules_injection;
+        use openbitfun_services_core::workspace_intelligence_rules_candidate_store::append_human_rule;
+
+        const WORKSPACE: &str = "workspace-compression-scaffold";
+        const SESSION: &str = "session-compression-scaffold";
+        const RULE: &str = "keep the focused test green";
+
+        let (temp, engine) = super::compression_tests::engine();
+        let paths = engine.session_manager.path_manager();
+        let workspace_root = temp.path().join("wi-scaffold");
+        seed_local_workspace(&paths, WORKSPACE, &workspace_root)
+            .await
+            .expect("one local workspace");
+        enable_workspace(&paths, WORKSPACE)
+            .await
+            .expect("the scope enables");
+        let scope = crate::service::workspace_intelligence::scoped_read_io::resolve_scope_handle(
+            &paths, WORKSPACE,
+        )
+        .await
+        .expect("the scope resolves")
+        .1
+        .as_str()
+        .to_owned();
+        append_human_rule(
+            &paths.workspace_intelligence_rules_candidates_dir(),
+            &scope,
+            WORKSPACE,
+            1,
+            RULE,
+        )
+        .await
+        .expect("the human rule is recorded");
+
+        let agent_registry = super::get_agent_registry();
+        agent_registry.load_custom_agents(Some(WORKSPACE)).await;
+        let agent = agent_registry
+            .get_agent("Standard", Some(WORKSPACE))
+            .expect("the agent");
+        let context = crate::agentic::execution::types::ExecutionContext {
+            session_id: SESSION.to_owned(),
+            dialog_turn_id: "turn-compression-scaffold".to_owned(),
+            turn_index: 0,
+            agent_type: "Standard".to_owned(),
+            workspace: Some(WorkspaceBinding::new(
+                Some(WORKSPACE.to_owned()),
+                workspace_root.clone(),
+            )),
+            context: HashMap::new(),
+            subagent_parent_info: None,
+            permission_delegation: None,
+            permission_runtime_ceiling: None,
+            delegation_policy: openbitfun_runtime_ports::DelegationPolicy::top_level(),
+            runtime_tool_restrictions: ToolRuntimeRestrictions::default(),
+            workspace_services: None,
+            terminal_port: None,
+            remote_exec_port: None,
+            round_injection: None,
+            emit_lifecycle_events: false,
+            recover_partial_on_cancel: false,
+        };
+        let prompt_of = |message: &Message| {
+            crate::util::types::Message::from(message)
+                .content
+                .unwrap_or_default()
+        };
+
+        let compression = engine
+            .resolve_turn_prompt_scaffold(super::TurnPromptScaffoldInput {
+                context: &context,
+                current_agent: agent.as_ref(),
+                model_name: "test-model",
+                supports_image_understanding: false,
+                tool_listing_sections: ToolListingSections::default(),
+                runtime_context_needs: super::RuntimeContextNeeds::default(),
+                stage: "compression_scaffold",
+                compose_workspace_rules: false,
+            })
+            .await
+            .expect("the compression scaffold resolves");
+        let compression_prompt = prompt_of(&compression.system_prompt_message);
+        assert!(
+            !compression_prompt.contains(RULE),
+            "a summary request carries no workspace rule: {compression_prompt}"
+        );
+        assert_eq!(
+            compression_prompt, compression.core_system_prompt,
+            "a summary request carries the tail-less core alone"
+        );
+        assert!(
+            compression.rules_credential.is_none(),
+            "a summary request binds no credential, so it has nothing to confirm"
+        );
+        assert!(
+            rules_injection::installed()
+                .latest_ticket(SESSION)
+                .is_none(),
+            "a compression scaffold plans no delivery"
+        );
+
+        let conversation = engine
+            .resolve_turn_prompt_scaffold(super::TurnPromptScaffoldInput {
+                context: &context,
+                current_agent: agent.as_ref(),
+                model_name: "test-model",
+                supports_image_understanding: false,
+                tool_listing_sections: ToolListingSections::default(),
+                runtime_context_needs: super::RuntimeContextNeeds::default(),
+                stage: "turn_start",
+                compose_workspace_rules: true,
+            })
+            .await
+            .expect("the turn scaffold resolves");
+        let conversation_prompt = prompt_of(&conversation.system_prompt_message);
+        assert!(
+            conversation_prompt.contains(RULE),
+            "a turn carries the rules in force: {conversation_prompt}"
+        );
+        assert!(
+            conversation_prompt.starts_with(&conversation.core_system_prompt),
+            "the core stays the prefix of the turn prompt"
+        );
+        assert!(
+            conversation.rules_credential.is_some(),
+            "a turn that carries a tail binds the request that will carry it"
+        );
+        assert_eq!(
+            conversation.core_system_prompt, compression.core_system_prompt,
+            "both stages build on the same core"
         );
     }
 }

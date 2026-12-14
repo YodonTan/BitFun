@@ -13,7 +13,8 @@
 use super::*;
 
 use crate::service::workspace_intelligence::rules_injection::{
-    append_rules_tail, note_compaction, system_prompt_with_rules, DeliveredRules, RulesTail,
+    append_rules_tail, installed, note_compaction, note_sent, revalidate_before_send,
+    system_prompt_with_rules, DeliveredRules, RulesCredential, RulesTail, SendGate,
     MAX_TRACKED_SESSIONS, RULES_SCOPE_OFF_CODE, RULES_STORE_REFUSED_CODE,
 };
 use crate::service::workspace_intelligence::rules_projection::{
@@ -162,8 +163,48 @@ impl Scope {
             .expect("the human rule is recorded");
     }
 
-    /// Composes one turn's system prompt for this scope.
+    /// Composes one turn's system prompt for this scope and confirms it at the send boundary.
+    ///
+    /// A turn that reaches a model is the only one that delivers: the boundary re-assembles the
+    /// prompt under the authorization in force, exactly as the round executor does before it opens
+    /// a request, and the delivery is recorded from the ticket that boundary answers.
     async fn prompt(&self, session_id: &str, core: &str) -> (String, RulesTail) {
+        let (composed, tail, credential) = self.compose_with_credential(session_id, core).await;
+        let Some(credential) = credential else {
+            return (composed, tail);
+        };
+        match revalidate_before_send(&credential).await {
+            SendGate::Send { ticket, .. } => {
+                assert!(
+                    note_sent(ticket),
+                    "a confirmed send records the delivery"
+                );
+                (composed, tail)
+            }
+            SendGate::Rewrite { prompt, ticket, .. } => {
+                if let Some(ticket) = ticket {
+                    assert!(
+                        note_sent(ticket),
+                        "a re-assembled send records what it delivered"
+                    );
+                }
+                (prompt, tail)
+            }
+        }
+    }
+
+    /// Composes one turn's system prompt without sending it.
+    async fn compose(&self, session_id: &str, core: &str) -> (String, RulesTail) {
+        let (prompt, tail, _) = self.compose_with_credential(session_id, core).await;
+        (prompt, tail)
+    }
+
+    /// Composes one turn's system prompt and answers the credential that binds it to its request.
+    async fn compose_with_credential(
+        &self,
+        session_id: &str,
+        core: &str,
+    ) -> (String, RulesTail, Option<RulesCredential>) {
         system_prompt_with_rules(
             core.to_owned(),
             self.fixture.paths.as_ref(),
@@ -853,8 +894,256 @@ async fn the_delivered_memory_is_bounded() {
         "the memory evicts instead of growing without limit"
     );
     // The most recent Session is still tracked: eviction removes the least recently used entries.
+    // A delivery is only recorded once a send confirms it, so the last Session is confirmed first.
+    let ticket = memory
+        .latest_ticket("session-bounded-127")
+        .expect("the last Session keeps its plan");
+    assert!(memory.note_sent(ticket));
     assert_eq!(
         memory.plan("session-bounded-127", &effective, 1).code,
         NOTHING_TO_APPEND_CODE
+    );
+}
+
+/// Blocks an assembly that never reached a model being remembered as delivered.
+#[tokio::test]
+async fn an_assembly_that_was_never_sent_delivers_the_section_again() {
+    let scope = intelligent().await;
+    scope.approve("keep the focused test green").await;
+
+    let (_, first) = scope.compose("session-inject-unsent", CORE).await;
+    let (_, second) = scope.compose("session-inject-unsent", CORE).await;
+
+    assert_eq!(first.code, PROJECTION_COMPLETE_CODE);
+    assert_eq!(
+        second.appended, first.appended,
+        "a turn that never reached a model delivered nothing, so the next one still answers the whole section"
+    );
+}
+
+/// Blocks naming a rule the model never read.
+#[tokio::test]
+async fn a_rule_revoked_before_the_send_is_never_named_to_the_model() {
+    let scope = intelligent().await;
+    let id = scope.approve("keep the focused test green").await;
+    let (_, assembled) = scope.compose("session-inject-revoked", CORE).await;
+    assert!(assembled.text.is_some());
+
+    scope.revoke(&id).await;
+
+    let (prompt, after) = scope.compose("session-inject-revoked", CORE).await;
+    assert!(
+        !prompt.contains("keep the focused test green"),
+        "a rule the model never read is not named afterwards: {prompt}"
+    );
+    assert_eq!(after.appended, None);
+}
+
+/// Blocks a revoked rule reaching a model through a prompt that was already assembled.
+#[tokio::test]
+async fn a_revocation_between_the_assembly_and_the_send_reassembles_the_prompt() {
+    let scope = intelligent().await;
+    let id = scope.approve("keep the focused test green").await;
+    let (composed, _, credential) = scope
+        .compose_with_credential("session-inject-refuse", CORE)
+        .await;
+    assert!(composed.contains("keep the focused test green"));
+    let credential = credential.expect("a rules-bound scope answers a credential");
+
+    scope.revoke(&id).await;
+
+    let gate = revalidate_before_send(&credential).await;
+    let SendGate::Rewrite { prompt, .. } = gate else {
+        panic!("a revoked rule may never be sent: {gate:?}");
+    };
+    assert_eq!(
+        prompt, CORE,
+        "the request carries the tail-less core the credential owns, and nothing revoked"
+    );
+}
+
+/// Blocks a switched-off scope still sending the tail its prompt was assembled with.
+#[tokio::test]
+async fn a_scope_switched_off_between_the_assembly_and_the_send_reassembles_the_prompt() {
+    let scope = intelligent().await;
+    scope.approve("keep the focused test green").await;
+    let (composed, _, credential) = scope
+        .compose_with_credential("session-inject-off", CORE)
+        .await;
+    assert!(composed.contains("keep the focused test green"));
+    let credential = credential.expect("a rules-bound scope answers a credential");
+
+    let generation = scope
+        .fixture
+        .control()
+        .read(&scope.scope)
+        .await
+        .expect("the control record reads")
+        .expect("the control record exists")
+        .control_generation;
+    scope
+        .fixture
+        .control()
+        .update(
+            &scope.scope,
+            ControlGenerationExpectation::Exactly(generation),
+            WorkspaceIntelligenceControlPatch {
+                enabled: ControlFieldUpdate::Set(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the switch is turned off");
+
+    let gate = revalidate_before_send(&credential).await;
+    let SendGate::Rewrite { prompt, ticket, .. } = gate else {
+        panic!("a switched-off scope may never be sent a tail: {gate:?}");
+    };
+    assert_eq!(prompt, CORE, "an off scope carries the core alone");
+    assert!(
+        ticket.is_none(),
+        "a prompt that carries no tail confirms nothing"
+    );
+}
+
+/// Blocks a control change that keeps the switch on but moves the authorization view.
+#[tokio::test]
+async fn a_control_generation_change_between_the_assembly_and_the_send_reassembles_the_prompt() {
+    let scope = intelligent().await;
+    scope.approve("keep the focused test green").await;
+    let (_, _, credential) = scope
+        .compose_with_credential("session-inject-generation", CORE)
+        .await;
+    let credential = credential.expect("a rules-bound scope answers a credential");
+
+    set_reference(&scope.fixture, &scope.scope, Some("workspace-model-inject-2")).await;
+
+    let gate = revalidate_before_send(&credential).await;
+    let SendGate::Rewrite { prompt, ticket, .. } = gate else {
+        panic!("a moved authorization may never reuse the assembled plan: {gate:?}");
+    };
+    assert!(
+        prompt.contains("keep the focused test green"),
+        "the request carries the rules the current authorization answers"
+    );
+    assert!(
+        ticket.is_some_and(|ticket| note_sent(ticket)),
+        "the re-assembled request records what it delivered"
+    );
+}
+
+/// Blocks a scope this host can no longer attribute sending an assembled tail.
+#[tokio::test]
+async fn a_scope_this_host_can_no_longer_resolve_reassembles_the_prompt() {
+    let scope = intelligent().await;
+    scope.approve("keep the focused test green").await;
+    let (composed, _, credential) = scope
+        .compose_with_credential("session-inject-anchor", CORE)
+        .await;
+    assert!(composed.contains("keep the focused test green"));
+    let credential = credential.expect("a rules-bound scope answers a credential");
+
+    std::fs::remove_file(
+        WorkspaceIntelligenceHost::anchor_root_for_tests(&scope.fixture.paths)
+            .join(HOST_ANCHOR_FILE_NAME),
+    )
+    .expect("the fixture anchor is removable");
+
+    let gate = revalidate_before_send(&credential).await;
+    let SendGate::Rewrite { prompt, ticket, .. } = gate else {
+        panic!("an unattributable scope may never be sent a tail: {gate:?}");
+    };
+    assert_eq!(
+        prompt, CORE,
+        "a scope this host cannot attribute carries the core alone"
+    );
+    assert!(
+        ticket.is_none(),
+        "a prompt that carries no tail confirms nothing"
+    );
+}
+
+/// Blocks the boundary answering a send on a credential the world still authorizes as if it had
+/// moved, and blocks a confirmed send leaving the projection unrecorded.
+#[tokio::test]
+async fn an_unchanged_scope_answers_a_send_and_records_the_delivery() {
+    let scope = intelligent().await;
+    scope.approve("keep the focused test green").await;
+    let (_, _, credential) = scope
+        .compose_with_credential("session-inject-current", CORE)
+        .await;
+    let credential = credential.expect("a rules-bound scope answers a credential");
+
+    let ticket = match revalidate_before_send(&credential).await {
+        SendGate::Send { ticket, .. } => ticket,
+        other => panic!("an unchanged scope answers a send: {other:?}"),
+    };
+    assert!(note_sent(ticket));
+
+    let (_, next) = scope.compose("session-inject-current", CORE).await;
+    assert_eq!(next.code, NOTHING_TO_APPEND_CODE);
+    assert_eq!(next.appended, None);
+}
+
+/// Blocks a lost Session entry turning a tail-bearing request into an unchecked one.
+///
+/// The boundary used to look the Session up in a process-wide memory: an entry that was lost,
+/// superseded or evicted answered "nothing to check" and let the already assembled tail through.
+/// The credential binds the request to the prompt it carries, so the boundary re-assembles from the
+/// tail-less core whatever the memory happens to hold.
+#[tokio::test]
+async fn a_lost_session_entry_cannot_turn_a_tail_bearing_request_into_an_unchecked_one() {
+    let scope = intelligent().await;
+    scope.approve("keep the focused test green").await;
+    let (composed, _, credential) = scope
+        .compose_with_credential("session-inject-forgotten", CORE)
+        .await;
+    assert!(composed.contains("keep the focused test green"));
+    let credential = credential.expect("a rules-bound scope answers a credential");
+
+    // This Session's plan is gone: another assembly answered no tail at all, which supersedes it.
+    installed().plan_nothing("session-inject-forgotten");
+    assert!(
+        installed()
+            .latest_ticket("session-inject-forgotten")
+            .is_none(),
+        "the process no longer holds a plan for this Session"
+    );
+
+    let gate = revalidate_before_send(&credential).await;
+    let SendGate::Send { ticket, .. } = gate else {
+        panic!("a request that carries a tail is always re-assembled: {gate:?}");
+    };
+    assert!(
+        note_sent(ticket),
+        "the re-assembled request records what it delivered"
+    );
+
+    let (_, next) = scope.compose("session-inject-forgotten", CORE).await;
+    assert_eq!(
+        next.appended, None,
+        "the model was shown the whole section by that request"
+    );
+}
+
+/// Blocks a request carrying a tail no boundary ever confirmed, and blocks an OFF scope paying for
+/// a re-check it has nothing to protect from.
+#[tokio::test]
+async fn an_off_scope_has_nothing_to_check_at_the_send_boundary() {
+    let fixture = Fixture::new().await;
+    let host_id = fixture.anchor().await;
+    let scope = fixture.scope(&host_id, WORKSPACE);
+    fixture.seed_control(&scope, false, None).await;
+    let scope = Scope { fixture, scope };
+
+    let (prompt, tail, credential) = scope
+        .compose_with_credential("session-inject-off-boundary", CORE)
+        .await;
+
+    assert_eq!(prompt, CORE);
+    assert_eq!(tail.code, RULES_SCOPE_OFF_CODE);
+    assert!(
+        credential.is_none(),
+        "a prompt that carries no tail binds no credential, so there is nothing to re-assemble"
     );
 }

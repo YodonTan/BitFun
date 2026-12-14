@@ -32,12 +32,42 @@
 //! retired before the compaction therefore cannot come back through the summary, and nothing is
 //! appended twice.
 //!
+//! # The assembly plans, the send boundary confirms
+//!
+//! Composing a tail is not delivering it. A prompt is assembled long before its request leaves the
+//! process - the scaffold is resolved once per stage, and the first attempt may be many tool rounds,
+//! a compaction or a retry later - so a turn that is revoked, cancelled or switched off in that
+//! window sends nothing at all. [`DeliveredRules::plan`] therefore records a **plan** and leaves the
+//! delivered projection untouched; only [`note_sent`], called by the send boundary once a request was
+//! really opened, writes what the model was shown. A plan that was never sent is forgotten by the
+//! next assembly, so a rule nobody read is never named by an invalidation directive and never
+//! suppresses a later delivery.
+//!
+//! The last controllable point is the attempt loop of the round executor, which also owns the
+//! retries. The prompt a request carries is bound to its assembly by a [`RulesCredential`]: the
+//! tail-less core it was composed from and the composed prompt itself, byte for byte.
+//! [`revalidate_before_send`] answers once per attempt, and it always re-reads: the owner and
+//! workspace scope, the switch and its control generation, and the effective set are read again and
+//! the prompt is composed again from that core. When the authorization in force still answers the
+//! composed prompt, the request is sent as assembled; when it moved - a rule revoked, a scope
+//! switched off, a scope this host can no longer attribute - the boundary answers the prompt the
+//! current authorization composes and the request carries that instead, so the turn keeps running
+//! without ever carrying a tail nobody authorized. The boundary never refuses to send, never guesses
+//! a match by searching a request for text, and holds the memory lock for the plan, the re-check
+//! answer and the confirmation only, never across a store read or a network call.
+//!
+//! A Session entry that was lost, overwritten or evicted cannot turn a tail-bearing request into an
+//! unchecked one, because the request carries the facts it needs to re-assemble; and every attempt
+//! plans again, so a confirmation only ever records what that attempt really sent.
+//!
 //! # Cost, and what this module never does
 //!
 //! One assembly performs at most one effective-set read, and a scope whose switch is off performs
-//! none: the tier is observed first and answers the refusal before the store is opened. The switch
-//! is the whole admission - a `Baseline` workspace (on, no workspace model) injects the rules that
-//! are in force, because injecting them is not learning and needs no model, and only `Off` answers
+//! none: the tier is observed first and answers the scope before the store is opened. The send
+//! boundary reads once per attempt, on purpose: it is the only way an attempt can be answered from
+//! the authorization that is in force when it leaves. The switch is the whole admission - a
+//! `Baseline` workspace (on, no workspace model) injects the rules that are in force, because
+//! injecting them is not learning and needs no model, and only `Off` answers
 //! [`RULES_SCOPE_OFF_CODE`]. The memory is bounded to [`MAX_TRACKED_SESSIONS`] Sessions and evicts
 //! the least recently used one; it is a process fact, not a store, and it writes nothing.
 //!
@@ -47,8 +77,10 @@
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use openbitfun_services_core::workspace_intelligence_rules_candidate_store::read_effective_set;
+use openbitfun_services_core::workspace_intelligence_rules_candidate_store::read_merge_input;
 
+use super::context_assembly::{revalidate_rule_version, RuleVersionFacts, RuleVersionVerdict};
+use super::control::ControlAuthority;
 use super::mode::{CapabilityDelivery, WorkspaceIntelligenceTier, WorkspaceModelResolution};
 use super::rules_projection::{
     append_only_tail, project_current, rebuild_after_compaction, ProjectedRulesSection,
@@ -129,9 +161,103 @@ enum Delivery {
 #[derive(Debug, Clone)]
 struct SessionProjection {
     session_id: String,
-    delivery: Delivery,
+    /// What this Session was really shown. `None` until a send confirms a delivery.
+    delivered: Option<Delivery>,
+    /// The assembly this Session planned last, confirmed or not.
+    plan: Option<Plan>,
     /// Monotonic touch counter; the smallest value is the least recently used entry.
     touched: u64,
+}
+
+/// The facts one plan's tail was read under, kept for the pre-send re-check.
+#[derive(Debug, Clone)]
+struct PlannedSend {
+    /// The workspace the assembly read for.
+    workspace_id: String,
+    /// The owner-and-workspace scope encoding the assembly resolved.
+    scope: String,
+    /// The version facts the tail was planned under.
+    version: RuleVersionFacts,
+}
+
+/// One assembly of a Session, which no send has confirmed yet.
+#[derive(Debug, Clone)]
+struct Plan {
+    /// Monotonic position of this plan; a confirmation is fenced by it.
+    seq: u64,
+    /// What a confirmed send records as delivered.
+    next: Option<Delivery>,
+    /// Set when a compaction discarded the context this plan was read for.
+    invalidated: bool,
+    /// Whether a send already confirmed this plan.
+    committed: bool,
+}
+
+/// The proof a send boundary carries from its re-check to its confirmation.
+///
+/// It is opaque on purpose: a caller may only hand it back to [`note_sent`], so a stale ticket
+/// cannot write a delivery that a newer plan or a compaction already superseded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SendTicket {
+    session_id: String,
+    seq: u64,
+}
+
+/// The credential one assembled prompt carries into the request it belongs to.
+///
+/// It binds the request to the assembly that produced it: the tail-less core it was composed from
+/// and the composed prompt this credential owns, byte for byte. The boundary re-reads the world and
+/// re-assembles from the core, so a Session entry that was lost, overwritten or evicted can never
+/// turn a tail-bearing request into an unchecked one, and the request never has to be searched for
+/// a tail by its text.
+#[derive(Debug, Clone)]
+pub(crate) struct RulesCredential {
+    /// The path manager the assembly read through.
+    paths: PathManager,
+    session_id: String,
+    workspace_id: String,
+    /// The tail-less core this prompt was composed from.
+    core: String,
+    /// The composed prompt this credential owns, byte for byte.
+    composed: String,
+    /// The facts the composed tail was read under.
+    planned: PlannedSend,
+}
+
+impl RulesCredential {
+    /// The composed prompt this credential owns, byte for byte.
+    ///
+    /// A send boundary finds the request's message by this identity and replaces it; it never
+    /// searches a request for a tail.
+    pub(crate) fn composed_prompt(&self) -> &str {
+        &self.composed
+    }
+}
+
+/// What a send boundary answers for one attempt.
+#[derive(Debug, Clone)]
+pub(crate) enum SendGate {
+    /// The authorization in force answers the prompt the assembly composed; this ticket records
+    /// what the request delivers.
+    Send {
+        /// The ticket that records the delivery once the request really reaches a model.
+        ticket: SendTicket,
+        /// The credential the next attempt re-checks under.
+        credential: RulesCredential,
+    },
+    /// The prompt this credential owns (`composed`) must be replaced by `prompt` before the
+    /// request is opened; `ticket` records what the rewritten request delivers, when it delivers
+    /// a tail at all.
+    Rewrite {
+        /// The prompt this credential owns and the boundary may replace.
+        composed: String,
+        /// The prompt the request must carry instead.
+        prompt: String,
+        /// The ticket that records the delivery once the request really reaches a model.
+        ticket: Option<SendTicket>,
+        /// The credential the next attempt re-checks under.
+        credential: RulesCredential,
+    },
 }
 
 /// The remembered projections of one process, bounded by [`MAX_TRACKED_SESSIONS`].
@@ -140,11 +266,12 @@ pub(crate) struct DeliveredRules {
     inner: Mutex<Memory>,
 }
 
-/// The interior state: the entries and the touch counter.
+/// The interior state: the entries, the touch counter and the plan counter.
 #[derive(Debug, Default)]
 struct Memory {
     entries: Vec<SessionProjection>,
     tick: u64,
+    plans: u64,
 }
 
 impl Default for DeliveredRules {
@@ -173,10 +300,26 @@ impl DeliveredRules {
         self.lock().entries.len()
     }
 
+    /// The ticket of this Session's latest plan, so a test can state which plan a send confirmed.
+    #[cfg(test)]
+    pub(crate) fn latest_ticket(&self, session_id: &str) -> Option<SendTicket> {
+        let memory = self.lock();
+        let entry = memory
+            .entries
+            .iter()
+            .find(|entry| entry.session_id == session_id)?;
+        Some(SendTicket {
+            session_id: session_id.to_owned(),
+            seq: entry.plan.as_ref()?.seq,
+        })
+    }
+
     /// Records that a compaction discarded this Session's context.
     ///
     /// The next assembly of this Session answers [`rebuild_after_compaction`] instead of a tail, so
-    /// the front of the new context carries the currently effective set only.
+    /// the front of the new context carries the currently effective set only. A plan that was read
+    /// for the discarded context is invalidated as well: its tail may no longer be sent, and a late
+    /// confirmation of it must not write a delivery the compaction already threw away.
     pub(crate) fn note_compaction(&self, session_id: &str) {
         let mut memory = self.lock();
         memory.tick = memory.tick.saturating_add(1);
@@ -187,12 +330,16 @@ impl DeliveredRules {
             .find(|entry| entry.session_id == session_id)
         {
             Some(entry) => {
-                entry.delivery = Delivery::NeedsRebuild;
+                entry.delivered = Some(Delivery::NeedsRebuild);
+                if let Some(plan) = entry.plan.as_mut() {
+                    plan.invalidated = true;
+                }
                 entry.touched = touched;
             }
             None => memory.entries.push(SessionProjection {
                 session_id: session_id.to_owned(),
-                delivery: Delivery::NeedsRebuild,
+                delivered: Some(Delivery::NeedsRebuild),
+                plan: None,
                 touched,
             }),
         }
@@ -206,12 +353,26 @@ impl DeliveredRules {
     /// compaction) answers the whole section; a later one answers that same text with only the new
     /// rules after it, plus one invalidation directive per rule that left the effective set since
     /// it was delivered. A Session with nothing effective is injected nothing at all.
+    ///
+    /// Composing records a **plan** and leaves the delivered projection alone: the tail becomes
+    /// delivered only when a send boundary confirms it with [`Self::note_sent`].
+    #[cfg(test)]
     pub(crate) fn plan(
         &self,
         session_id: &str,
         effective: &[(String, String)],
         version: u64,
     ) -> RulesTail {
+        self.plan_with_send(session_id, effective, version).0
+    }
+
+    /// Composes the tail and answers the ticket a send boundary confirms it with.
+    pub(crate) fn plan_with_send(
+        &self,
+        session_id: &str,
+        effective: &[(String, String)],
+        version: u64,
+    ) -> (RulesTail, SendTicket) {
         let mut memory = self.lock();
         memory.tick = memory.tick.saturating_add(1);
         let touched = memory.tick;
@@ -219,7 +380,7 @@ impl DeliveredRules {
             .entries
             .iter()
             .find(|entry| entry.session_id == session_id)
-            .map(|entry| entry.delivery.clone());
+            .and_then(|entry| entry.delivered.clone());
 
         let (tail, next) = match remembered {
             None => Self::front(effective, version, project_current),
@@ -232,28 +393,85 @@ impl DeliveredRules {
             }) => Self::append(section, statements, effective, version),
         };
 
-        match next {
-            Some(delivery) => match memory
-                .entries
-                .iter_mut()
-                .find(|entry| entry.session_id == session_id)
-            {
-                Some(entry) => {
-                    entry.delivery = delivery;
-                    entry.touched = touched;
-                }
-                None => memory.entries.push(SessionProjection {
-                    session_id: session_id.to_owned(),
-                    delivery,
-                    touched,
-                }),
-            },
-            None => memory
-                .entries
-                .retain(|entry| entry.session_id != session_id),
+        memory.plans = memory.plans.saturating_add(1);
+        let ticket = SendTicket {
+            session_id: session_id.to_owned(),
+            seq: memory.plans,
+        };
+        let plan = Plan {
+            seq: ticket.seq,
+            next,
+            invalidated: false,
+            committed: false,
+        };
+        match memory
+            .entries
+            .iter_mut()
+            .find(|entry| entry.session_id == session_id)
+        {
+            Some(entry) => {
+                entry.plan = Some(plan);
+                entry.touched = touched;
+            }
+            None => memory.entries.push(SessionProjection {
+                session_id: session_id.to_owned(),
+                delivered: None,
+                plan: Some(plan),
+                touched,
+            }),
         }
         evict(&mut memory);
-        tail
+        (tail, ticket)
+    }
+
+    /// Supersedes this Session's plan with one that injects nothing.
+    ///
+    /// An assembly that answered no tail - a scope that is off, unreadable or empty - carries
+    /// nothing a send boundary could confirm, and it must not leave an earlier plan behind for a
+    /// later confirmation to write.
+    pub(crate) fn plan_nothing(&self, session_id: &str) {
+        let mut memory = self.lock();
+        memory.tick = memory.tick.saturating_add(1);
+        let touched = memory.tick;
+        if let Some(entry) = memory
+            .entries
+            .iter_mut()
+            .find(|entry| entry.session_id == session_id)
+        {
+            entry.plan = None;
+            entry.touched = touched;
+        }
+    }
+
+    /// Records that a request carrying this plan's tail really reached a model.
+    ///
+    /// The ticket fences the write on both sides: a plan a newer assembly superseded, a plan a
+    /// compaction invalidated and a plan that was already confirmed write nothing, so an
+    /// out-of-order or late result can never rewrite a newer delivered projection.
+    pub(crate) fn note_sent(&self, ticket: SendTicket) -> bool {
+        let mut memory = self.lock();
+        memory.tick = memory.tick.saturating_add(1);
+        let touched = memory.tick;
+        let Some(entry) = memory
+            .entries
+            .iter_mut()
+            .find(|entry| entry.session_id == ticket.session_id)
+        else {
+            return false;
+        };
+        let Some(plan) = entry.plan.as_mut() else {
+            return false;
+        };
+        if plan.seq != ticket.seq || plan.invalidated || plan.committed {
+            return false;
+        }
+        let Some(next) = plan.next.clone() else {
+            return false;
+        };
+        plan.committed = true;
+        entry.delivered = Some(next);
+        entry.touched = touched;
+        true
     }
 
     /// The whole effective set at the front: a first delivery, or the first after a compaction.
@@ -432,6 +650,15 @@ fn projection_version(effective: &[(String, String)]) -> u64 {
     hash
 }
 
+/// The digest of one effective set, as the version facts carry it.
+///
+/// It is the projection's own content digest - the same one the delivery is versioned by - so a
+/// re-check compares facts of the same kind it planned under, never text it would have to guess a
+/// match in.
+fn effective_digest(version: u64) -> String {
+    format!("{version:016x}")
+}
+
 /// The process-wide memory the prompt assembly uses.
 pub(crate) fn installed() -> &'static DeliveredRules {
     static INSTALLED: OnceLock<DeliveredRules> = OnceLock::new();
@@ -457,21 +684,35 @@ pub(crate) fn note_compaction(session_id: &str) {
     installed().note_compaction(session_id);
 }
 
-/// Reads one scope's effective set and composes what this turn appends.
+/// Records that a request carrying this Session's planned tail really reached a model.
+pub(crate) fn note_sent(ticket: SendTicket) -> bool {
+    installed().note_sent(ticket)
+}
+
+/// What one planning read answers.
+struct PlannedTail {
+    /// The tail this read composes.
+    tail: RulesTail,
+    /// The ticket that records the delivery of this plan, when this scope is rules-bound.
+    ticket: Option<SendTicket>,
+    /// The facts this read observed, when this scope is rules-bound.
+    planned: Option<PlannedSend>,
+}
+
+/// One read of the scope, its authorization and its effective set, composed into a plan.
 ///
 /// The tier is observed first, and only `Off` answers nothing: a workspace whose switch is off is
 /// injected nothing and reads no candidate document, so it costs one control read and no store read.
 /// `Baseline` and `Intelligent` both inject - the switch is what a human turned on, and a rule that
 /// is in force belongs in the prompt whether or not a workspace model also learns new ones - and
 /// each costs exactly one effective-set read per assembly, with no model resolution either way.
-pub(crate) async fn rules_tail(
-    paths: &PathManager,
-    session_id: &str,
-    workspace_id: &str,
-) -> RulesTail {
+///
+/// Every answer that injects nothing supersedes the Session's earlier plan, so a tail that was never
+/// sent can never be confirmed afterwards.
+async fn plan_tail(paths: &PathManager, session_id: &str, workspace_id: &str) -> PlannedTail {
     let (control, scope) = match resolve_scope_handle(paths, workspace_id).await {
         Ok(resolved) => resolved,
-        Err(refusal) => return RulesTail::nothing(scope_refusal_code(refusal)),
+        Err(refusal) => return unbound(session_id, scope_refusal_code(refusal)),
     };
     // The tier is derived from the one control read this handle takes; the model reference is
     // never resolved, because only the tier decides whether this prompt carries rules.
@@ -482,42 +723,143 @@ pub(crate) async fn rules_tail(
         .await
     {
         Ok(observed) => observed,
-        Err(_) => return RulesTail::nothing(RULES_SCOPE_UNOBSERVABLE_CODE),
+        Err(_) => return unbound(session_id, RULES_SCOPE_UNOBSERVABLE_CODE),
     };
     // Only the switch decides whether this prompt carries rules. A baseline workspace has no model
     // to learn with, but it does have rules in force - including the ones a human typed - so it
     // injects them; an off workspace has nothing in force to carry.
     if observed.mode.tier == WorkspaceIntelligenceTier::Off {
-        return RulesTail::nothing(RULES_SCOPE_OFF_CODE);
+        return unbound(session_id, RULES_SCOPE_OFF_CODE);
     }
-    let effective = match read_effective_set(
+    // A tail is only composed from an authoritative record, so the generation a later re-check
+    // compares is the one this read observed.
+    let ControlAuthority::Observed { generation, .. } = observed.authority else {
+        return unbound(session_id, RULES_SCOPE_UNOBSERVABLE_CODE);
+    };
+    let read = match read_merge_input(
         &paths.workspace_intelligence_rules_candidates_dir(),
         &scope.as_str(),
         workspace_id,
     )
     .await
     {
-        Ok(set) => set.effective,
-        Err(_) => return RulesTail::nothing(RULES_STORE_REFUSED_CODE),
+        Ok(read) => read,
+        Err(_) => return unbound(session_id, RULES_STORE_REFUSED_CODE),
     };
-    let rules: Vec<(String, String)> = effective
+    let rules: Vec<(String, String)> = read
+        .effective
         .into_iter()
         .map(|rule| (rule.candidate_id, rule.rule_text))
         .collect();
     let version = projection_version(&rules);
-    installed().plan(session_id, &rules, version)
+    let (tail, ticket) = installed().plan_with_send(session_id, &rules, version);
+    PlannedTail {
+        tail,
+        ticket: Some(ticket),
+        planned: Some(PlannedSend {
+            workspace_id: workspace_id.to_owned(),
+            scope: scope.as_str(),
+            version: RuleVersionFacts {
+                control_generation: generation,
+                storage_revision: read.revision,
+                effective_digest: effective_digest(version),
+            },
+        }),
+    }
+}
+
+/// Answers a read that carries no rules at all and supersedes this Session's earlier plan.
+fn unbound(session_id: &str, code: &'static str) -> PlannedTail {
+    installed().plan_nothing(session_id);
+    PlannedTail {
+        tail: RulesTail::nothing(code),
+        ticket: None,
+        planned: None,
+    }
+}
+
+/// Re-assembles one request's prompt under the authorization that is in force right now.
+///
+/// This is the last controllable point: the round executor asks it once per attempt, so a first
+/// send and every retry are both answered from the world as it is now. It re-reads the owner and
+/// workspace scope, the switch and its control generation and the effective set, and composes the
+/// prompt again from the **tail-less core** the credential carries. A rule that was revoked, a
+/// scope that was switched off, a scope this host can no longer attribute and a store it cannot
+/// read therefore never reach the model: the request either carries the tail the current
+/// authorization answers, or it carries the core alone.
+///
+/// The composed prompt is replaced by identity - the message this credential owns, byte for byte -
+/// never by searching a request for a tail. No lock is held while a store is read or a request is
+/// opened.
+pub(crate) async fn revalidate_before_send(credential: &RulesCredential) -> SendGate {
+    let now = plan_tail(
+        &credential.paths,
+        &credential.session_id,
+        &credential.workspace_id,
+    )
+    .await;
+    let prompt = append_rules_tail(credential.core.clone(), now.tail.text.as_deref());
+    // The authorization dimension is answered first by the contract: a control generation that
+    // moved may mean a revoked switch or policy, so the composed prompt is never reused on it. The
+    // owner-and-workspace scope this read resolved is part of that dimension too: a prompt composed
+    // for one scope is never reused as the answer for another, even when both carry the same text.
+    let still_current = now
+        .planned
+        .as_ref()
+        .is_some_and(|current| {
+            current.workspace_id == credential.planned.workspace_id
+                && current.scope == credential.planned.scope
+                && matches!(
+                    revalidate_rule_version(&credential.planned.version, &current.version),
+                    RuleVersionVerdict::Current
+                )
+        })
+        && prompt == credential.composed;
+    let next = RulesCredential {
+        paths: credential.paths.clone(),
+        session_id: credential.session_id.clone(),
+        workspace_id: credential.workspace_id.clone(),
+        core: credential.core.clone(),
+        composed: prompt.clone(),
+        planned: now.planned.unwrap_or_else(|| credential.planned.clone()),
+    };
+    if still_current {
+        if let Some(ticket) = now.ticket {
+            return SendGate::Send {
+                ticket,
+                credential: next,
+            };
+        }
+    }
+    SendGate::Rewrite {
+        composed: credential.composed.clone(),
+        prompt,
+        ticket: now.ticket,
+        credential: next,
+    }
 }
 
 /// Composes one turn's system prompt: the core, unchanged, followed by this turn's rules tail.
+///
+/// The credential binds that prompt to the request it belongs to: a scope that is not rules-bound
+/// answers none, because its prompt carries no tail and nothing a boundary could re-assemble.
 pub(crate) async fn system_prompt_with_rules(
     core: String,
     paths: &PathManager,
     session_id: &str,
     workspace_id: &str,
-) -> (String, RulesTail) {
-    let tail = rules_tail(paths, session_id, workspace_id).await;
-    let prompt = append_rules_tail(core, tail.text.as_deref());
-    (prompt, tail)
+) -> (String, RulesTail, Option<RulesCredential>) {
+    let planned = plan_tail(paths, session_id, workspace_id).await;
+    let prompt = append_rules_tail(core.clone(), planned.tail.text.as_deref());
+    let credential = planned.planned.map(|facts| RulesCredential {
+        paths: paths.clone(),
+        session_id: session_id.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+        core,
+        composed: prompt.clone(),
+        planned: facts,
+    });
+    (prompt, planned.tail, credential)
 }
 
 /// The stable code of a scope this host could not resolve for a tier observation.
@@ -525,5 +867,209 @@ fn scope_refusal_code(refusal: ScopedTierRefusal) -> &'static str {
     match refusal {
         ScopedTierRefusal::ControlUnavailable => RULES_SCOPE_UNOBSERVABLE_CODE,
         other => other.as_str(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeliveredRules;
+    use crate::service::workspace_intelligence::rules_projection::{
+        PROJECTION_COMPLETE_CODE, RULES_SECTION_TITLE,
+    };
+
+    const SESSION: &str = "session-send-boundary";
+    const RULE_ID: &str = "rule-a";
+    const RULE_TEXT: &str = "keep the focused test green";
+
+    fn effective(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(id, statement)| ((*id).to_owned(), (*statement).to_owned()))
+            .collect()
+    }
+
+    /// Blocks an assembly that never reached a model being remembered as delivered.
+    ///
+    /// A turn's prompt is composed long before its request is sent: the scaffold is resolved at
+    /// `turn_start` and the first attempt can be many tool rounds, a compaction or a retry later.
+    /// A turn that is revoked, cancelled or switched off in that window sends nothing, so the next
+    /// assembly must still answer a first delivery instead of an append to text no model ever read.
+    #[test]
+    fn an_assembly_whose_send_never_happened_is_not_remembered_as_delivered() {
+        let memory = DeliveredRules::new();
+        let rules = effective(&[(RULE_ID, RULE_TEXT)]);
+        let assembled = memory.plan(SESSION, &rules, 1);
+        assert_eq!(assembled.code, PROJECTION_COMPLETE_CODE);
+
+        // The turn is revoked before the send boundary: no model ever read this text.
+        let next = memory.plan(SESSION, &rules, 1);
+        assert_eq!(
+            next.appended, assembled.appended,
+            "an assembly whose send never happened must still be a first delivery"
+        );
+    }
+
+    /// Blocks naming a rule the model never saw.
+    ///
+    /// An invalidation directive names a retired rule by its own statement, so a rule remembered
+    /// as delivered by an assembly that never reached a model would be leaked to that model by the
+    /// next assembly - the very leak the retired-statement filter exists to prevent.
+    #[test]
+    fn a_rule_revoked_before_the_send_is_never_named_to_the_model() {
+        let memory = DeliveredRules::new();
+        let rules = effective(&[(RULE_ID, RULE_TEXT)]);
+        let assembled = memory.plan(SESSION, &rules, 1);
+        assert!(assembled.text.is_some());
+
+        // A human withdraws the rule before the request reaches the model.
+        let after_revoke = memory.plan(SESSION, &[], 2);
+        let text = after_revoke.text.clone().unwrap_or_default();
+        assert!(
+            !text.contains(RULE_TEXT),
+            "a rule the model never read must not be named afterwards: {text}"
+        );
+    }
+
+    /// Diagnostic: pins that the assembly plans and the send boundary confirms.
+    ///
+    /// The delivered projection may only move through the confirmation a send boundary calls, so the
+    /// assembly entry must not write it and the confirmation entry must exist beside it.
+    #[test]
+    fn the_delivered_marker_is_written_by_a_confirmed_send_and_not_by_the_assembly() {
+        let source = include_str!("rules_injection.rs").replace("\r\n", "\n");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("the source reads");
+        assert!(
+            production.contains("installed().plan_with_send(session_id, &rules, version)"),
+            "the assembly composes a plan"
+        );
+        assert!(
+            production.contains("pub(crate) fn note_sent(ticket: SendTicket) -> bool"),
+            "the send boundary owns the confirmation"
+        );
+        assert!(
+            production.contains("entry.delivered = Some(next);"),
+            "only the confirmation writes the delivered projection"
+        );
+    }
+
+    /// Diagnostic: the after-compaction boundary still rebuilds at the front.
+    ///
+    /// A compaction discards the context, so the next assembly must answer the whole currently
+    /// effective set.
+    #[test]
+    fn a_compaction_after_an_unsent_assembly_still_rebuilds_at_the_front() {
+        let memory = DeliveredRules::new();
+        let rules = effective(&[(RULE_ID, RULE_TEXT)]);
+        let assembled = memory.plan(SESSION, &rules, 1);
+        memory.note_compaction(SESSION);
+
+        let rebuilt = memory.plan(SESSION, &rules, 1);
+        assert_eq!(rebuilt.code, PROJECTION_COMPLETE_CODE);
+        assert_eq!(
+            rebuilt.appended, assembled.appended,
+            "a rebuild answers the whole section at the front"
+        );
+        assert!(rebuilt
+            .text
+            .unwrap_or_default()
+            .contains(RULES_SECTION_TITLE));
+    }
+
+    /// Blocks a confirmed send being forgotten: what the model read decides what the next assembly
+    /// appends, so a delivered section is never re-delivered and never silently rewritten.
+    #[test]
+    fn a_confirmed_send_records_the_delivery_and_the_next_assembly_appends() {
+        let memory = DeliveredRules::new();
+        let first = effective(&[(RULE_ID, RULE_TEXT)]);
+        let planned = memory.plan(SESSION, &first, 1);
+        let ticket = memory.latest_ticket(SESSION).expect("the assembly plans");
+        assert!(memory.note_sent(ticket));
+
+        let second = effective(&[(RULE_ID, RULE_TEXT), ("rule-b", "keep the diff small")]);
+        let next = memory.plan(SESSION, &second, 2);
+        assert_eq!(next.appended.as_deref(), Some("- keep the diff small\n"));
+        assert!(
+            next.text
+                .clone()
+                .unwrap_or_default()
+                .starts_with(&planned.text.clone().unwrap_or_default()),
+            "the delivered prefix is kept byte for byte"
+        );
+    }
+
+    /// Blocks a second confirmation of the same plan writing again.
+    #[test]
+    fn a_plan_is_confirmed_once() {
+        let memory = DeliveredRules::new();
+        let rules = effective(&[(RULE_ID, RULE_TEXT)]);
+        memory.plan(SESSION, &rules, 1);
+        let ticket = memory.latest_ticket(SESSION).expect("the assembly plans");
+
+        assert!(memory.note_sent(ticket.clone()));
+        assert!(
+            !memory.note_sent(ticket),
+            "a repeated confirmation of one plan writes nothing"
+        );
+    }
+
+    /// Blocks an out-of-order result rewriting a newer plan.
+    ///
+    /// Two assemblies may race a send: the older plan's confirmation arrives after the newer plan
+    /// was composed, and writing it would tell the next assembly the model saw text it never saw.
+    #[test]
+    fn a_stale_confirmation_never_rewrites_a_newer_plan() {
+        let memory = DeliveredRules::new();
+        let first = effective(&[(RULE_ID, RULE_TEXT)]);
+        memory.plan(SESSION, &first, 1);
+        let stale = memory.latest_ticket(SESSION).expect("the first plan");
+
+        let second = effective(&[(RULE_ID, RULE_TEXT), ("rule-b", "keep the diff small")]);
+        memory.plan(SESSION, &second, 2);
+        let current = memory.latest_ticket(SESSION).expect("the second plan");
+
+        assert!(
+            !memory.note_sent(stale),
+            "a superseded plan may not be confirmed"
+        );
+        assert!(memory.note_sent(current));
+    }
+
+    /// Blocks a confirmation arriving after the context it was planned for was compacted away.
+    #[test]
+    fn a_confirmation_after_a_compaction_is_dropped() {
+        let memory = DeliveredRules::new();
+        let rules = effective(&[(RULE_ID, RULE_TEXT)]);
+        memory.plan(SESSION, &rules, 1);
+        let ticket = memory.latest_ticket(SESSION).expect("the assembly plans");
+        memory.note_compaction(SESSION);
+
+        assert!(
+            !memory.note_sent(ticket),
+            "a compaction discarded the context this plan was read for"
+        );
+        let rebuilt = memory.plan(SESSION, &rules, 1);
+        assert_eq!(
+            rebuilt.appended.as_deref(),
+            Some("## Workspace rules\n\n- keep the focused test green\n"),
+            "the next assembly still rebuilds at the front"
+        );
+    }
+
+    /// Blocks an assembly that injected nothing leaving an earlier plan confirmable.
+    #[test]
+    fn an_assembly_that_injects_nothing_supersedes_the_earlier_plan() {
+        let memory = DeliveredRules::new();
+        let rules = effective(&[(RULE_ID, RULE_TEXT)]);
+        memory.plan(SESSION, &rules, 1);
+        let ticket = memory.latest_ticket(SESSION).expect("the assembly plans");
+        memory.plan_nothing(SESSION);
+
+        assert!(
+            !memory.note_sent(ticket),
+            "a prompt that carries no tail confirms nothing"
+        );
     }
 }

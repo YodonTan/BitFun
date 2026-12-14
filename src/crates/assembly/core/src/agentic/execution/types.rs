@@ -97,6 +97,13 @@ pub struct RoundContext {
     pub terminal_port: Option<Arc<dyn TerminalPort>>,
     pub remote_exec_port: Option<Arc<dyn RemoteExecPort>>,
     pub recover_partial_on_cancel: bool,
+    /// The credential of the workspace rules tail this request's prompt carries, when it carries
+    /// one. It binds the prompt to this request: the send boundary re-assembles it from the
+    /// tail-less core under the authorization in force, instead of trusting a process-wide Session
+    /// entry that may have been lost, overwritten or evicted.
+    #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+    pub(crate) rules_credential:
+        Option<crate::service::workspace_intelligence::rules_injection::RulesCredential>,
 }
 
 /// Round result
