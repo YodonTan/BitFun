@@ -8,6 +8,12 @@
 //! another installation's copy, so it is never evidence that this user submitted the text, and no
 //! reader may treat it as learning input. Nothing else about a Turn is touched - the text, the ids,
 //! the positions and every other metadata key are written as the bundle carries them.
+//!
+//! Removing a record a bundle carries is not the same as removing one this installation wrote. When
+//! a write replaces a Turn that is already stored with the same content, the stored record survives:
+//! an import is not evidence that a local attestation never happened, and erasing it would turn a
+//! row a reader refuses into a row nothing attested. The boundary never writes a record of its own
+//! and never adopts the one a bundle claims.
 
 use super::{
     DialogTurnData, SessionMetadata, SessionMetadataStore, SessionMetadataStoreError,
@@ -98,12 +104,13 @@ fn same_prepared_session(current: &OfflineSessionBundle, prepared: &OfflineSessi
         })
 }
 
-/// The stored form of one Turn written back by a history repair.
+/// The stored form of one Turn written back over a Turn this installation already stored.
 ///
 /// Unchanged content is written back exactly as the stored turn is, including the provenance
-/// record this installation wrote for it: a repair is not a relabelling, and that stored record is
-/// the only evidence about the turn. Changed content is a new record, so it goes through the import
-/// normal form and carries no provenance at all - an old label must not ride along with new text.
+/// record this installation wrote for it: neither a repair nor a new import is a relabelling, and
+/// that stored record is the only evidence about the turn. Changed content is a new record, so it
+/// goes through the import normal form and carries no provenance at all - an old label must not
+/// ride along with new text.
 fn repaired_turn_record(
     incoming: &DialogTurnData,
     stored: &DialogTurnData,
@@ -149,11 +156,34 @@ impl OfflineSessionImportStore {
         }
     }
 
+    /// Writes a bundle into the Sessions root, replacing whatever is already stored under the
+    /// same Session id.
+    ///
+    /// A Turn this installation already stored keeps the provenance record its own writer
+    /// attached, as long as the incoming Turn is the same content: the import boundary removes a
+    /// record that arrives with a bundle, because that record is another installation's claim
+    /// about its own text, but it must not delete the record this installation wrote for the same
+    /// turn. A new import is not evidence that a local attestation never happened, and erasing
+    /// one would turn a refused row into a row nothing attested.
+    ///
+    /// Content that changed is a new record and carries no provenance at all, and a turn the
+    /// Session never stored carries none either: this boundary never writes a record of its own
+    /// and never adopts the one a bundle claims. Every stored Turn this import would replace is
+    /// read before the first write, so a refusal leaves the Session exactly as it was.
     pub async fn write_bundle(
         &self,
         bundle: &OfflineSessionBundle,
     ) -> Result<(), OfflineSessionImportError> {
         validate_bundle_shape(bundle)?;
+        let mut records = Vec::with_capacity(bundle.turns.len());
+        for turn in &bundle.turns {
+            let path = self.layout.turn_path(&turn.session_id, turn.turn_index);
+            let record = match self.stored_turn_under_import(&path, turn).await? {
+                Some(stored) => repaired_turn_record(turn, &stored.turn),
+                None => imported_turn_record(turn),
+            };
+            records.push((path, record));
+        }
         self.metadata_store.save_metadata(&bundle.metadata).await?;
         self.layout
             .ensure_turns_dir(&bundle.metadata.session_id)
@@ -163,15 +193,43 @@ impl OfflineSessionImportStore {
                     "failed to create Turns directory: {error}"
                 ))
             })?;
-        for turn in &bundle.turns {
-            self.json_store
-                .write_atomic_strict(
-                    &self.layout.turn_path(&turn.session_id, turn.turn_index),
-                    &imported_turn_record(turn),
-                )
-                .await?;
+        for (path, record) in &records {
+            self.json_store.write_atomic_strict(path, record).await?;
         }
         Ok(())
+    }
+
+    /// The Turn an import would replace, when the Sessions root already stores one.
+    ///
+    /// A stored turn this build cannot read, or one stored with a schema newer than this build
+    /// supports, is refused on its own terms: overwriting it would discard content and a
+    /// provenance record this import never read, so the refusal keeps the file as it is.
+    async fn stored_turn_under_import(
+        &self,
+        path: &Path,
+        turn: &DialogTurnData,
+    ) -> Result<Option<StoredDialogTurnFile>, OfflineSessionImportError> {
+        let stored = self
+            .json_store
+            .read_optional::<StoredDialogTurnFile>(path)
+            .await
+            .map_err(|error| {
+                OfflineSessionImportError::InvalidBundle(format!(
+                    "Turn {} is already stored but could not be read ({error}); refusing to \
+                     overwrite it during import",
+                    turn.turn_index
+                ))
+            })?;
+        if let Some(stored) = &stored {
+            if stored.schema_version > SESSION_STORAGE_SCHEMA_VERSION {
+                return Err(OfflineSessionImportError::InvalidBundle(format!(
+                    "Turn {} was stored with storage schema {}, newer than this build supports \
+                     ({}); its content and provenance are retained",
+                    turn.turn_index, stored.schema_version, SESSION_STORAGE_SCHEMA_VERSION
+                )));
+            }
+        }
+        Ok(stored)
     }
 
     /// Publishes a complete bundle only after every turn file has been written.
@@ -793,13 +851,20 @@ mod tests {
 
     /// The provenance record another build attaches to a message it wrote itself.
     fn owner_written_provenance() -> serde_json::Value {
+        use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind;
+        owner_written_provenance_of(UserMessageSubmissionKind::DesktopUi)
+    }
+
+    /// The provenance record this installation's own writer attaches for one submission kind.
+    fn owner_written_provenance_of(
+        kind: openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind,
+    ) -> serde_json::Value {
         use openbitfun_core_types::user_message_provenance::{
-            UserMessageProvenance, UserMessageSubmissionKind,
-            CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+            UserMessageProvenance, CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
         };
         UserMessageProvenance {
             schema_version: CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
-            kind: UserMessageSubmissionKind::DesktopUi,
+            kind,
         }
         .encode()
     }
@@ -1495,6 +1560,371 @@ mod tests {
                 .collect::<Vec<_>>(),
             texts,
             "the text is unchanged"
+        );
+    }
+
+    /// The four submission kinds the rules reader refuses by name.
+    ///
+    /// Classifying them belongs to that reader, not to this storage boundary. What this boundary
+    /// owns is that a record this installation already wrote survives a new import of the same
+    /// turn, so a row that reader refuses can never be laundered into a row nothing attested by
+    /// being imported again without its record.
+    fn denied_submission_kinds(
+    ) -> [openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind; 4] {
+        use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind;
+        [
+            UserMessageSubmissionKind::ScheduledJob,
+            UserMessageSubmissionKind::Bot,
+            UserMessageSubmissionKind::AgentSession,
+            UserMessageSubmissionKind::SdkHost,
+        ]
+    }
+
+    /// A turn carrying the record this installation's own writer attached for `kind`.
+    fn locally_written_turn(
+        session_id: &str,
+        index: usize,
+        text: &str,
+        kind: openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind,
+    ) -> DialogTurnData {
+        let mut turn = imported_turn(session_id, index, text);
+        turn.user_message.metadata = Some(serde_json::json!({
+            USER_MESSAGE_PROVENANCE_METADATA_KEY: owner_written_provenance_of(kind),
+        }));
+        turn
+    }
+
+    /// Writes one Turn file exactly as given, without going through the import boundary.
+    async fn persist_turn_file(
+        store: &OfflineSessionImportStore,
+        session_id: &str,
+        index: usize,
+        file: &StoredDialogTurnFile,
+    ) {
+        store
+            .json_store
+            .write_atomic_strict(&store.layout.turn_path(session_id, index), file)
+            .await
+            .expect("the turn file is written");
+    }
+
+    /// One published Session whose one Turn is stored as this installation's writer left it.
+    async fn store_locally_written_turn(
+        store: &OfflineSessionImportStore,
+        session_id: &str,
+        turn: &DialogTurnData,
+    ) {
+        let bundle = OfflineSessionBundle {
+            metadata: import_metadata(session_id, 1),
+            turns: vec![turn.clone()],
+        };
+        store
+            .write_bundle_atomic(&bundle)
+            .await
+            .expect("the session is published");
+        persist_turn_file(
+            store,
+            session_id,
+            turn.turn_index,
+            &StoredDialogTurnFile::new(turn.clone()),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_import_preserves_the_record_this_installation_wrote_for_an_unchanged_turn() {
+        // Blocks the regression where importing over a stored Session deletes the provenance
+        // record this installation's own writer attached: a row the reader refuses would then
+        // read as a row nothing attested, so the import would have laundered it.
+        use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind;
+        let kinds = denied_submission_kinds()
+            .into_iter()
+            .chain(std::iter::once(UserMessageSubmissionKind::DesktopUi));
+        for kind in kinds {
+            let temp = tempfile::tempdir().unwrap();
+            let store = OfflineSessionImportStore::new(temp.path());
+            let stored = locally_written_turn("session-1", 0, "prompt this installation stored", kind);
+            store_locally_written_turn(&store, "session-1", &stored).await;
+
+            // The new import carries the same turn and no record of its own.
+            let mut incoming_turn = imported_turn("session-1", 0, "prompt this installation stored");
+            incoming_turn.user_message.metadata = None;
+            let incoming = OfflineSessionBundle {
+                metadata: import_metadata("session-1", 1),
+                turns: vec![incoming_turn],
+            };
+            store
+                .write_bundle(&incoming)
+                .await
+                .expect("the import applies");
+
+            assert_eq!(
+                stored_provenance_record(&store, "session-1", 0).await,
+                Some(owner_written_provenance_of(kind)),
+                "a new import keeps the record this installation wrote for {kind:?}"
+            );
+            assert_eq!(
+                persisted_turn(&store, "session-1", 0).await.turn.user_message.content,
+                "prompt this installation stored",
+                "the turn's content is unchanged"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_import_never_writes_a_record_its_own_bundle_carries() {
+        // Blocks the regression where a bundle's self-report becomes this installation's evidence:
+        // an imported record is another build's claim about its own text, never an attestation
+        // here, and history that carried no record keeps carrying none.
+        use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind;
+        let kinds = denied_submission_kinds()
+            .into_iter()
+            .chain(std::iter::once(UserMessageSubmissionKind::DesktopUi));
+        for claimed in kinds {
+            let temp = tempfile::tempdir().unwrap();
+            let store = OfflineSessionImportStore::new(temp.path());
+            let stored = imported_turn("session-1", 0, "prompt stored without a record");
+            store_locally_written_turn(&store, "session-1", &stored).await;
+            assert!(
+                stored_provenance_record(&store, "session-1", 0).await.is_none(),
+                "the premise: the stored history carries no record"
+            );
+
+            let mut incoming_turn = stored.clone();
+            incoming_turn.user_message.metadata = Some(serde_json::json!({
+                USER_MESSAGE_PROVENANCE_METADATA_KEY: owner_written_provenance_of(claimed),
+            }));
+            let incoming = OfflineSessionBundle {
+                metadata: import_metadata("session-1", 1),
+                turns: vec![incoming_turn],
+            };
+            store
+                .write_bundle(&incoming)
+                .await
+                .expect("the import applies");
+
+            assert!(
+                stored_provenance_record(&store, "session-1", 0).await.is_none(),
+                "a claimed {claimed:?} record is never written back into the Session"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_import_never_attests_a_turn_the_session_did_not_store() {
+        // Blocks the regression where a turn this Session never stored is imported with the
+        // record its bundle claims: nothing about a new row is evidence of a human submission.
+        use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind;
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let stored = imported_turn("session-1", 0, "prompt stored without a record");
+        store_locally_written_turn(&store, "session-1", &stored).await;
+
+        let mut appended = locally_written_turn(
+            "session-1",
+            1,
+            "prompt appended by the import",
+            UserMessageSubmissionKind::DesktopUi,
+        );
+        appended.turn_id = "session-1-turn-1".into();
+        let incoming = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 2),
+            turns: vec![stored.clone(), appended],
+        };
+        store
+            .write_bundle(&incoming)
+            .await
+            .expect("the import applies");
+
+        assert!(
+            stored_provenance_record(&store, "session-1", 1).await.is_none(),
+            "a turn the Session never stored carries no provenance after the import"
+        );
+        assert_eq!(
+            persisted_turn(&store, "session-1", 1).await.turn.user_message.content,
+            "prompt appended by the import",
+            "the appended turn is written"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_import_does_not_attach_the_stored_record_to_changed_content() {
+        // Blocks the regression where the stored record rides along with text it never described:
+        // changed content is a new record, so the old label must not follow it.
+        use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind;
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let stored = locally_written_turn(
+            "session-1",
+            0,
+            "prompt this installation stored",
+            UserMessageSubmissionKind::ScheduledJob,
+        );
+        store_locally_written_turn(&store, "session-1", &stored).await;
+
+        let mut incoming_turn = imported_turn("session-1", 0, "prompt rewritten by the import");
+        incoming_turn.user_message.metadata = None;
+        let incoming = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![incoming_turn],
+        };
+        store
+            .write_bundle(&incoming)
+            .await
+            .expect("the import applies");
+
+        assert_eq!(
+            persisted_turn(&store, "session-1", 0).await.turn.user_message.content,
+            "prompt rewritten by the import",
+            "the changed text is written"
+        );
+        assert!(
+            stored_provenance_record(&store, "session-1", 0).await.is_none(),
+            "a changed turn carries no provenance record"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_import_over_an_older_stored_schema_keeps_the_stored_record() {
+        // Blocks the regression where an older stored turn file is treated as unattested history:
+        // its storage schema is a separate fact from the record this installation wrote for it.
+        use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind;
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let stored = locally_written_turn(
+            "session-1",
+            0,
+            "prompt stored by an older build",
+            UserMessageSubmissionKind::ScheduledJob,
+        );
+        store_locally_written_turn(&store, "session-1", &stored).await;
+        persist_turn_file(
+            &store,
+            "session-1",
+            0,
+            &StoredDialogTurnFile {
+                schema_version: SESSION_STORAGE_SCHEMA_VERSION - 1,
+                turn: stored.clone(),
+            },
+        )
+        .await;
+
+        let mut incoming_turn = imported_turn("session-1", 0, "prompt stored by an older build");
+        incoming_turn.user_message.metadata = None;
+        let incoming = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![incoming_turn],
+        };
+        store
+            .write_bundle(&incoming)
+            .await
+            .expect("an older stored schema is imported over");
+
+        assert_eq!(
+            stored_provenance_record(&store, "session-1", 0).await,
+            Some(owner_written_provenance_of(
+                UserMessageSubmissionKind::ScheduledJob
+            )),
+            "the record an older build stored survives the import"
+        );
+        assert_eq!(
+            persisted_turn(&store, "session-1", 0).await.schema_version,
+            SESSION_STORAGE_SCHEMA_VERSION,
+            "the rewritten turn carries the current storage schema"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_import_refuses_a_turn_stored_with_a_newer_schema() {
+        // Blocks the regression where an import overwrites a turn this build cannot understand,
+        // discarding content and a provenance record it never read: the schema is its own refusal
+        // and the refusal writes nothing.
+        use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind;
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let stored = locally_written_turn(
+            "session-1",
+            0,
+            "prompt stored by a newer build",
+            UserMessageSubmissionKind::ScheduledJob,
+        );
+        store_locally_written_turn(&store, "session-1", &stored).await;
+        persist_turn_file(
+            &store,
+            "session-1",
+            0,
+            &StoredDialogTurnFile {
+                schema_version: SESSION_STORAGE_SCHEMA_VERSION + 1,
+                turn: stored.clone(),
+            },
+        )
+        .await;
+        let before = session_bytes(&store, "session-1");
+
+        let mut incoming_turn = imported_turn("session-1", 0, "prompt stored by a newer build");
+        incoming_turn.user_message.metadata = None;
+        let incoming = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![incoming_turn],
+        };
+        let error = store
+            .write_bundle(&incoming)
+            .await
+            .expect_err("a newer stored schema is refused");
+        assert!(
+            error.to_string().contains("storage schema"),
+            "the schema fact is reported on its own: {error}"
+        );
+        assert_eq!(
+            session_bytes(&store, "session-1"),
+            before,
+            "a refused import writes nothing"
+        );
+        assert_eq!(
+            stored_provenance_record(&store, "session-1", 0).await,
+            Some(owner_written_provenance_of(
+                UserMessageSubmissionKind::ScheduledJob
+            )),
+            "the record of the refused turn is retained"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_atomic_import_never_overwrites_a_session_that_already_exists() {
+        // Blocks the regression where the publication path replaces a stored Session instead of
+        // refusing it: an atomic import is a new Session, so it can never erase a stored record.
+        use openbitfun_core_types::user_message_provenance::UserMessageSubmissionKind;
+        let temp = tempfile::tempdir().unwrap();
+        let store = OfflineSessionImportStore::new(temp.path());
+        let stored = locally_written_turn(
+            "session-1",
+            0,
+            "prompt this installation stored",
+            UserMessageSubmissionKind::Bot,
+        );
+        store_locally_written_turn(&store, "session-1", &stored).await;
+
+        let incoming = OfflineSessionBundle {
+            metadata: import_metadata("session-1", 1),
+            turns: vec![imported_turn("session-1", 0, "prompt from another machine")],
+        };
+        let error = store
+            .write_bundle_atomic(&incoming)
+            .await
+            .expect_err("an existing Session is never replaced");
+        assert!(
+            error.to_string().contains("already exists"),
+            "the refusal names the existing Session: {error}"
+        );
+        assert_eq!(
+            stored_provenance_record(&store, "session-1", 0).await,
+            Some(owner_written_provenance_of(UserMessageSubmissionKind::Bot)),
+            "the stored record survives the refused import"
+        );
+        assert_eq!(
+            persisted_turn(&store, "session-1", 0).await.turn.user_message.content,
+            "prompt this installation stored",
+            "the stored content survives the refused import"
         );
     }
 }

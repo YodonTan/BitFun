@@ -138,8 +138,8 @@
     },
     "rules": {
       "title": "Learned rules",
-      "description": "A scan reads this project's conversations and proposes rules. A candidate becomes a rule only when you approve it. A rule you write yourself is in force as soon as you add it.",
-      "noBackgroundLearning": "Rules are learned only when you run a scan or a rescan: nothing scans on a schedule, when the workspace is opened, or while you are working, and a learned rule takes effect only after you approve it.",
+      "description": "A scan reads this project's conversations and proposes rules. A candidate becomes a rule only when you approve it, or when a merge you press applies it. A rule you write yourself is in force as soon as you add it.",
+      "noBackgroundLearning": "Rules are learned only when you run a scan or a rescan, and merged only when you press Merge: nothing scans or merges on a schedule, when the workspace is opened, or while you are working. A learned rule takes effect only when you approve it, or when the merge you pressed applies it.",
       "aiUnavailable": "AI learning is unavailable for this project right now: no governance model is selected, or the selected one cannot be used. Rules you approved or wrote yourself are still in force and are still injected.",
       "scan": "Run scan",
       "rescan": "Rescan",
@@ -214,6 +214,7 @@
       "merge": {
         "action": "Merge pending rules",
         "hint": "Merging applies only the proposals the semantic check found clearly new. Every other proposal stays a proposal, and rules you approved yourself are left as they are.",
+        "authorization": "Pressing Merge is your authorization for this batch: a proposal the check proves conflicts with nothing and restates no rule in force becomes effective immediately, with no separate approval. A proposal that conflicts with a rule in force, restates one, or that the check could not decide stays a pending proposal for you to approve or reject. Nothing merges unless you press this.",
         "counts": "{{applied}} applied · {{proposals}} stayed proposals",
         "replayed": "Replay: this merge was already recorded, so these counts describe the recorded merge rather than new work.",
         "appliedTitle": "Rules this merge applied ({{count}})",

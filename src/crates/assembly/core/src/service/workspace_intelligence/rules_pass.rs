@@ -26,9 +26,24 @@
 //! 6. Exactly one generation. A provider failure, a timeout, a cancellation, an unusable reply and
 //!    an invalid document all leave every cursor untouched and record no candidate.
 //! 7. Only a valid reply advances, and only the input the batch actually covered: the prompt
-//!    intervals that reached their frozen bound and the answer shards frozen with them.
+//!    intervals that reached their frozen bound and the answer shards frozen with them. The one
+//!    advance that needs no reply is an interval that was read whole and refused whole, below.
 //! 8. The proposals are recorded and classified **before** any cursor moves, and the classification
 //!    never decides whether the input advances.
+//!
+//! # A fault of one Session, and a refusal of one interval
+//!
+//! A Session whose own source cannot be proved - a record the source could not read, a turn set that
+//! is inconsistent, a directory that cannot be attributed - is isolated: it is diagnosed in
+//! [`ScanReport::sessions_inconsistent`] and [`ScanReport::source_codes`], it is **never** settled,
+//! and the Sessions beside it are still read, generated from and settled. What still ends the pass is
+//! a fault of the pass itself: the scope's admission, a store, or the generation service.
+//!
+//! An interval that was read whole and holds nothing this build will ever learn from settles on its
+//! own, through the ordinary acceptance and without a generation behind it: every turn inside it was
+//! refused by a deterministic fact of its own persisted record. A page that stopped - a hole, a record
+//! the source could not prove, a bound this pass could not take - is never this, and neither is a
+//! Session that still holds an answer nobody processed: unprocessed and retryable input stays pending.
 //!
 //! # Freezing is how a failure stays harmless
 //!
@@ -124,7 +139,8 @@ use super::rules_contract::{
 use super::rules_dedup::{DedupError, DedupRequest, DedupRule, RulesSemanticDedup};
 use super::rules_cursor::{
     accept_scan_batch, freeze_upper_bound, interval_failure, paged_interval, record_bad_input,
-    should_skip_bad_input, RulesAcceptOutcome, RulesCursorBounds, RulesPagedBatch, RulesScanFailure,
+    settles_without_generation, should_skip_bad_input, RulesAcceptOutcome, RulesCursorBounds,
+    RulesPagedBatch, RulesScanFailure,
 };
 use super::rules_model::{
     resolve_rules_model_reference, ExplicitWorkspaceModelGenerator, RulesCandidateGenerator,
@@ -348,7 +364,10 @@ pub(crate) struct ScanReport {
     /// pass answers how much there was to look at, and [`Self::sessions_pending`] says how much of
     /// it stayed for later.
     pub(crate) sessions_listed: usize,
-    /// Sessions whose prompt page covered its frozen bound this pass.
+    /// Sessions whose prompt page covered its frozen bound and was accepted this pass.
+    ///
+    /// An interval that was read whole and refused whole is accepted without a generation behind it,
+    /// so a deterministically refused Session is counted here once and is not offered again.
     pub(crate) sessions_scanned: usize,
     /// Sessions whose interval read produced a page.
     ///
@@ -356,7 +375,8 @@ pub(crate) struct ScanReport {
     /// field exists to show. A Session a bound deferred, a gap stopped or an idle one never got this
     /// far and is counted in [`Self::sessions_pending`] or [`Self::sessions_without_turns`] instead.
     /// It is counted at the page, not at the settle: the difference between [`Self::sessions_read`]
-    /// and [`Self::sessions_scanned`] is "the input was refused" rather than "there was none".
+    /// and [`Self::sessions_scanned`] is "the page could not be settled", and [`Self::code`] names
+    /// why - a deferral, a hole, a record the source could not prove or an unlearnable answer.
     pub(crate) sessions_read: usize,
     /// Prompt items the pages admitted.
     pub(crate) prompts_examined: usize,
@@ -390,6 +410,9 @@ pub(crate) struct ScanReport {
     /// Candidates the reply yielded and the candidate store holds as pending.
     pub(crate) candidates: usize,
     /// Sessions whose cursors advanced.
+    ///
+    /// It counts the Sessions settled through an acceptance, whether a generation stood behind that
+    /// acceptance or the interval was refused whole and needed none.
     pub(crate) sessions_settled: usize,
     /// Sessions this pass did not settle and could not finish.
     ///
@@ -597,6 +620,21 @@ struct SessionInput {
     answer_excluded: usize,
 }
 
+/// One Session whose covered interval holds no learning material at all.
+///
+/// Every turn inside the interval the page read was refused by a deterministic fact of its own
+/// persisted record, and the Session contributed no answer item either, so nothing about it depends
+/// on a model: it settles on its own instead of being re-read on every later pass. It is settled
+/// through the ordinary acceptances, so the range it names is still the range the page read.
+struct RefusedSession {
+    /// The prompt page of this Session, which covered its frozen bound.
+    page: RulesPagedBatch,
+    /// The frozen answer shard of the same Session, when it had one.
+    answers: Option<AnswerShard>,
+    /// Answer records this Session's shard excluded whole because the store will never send them.
+    answer_excluded: usize,
+}
+
 /// What one Session could not contribute.
 struct SessionRefusal {
     code: String,
@@ -646,17 +684,31 @@ impl SessionRefusal {
         }
     }
 
-    /// A Session whose own source is inconsistent or unreadable, which leaves it pending.
+    /// A fault of this one Session's own source: it is isolated, diagnosed and left pending.
     ///
     /// One broken Session must not starve the scope, so its fault is carried as the reason this
     /// Session stays pending rather than ending the pass: the Sessions behind it are unaffected, and
     /// a workspace whose every Session is broken reports this code instead of a blanket `no_input`.
-    fn inconsistent_source(code: &str) -> Self {
+    /// Nothing about it is settled, and every bound it froze goes back through the ledger.
+    fn isolated_source(code: &str) -> Self {
         Self {
             code: code.to_owned(),
             store_code: None,
             pending_sessions: 1,
             page: None,
+        }
+    }
+
+    /// The same fault, carrying the page this Session read before it stopped.
+    ///
+    /// The page travels with the refusal so the facts it answered - what was read, what was refused,
+    /// what was excluded whole - are still reported although nothing of it may settle.
+    fn isolated_source_with_page(code: &str, page: RulesPagedBatch) -> Self {
+        Self {
+            code: code.to_owned(),
+            store_code: None,
+            pending_sessions: 1,
+            page: Some(page),
         }
     }
 
@@ -681,9 +733,12 @@ impl SessionRefusal {
 /// Whether a per-Session refusal code says the Session's own *source* could not be read.
 ///
 /// Those are the refusals a surface has to be able to tell apart from an empty workspace: the
-/// Session's material is unknown, not absent.
+/// Session's material is unknown, not absent. They are isolated to their own Session - diagnosed and
+/// left pending - so they never end the pass.
 fn is_source_fault(code: &str) -> bool {
-    code == SCAN_SESSION_SOURCE_INCONSISTENT_CODE || code == SCAN_SOURCE_UNREADABLE_CODE
+    code == SCAN_SESSION_SOURCE_INCONSISTENT_CODE
+        || code == SCAN_SOURCE_UNREADABLE_CODE
+        || code == SourceReadError::SessionUnattributable.as_str()
 }
 
 /// The bounds one pass froze and still owns, so a failed pass can give them back.
@@ -893,6 +948,9 @@ pub(crate) async fn scan_rules_once_with_deadline(
     report.sessions_listed = sessions.len();
 
     let mut collected: Vec<SessionInput> = Vec::new();
+    // Intervals that were read whole and refused whole: they settle on their own after the walk,
+    // whatever the rest of this pass decides.
+    let mut refusals: Vec<RefusedSession> = Vec::new();
     let mut frozen = FreezeLedger::default();
     let mut remaining_items = MAX_PASS_ITEMS;
     let mut remaining_bytes = MAX_PASS_TOTAL_BYTES;
@@ -950,6 +1008,14 @@ pub(crate) async fn scan_rules_once_with_deadline(
             // its own so a surface can tell "this workspace has nothing yet" from "this workspace's
             // storage could not be read", which is the distinction the answer to a user depends on.
             Ok(Collected::NoTurn) => report.sessions_without_turns += 1,
+            // An interval that was read whole and refused whole is terminal for this build: it is
+            // settled after the walk, through the ordinary acceptances, so no later pass re-reads the
+            // same refusals. The page it walked still answers what the gates said about those turns.
+            Ok(Collected::Refused(refused)) => {
+                observe_page(&mut report, &mut admission, &refused.page);
+                report.answers_excluded += refused.answer_excluded;
+                refusals.push(refused);
+            }
             // A deferred Session takes no material, but the page it walked still answered something:
             // a deferral is not a reason to lose what the admission gates said about those turns.
             Ok(Collected::Pending(page)) => {
@@ -1011,6 +1077,65 @@ pub(crate) async fn scan_rules_once_with_deadline(
     // The Sessions this pass did not reach stay pending for the next one, whose window starts here.
     report.sessions_pending += sessions.len().saturating_sub(walked);
     advance_session_window(&scope_id, sessions.len(), window_start, walked);
+
+    // Deterministic refusals settle on their own, before anything is generated. The intervals they
+    // name were read whole and hold nothing this build will ever learn from, so no later outcome of
+    // this pass - a provider failure, a refused store, a control change - can make them pending
+    // again. Each one is settled through the ordinary acceptances, so the range it names is still
+    // the range the page read; a store that refuses one of them is a storage fault and ends the pass
+    // like any other, with the bounds this pass still owns given back.
+    for refused in &refusals {
+        if let Err(refusal) = advance_prompts(
+            &sidecar,
+            &scope_id,
+            &refused.page,
+            control.generation,
+            &model_id,
+            &refusal_source_revision(&refused.page),
+        )
+        .await
+        {
+            let report = refusal.into_report(report);
+            return frozen
+                .release(
+                    &sidecar,
+                    &answers_root,
+                    &scope_id,
+                    workspace_id,
+                    control.generation,
+                    report,
+                )
+                .await;
+        }
+        report.sessions_scanned += 1;
+        if let Some(shard) = &refused.answers {
+            if let Err(refusal) = advance_answers(
+                &answers_root,
+                &scope_id,
+                workspace_id,
+                &refused.page.session_id,
+                shard,
+            )
+            .await
+            {
+                let report = refusal.into_report(report);
+                return frozen
+                    .release(
+                        &sidecar,
+                        &answers_root,
+                        &scope_id,
+                        workspace_id,
+                        control.generation,
+                        report,
+                    )
+                    .await;
+            }
+        }
+        report.sessions_settled += 1;
+        // The acceptance cleared this Session's bounds itself, so the release below has nothing to
+        // give back for it.
+        frozen.accepted(&refused.page.session_id);
+    }
 
     let mut items: Vec<RulesInputItem> = Vec::new();
     for input in &collected {
@@ -1450,14 +1575,15 @@ fn empty_pass_code(
     SCAN_NO_INPUT_CODE.to_owned()
 }
 
-/// Sessions a pass that ends without a single acceptance leaves behind.
+/// Sessions a pass that ends without a generation leaves behind.
 ///
-/// Nothing was settled, so every Session that is neither caught up nor idle is still pending; a
-/// caught-up one has nothing to settle and an idle one never had.
+/// Every Session that is neither caught up, idle nor settled on its own is still pending: a
+/// caught-up one has nothing to settle, an idle one never had, and an interval that was read whole
+/// and refused whole settled through its own acceptance before this point.
 fn unsettled_sessions(report: &ScanReport, caught_up: usize) -> usize {
     report
         .sessions_listed
-        .saturating_sub(caught_up + report.sessions_without_turns)
+        .saturating_sub(caught_up + report.sessions_without_turns + report.sessions_settled)
 }
 
 /// The report's rejection rows: one per non-zero reason, in the declared code order.
@@ -1540,6 +1666,11 @@ fn provenance_of(workspace_id: &str, session_id: &str) -> RulesSessionProvenance
 enum Collected {
     /// Its interval was read, and these items are part of this pass's batch.
     Input(SessionInput),
+    /// Its interval was read whole and holds nothing this build will ever learn from.
+    ///
+    /// It is terminal, not pending: no model, no budget and no later pass can turn those refusals
+    /// into learning material, so it settles on its own.
+    Refused(RefusedSession),
     /// It has something left this pass could not take, with the page it read before it stopped.
     ///
     /// The page is carried even though nothing of it is generated: a deferral is not a reason to
@@ -1640,7 +1771,9 @@ async fn collect_session(
                     identity,
                 )
                 .await;
-                return Err(SessionRefusal::pass(SCAN_SOURCE_UNREADABLE_CODE));
+                // A record this build could not prove is a fault of this one Session: it is isolated,
+                // diagnosed and left unsettled, and the Sessions beside it are still read.
+                return Err(SessionRefusal::isolated_source(SCAN_SOURCE_UNREADABLE_CODE));
             }
             let Some(upper) = freeze_upper_bound(&probe.turns, settled.as_ref(), bounds) else {
                 // Three facts leave nothing to freeze, and they are not the same answer: a Session
@@ -1681,6 +1814,8 @@ async fn collect_session(
     if read.stores_no_turn {
         return Ok(Collected::NoTurn);
     }
+    // A bound that no longer names a forward interval of this Session's own records is a fault of the
+    // cursor state, not a corruption of one record: it ends the pass like any other storage fault.
     let page = paged_interval(&read, &session, settled.as_ref(), &upper, bounds)
         .map_err(|refusal| SessionRefusal::pass(refusal.code()))?;
     if let Some(failure) = interval_failure(&read, &page) {
@@ -1694,7 +1829,12 @@ async fn collect_session(
                     &identity,
                 )
                 .await;
-                Err(SessionRefusal::pass(SCAN_SOURCE_UNREADABLE_CODE))
+                // The interval stays exactly where it was and nothing past the record is read: the
+                // Session is isolated, and the Sessions beside it are still read.
+                Err(SessionRefusal::isolated_source_with_page(
+                    SCAN_SOURCE_UNREADABLE_CODE,
+                    page,
+                ))
             }
             // A bound deferred this interval: it stays pending for a later pass, nothing is settled
             // for it, and the page it did read is still reported.
@@ -1704,12 +1844,12 @@ async fn collect_session(
             RulesScanFailure::ServiceFailure | RulesScanFailure::ValidationFailed => {
                 Err(SessionRefusal::pass(GENERATOR_PROVIDER_CODE))
             }
-            RulesScanFailure::SourceSnapshotStale => {
-                Err(SessionRefusal::pass(SCAN_BUDGET_DEFERRED_CODE))
-            }
-            RulesScanFailure::SingleBadInput { .. } => {
-                Err(SessionRefusal::pass(SCAN_SOURCE_UNREADABLE_CODE))
-            }
+            // The page and the read disagree about the same interval, so this Session's own read is
+            // not trustworthy: it stays pending and unsettled, and the pass carries on.
+            RulesScanFailure::SourceSnapshotStale => Ok(Collected::Pending(Some(page))),
+            RulesScanFailure::SingleBadInput { .. } => Err(
+                SessionRefusal::isolated_source_with_page(SCAN_SOURCE_UNREADABLE_CODE, page),
+            ),
         };
     }
     if !page.reached_upper {
@@ -1762,6 +1902,18 @@ async fn collect_session(
 
     let mut items: Vec<RulesInputItem> = page.items.clone();
     items.extend(answer_items);
+    if items.is_empty() && settles_without_generation(&page) {
+        // The interval was read whole, every turn inside it was refused by a deterministic fact of
+        // its own record, and this Session contributed no answer item either. No model, no budget
+        // and no later pass can turn that into learning material, so it settles on its own instead
+        // of being re-read for ever. A page that stopped - a hole, a record the source could not
+        // prove, a bound this pass could not take - is never this and stays pending above.
+        return Ok(Collected::Refused(RefusedSession {
+            page,
+            answers,
+            answer_excluded,
+        }));
+    }
     Ok(Collected::Input(SessionInput {
         page,
         answers,
@@ -1800,11 +1952,12 @@ async fn read_interval(
     {
         Ok(Ok(read)) => Ok(read),
         Ok(Err(error)) => Err(match error {
-            // A Session whose own turn storage cannot be enumerated is a fault of that one Session,
-            // not of the scope: the pass names it and carries on, because the Sessions behind it are
-            // unaffected and a whole-workspace `no_input` would be a false answer.
-            SourceReadError::SessionSourceInconsistent => {
-                SessionRefusal::inconsistent_source(error.as_str())
+            // A Session that cannot be attributed, or whose own turn storage cannot be enumerated, is
+            // a fault of that one Session, not of the scope: the pass names it, leaves it unsettled
+            // and carries on, because the Sessions behind it are unaffected and a whole-workspace
+            // `no_input` would be a false answer.
+            SourceReadError::SessionUnattributable | SourceReadError::SessionSourceInconsistent => {
+                SessionRefusal::isolated_source(error.as_str())
             }
             other => SessionRefusal::pass(other.as_str()),
         }),
@@ -2138,6 +2291,27 @@ fn batch_source_revision(batch: &RulesPromptBatch) -> String {
     let mut hasher = Sha256::new();
     for item in &batch.items {
         hasher.update(item.item_id.as_bytes());
+        hasher.update([0u8]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// The fingerprint a refusal acceptance is filed under: a digest over the interval it settled.
+///
+/// It carries no candidate and no text - the acceptance it belongs to names no rule - so it is
+/// derived from the Session, the bound the page covered and the identities the page excluded whole.
+/// Two passes that read the same interval file the same revision, and the shape stays the digest the
+/// batch revision uses.
+fn refusal_source_revision(page: &RulesPagedBatch) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(page.session_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(page.upper.turn_index.to_string().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(page.upper.message_id.as_bytes());
+    hasher.update([0u8]);
+    for identity in &page.excluded_overlong {
+        hasher.update(identity.message_id.as_bytes());
         hasher.update([0u8]);
     }
     hex::encode(hasher.finalize())

@@ -59,6 +59,40 @@ pub struct DialogQueueRequest {
     pub action: DialogQueueAction,
 }
 
+/// Origin a host-side caller can vouch for when it enqueues a message.
+///
+/// This is host-owned state and deliberately not wire data: `DialogQueueRequest`
+/// carries no source, so no transport can declare one, and an origin exists
+/// only when an in-process caller received the work from a surface it owns
+/// (for example the host's own relay listener or bot router).
+///
+/// `Unknown` keeps the historical behaviour: the queued message persists
+/// unattested instead of naming a surface that never submitted it. Absence is
+/// the honest state for a caller that forwards work it did not produce, so a
+/// caller without proof must leave this unknown rather than guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DialogQueueOrigin {
+    #[default]
+    Unknown,
+    /// This host received the submission from `source` itself.
+    Confirmed(crate::DialogTriggerSource),
+}
+
+impl DialogQueueOrigin {
+    pub const fn confirmed(source: crate::DialogTriggerSource) -> Self {
+        Self::Confirmed(source)
+    }
+
+    /// The source a queue admission may attest, or `None` when the caller
+    /// cannot vouch for one.
+    pub const fn attested_trigger_source(self) -> Option<crate::DialogTriggerSource> {
+        match self {
+            Self::Unknown => None,
+            Self::Confirmed(source) => Some(source),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DialogQueueStatus {
@@ -185,5 +219,44 @@ mod tests {
             "composerPresentation":{"version":1}});
         let item: DialogQueueItem = serde_json::from_value(extended.clone()).unwrap();
         assert_eq!(serde_json::to_value(item).unwrap(), extended);
+    }
+
+    /// Blocks a transport declaring where a queued message came from.
+    ///
+    /// The queue request is wire data and carries no origin, so a request that
+    /// self-reports one - in any spelling - decodes to the same request and
+    /// never reaches the queued message. Only a host-side caller can name an
+    /// origin, and a caller that cannot vouch for one leaves it unknown.
+    #[test]
+    fn queue_request_wire_carries_no_origin() {
+        let forged = serde_json::json!({"sessionId":"session", "queueEpoch":"owner", "action":"submit",
+            "message":{"turnId":"turn", "content":"follow up", "agentType":"Standard"},
+            "origin":"bot", "source":"bot", "sourceAttested":true, "triggerSource":"bot"});
+        let request: DialogQueueRequest = serde_json::from_value(forged).unwrap();
+        let DialogQueueAction::Submit { message } = &request.action else {
+            panic!("submit")
+        };
+        assert!(
+            message.metadata.is_empty(),
+            "a self-reported source must not reach the queued message"
+        );
+        let encoded = serde_json::to_value(&request).unwrap();
+        for field in ["origin", "source", "sourceAttested", "triggerSource"] {
+            assert!(
+                encoded.get(field).is_none(),
+                "the queue wire must not carry {field}"
+            );
+        }
+
+        let unknown = DialogQueueOrigin::default();
+        assert_eq!(unknown, DialogQueueOrigin::Unknown);
+        assert_eq!(unknown.attested_trigger_source(), None);
+
+        let source = crate::DialogTriggerSource::Bot;
+        let confirmed = DialogQueueOrigin::confirmed(source);
+        assert_eq!(
+            confirmed.attested_trigger_source(),
+            Some(crate::DialogTriggerSource::Bot)
+        );
     }
 }

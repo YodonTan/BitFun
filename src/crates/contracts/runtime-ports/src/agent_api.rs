@@ -2009,6 +2009,22 @@ pub trait AgentDialogTurnPort: Send + Sync {
         ))
     }
 
+    /// Queue management for a caller that received the request from a surface
+    /// it owns.
+    ///
+    /// The origin is host-owned and never wire data, so it is a separate
+    /// parameter instead of a request field. A provider that does not override
+    /// this keeps the unattested behaviour of `manage_dialog_queue`: an origin
+    /// it cannot honour must never become an attestation.
+    async fn manage_dialog_queue_from(
+        &self,
+        request: crate::DialogQueueRequest,
+        origin: crate::DialogQueueOrigin,
+    ) -> PortResult<crate::DialogQueueSnapshot> {
+        let _ = origin;
+        self.manage_dialog_queue(request).await
+    }
+
     async fn submit_dialog_turn(
         &self,
         request: AgentDialogTurnRequest,

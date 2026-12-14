@@ -1,5 +1,5 @@
 use openbitfun_runtime_ports::{
-    DialogQueueAction as Action, DialogQueueMessage, DialogQueueRequest,
+    DialogQueueAction as Action, DialogQueueMessage, DialogQueueOrigin, DialogQueueRequest,
     DialogQueueStatus as Status,
 };
 
@@ -1844,4 +1844,211 @@ fn host_queue_submission_persists_no_provenance_record() {
             .cancel_dialog_turn(id, "queued-provenance")
             .await;
     });
+}
+
+/// One persisted session whose queue submissions can be read back from disk.
+async fn queue_provenance_fixture(
+    workspace_name: &str,
+) -> (
+    Arc<DialogScheduler>,
+    Arc<SessionManager>,
+    tempfile::TempDir,
+    String,
+) {
+    let (scheduler, sessions, _, root) = test_scheduler_with_persistence(true);
+    let id = "host-queue-session";
+    let workspace = fixture_workspace_dir(root.path().join(workspace_name));
+    sessions
+        .create_session_with_id(
+            Some(id.into()),
+            "Queue provenance".into(),
+            "Standard".into(),
+            SessionConfig {
+                tool_presentation_mode: Default::default(),
+                workspace_path: Some(workspace.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    TEST_MODEL_RESOLUTION_AI_CONFIG
+        .scope(
+            host_queue_lifecycle_model(),
+            sessions.update_session_model_id(id, "queue-lifecycle-model"),
+        )
+        .await
+        .unwrap();
+    let epoch = scheduler
+        .manage_host_queue(request(None, Action::List))
+        .await
+        .unwrap()
+        .queue_epoch;
+    (scheduler, sessions, root, epoch)
+}
+
+/// Admits one queue message under `origin` in a fresh persisted session and
+/// returns the scheduler with the user-message metadata the owner persisted.
+async fn queue_submission_metadata(
+    workspace: &str,
+    origin: DialogQueueOrigin,
+    input: DialogQueueMessage,
+) -> (Arc<DialogScheduler>, Option<serde_json::Value>) {
+    let (scheduler, sessions, _root, epoch) =
+        queue_provenance_fixture(workspace).await;
+    let id = "host-queue-session";
+    let submit = request(Some(&epoch), Action::Submit { message: input });
+    let admitted = scheduler.execute_queue_request_from(submit, origin);
+    let accepted = TEST_MODEL_RESOLUTION_AI_CONFIG
+        .scope(host_queue_lifecycle_model(), Box::pin(admitted))
+        .await
+        .unwrap();
+    assert_eq!(accepted.receipt.unwrap().status, Status::Started);
+    let storage = sessions.effective_session_storage_path(id).await.unwrap();
+    let queued = sessions
+        .persistence_manager()
+        .load_dialog_turn(&storage, id, 0)
+        .await
+        .unwrap()
+        .expect("the queued submission must be persisted before it executes");
+    let metadata = queued.user_message.metadata;
+    (scheduler, metadata)
+}
+
+/// Blocks the host queue laundering a source the host itself can confirm.
+///
+/// The relay listener and the bot router know which surface delivered a queue
+/// command, so a message they enqueue must keep that source all the way to the
+/// persisted turn. Dropping it turns a `bot` submission into an unattested row,
+/// which the rules-learning deny list admits as human-typed text.
+#[test]
+fn host_queue_confirmed_origin_persists_its_own_kind() {
+    use openbitfun_core_types::user_message_provenance::UserMessageProvenance;
+
+    run_host_queue_lifecycle_test(|| async {
+        let id = "host-queue-session";
+        for (source, kind) in [
+            (DialogTriggerSource::Bot, "bot"),
+            (DialogTriggerSource::RemoteRelay, "remote_relay"),
+        ] {
+            let origin = DialogQueueOrigin::confirmed(source);
+            let input = message("queued-origin");
+            let admitted = queue_submission_metadata("confirmed-origin", origin, input);
+            let (scheduler, metadata) = admitted.await;
+            let record = UserMessageProvenance::from_metadata(metadata.as_ref());
+            assert_eq!(
+                record.map(|record| record.kind.as_str()),
+                Some(kind),
+                "a confirmed {source:?} origin must persist its own kind"
+            );
+            let _ = scheduler
+                .coordinator
+                .cancel_dialog_turn(id, "queued-origin")
+                .await;
+        }
+    });
+}
+
+/// Blocks a transport writing its own provenance record into a queued message.
+///
+/// The queued message is caller metadata, so a record it carries is never
+/// evidence: without a confirmed origin it is removed, and with one it is
+/// replaced by the host's own source. The caller's unrelated keys survive.
+#[test]
+fn host_queue_forged_provenance_metadata_never_survives() {
+    use openbitfun_core_types::user_message_provenance::{
+        UserMessageProvenance, CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+        USER_MESSAGE_PROVENANCE_METADATA_KEY,
+    };
+
+    run_host_queue_lifecycle_test(|| async {
+        let id = "host-queue-session";
+        let bot = DialogQueueOrigin::confirmed(DialogTriggerSource::Bot);
+        let cases = [(DialogQueueOrigin::Unknown, None), (bot, Some("bot"))];
+        for (origin, expected) in cases {
+            let mut input = message("queued-forged");
+            input.metadata.insert(
+                USER_MESSAGE_PROVENANCE_METADATA_KEY.into(),
+                serde_json::json!({
+                    "schema_version": CURRENT_USER_MESSAGE_PROVENANCE_SCHEMA_VERSION,
+                    "kind": "desktop_ui",
+                }),
+            );
+            input
+                .metadata
+                .insert("surface".into(), serde_json::json!("forwarded"));
+            let admitted = queue_submission_metadata("forged-record", origin, input);
+            let (scheduler, metadata) = admitted.await;
+            assert_eq!(
+                metadata.as_ref().and_then(|value| value.get("surface")),
+                Some(&serde_json::json!("forwarded")),
+                "the caller's own keys keep their value"
+            );
+            let record = UserMessageProvenance::from_metadata(metadata.as_ref());
+            assert_eq!(
+                record.map(|record| record.kind.as_str()),
+                expected,
+                "a caller-supplied record must never survive as an attestation"
+            );
+            let _ = scheduler
+                .coordinator
+                .cancel_dialog_turn(id, "queued-forged")
+                .await;
+        }
+    });
+}
+
+/// Blocks a confirmed origin being lost while a message waits, and blocks an
+/// unconfirmed one becoming a claim.
+///
+/// The origin is fixed when the host admits the message: it survives parking
+/// behind an active turn, and a caller that cannot vouch for one keeps the
+/// user-work routing label without any attestation.
+#[tokio::test]
+async fn host_queue_parked_entry_keeps_its_origin_until_it_starts() {
+    let (scheduler, _sessions, _root, epoch) = fixture().await;
+    let id = "host-queue-session";
+    let bot = DialogQueueOrigin::confirmed(DialogTriggerSource::Bot);
+    scheduler
+        .manage_host_queue_from(
+            request(
+                Some(&epoch),
+                Action::Submit {
+                    message: message("parked-confirmed"),
+                },
+            ),
+            bot,
+        )
+        .await
+        .unwrap();
+    scheduler
+        .manage_host_queue(request(
+            Some(&epoch),
+            Action::Submit {
+                message: message("parked-unknown"),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let confirmed = scheduler.queues.dequeue_next(id).unwrap();
+    assert_eq!(confirmed.turn_id.as_deref(), Some("parked-confirmed"));
+    assert_eq!(
+        confirmed.policy.attested_trigger_source(),
+        Some(DialogTriggerSource::Bot),
+        "a confirmed origin must survive until the turn starts"
+    );
+    assert_eq!(confirmed.policy.trigger_source, DialogTriggerSource::Bot);
+
+    let unknown = scheduler.queues.dequeue_next(id).unwrap();
+    assert_eq!(unknown.turn_id.as_deref(), Some("parked-unknown"));
+    assert_eq!(
+        unknown.policy.attested_trigger_source(),
+        None,
+        "an unconfirmed origin must not become an attestation"
+    );
+    assert_eq!(
+        unknown.policy.trigger_source,
+        DialogTriggerSource::DesktopUi,
+        "an unconfirmed origin keeps the user-work routing label"
+    );
 }

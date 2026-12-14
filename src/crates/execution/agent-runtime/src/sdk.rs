@@ -701,6 +701,16 @@ impl AgentRuntime {
         self.inner.manage_dialog_queue(request).await
     }
 
+    /// Queue management for a caller that can vouch for where the request came
+    /// from. The origin is host-owned and never wire data.
+    pub async fn manage_dialog_queue_from(
+        &self,
+        request: openbitfun_runtime_ports::DialogQueueRequest,
+        origin: openbitfun_runtime_ports::DialogQueueOrigin,
+    ) -> Result<openbitfun_runtime_ports::DialogQueueSnapshot, RuntimeError> {
+        self.inner.manage_dialog_queue_from(request, origin).await
+    }
+
     pub async fn submit_dialog_turn(
         &self,
         request: AgentDialogTurnRequest,

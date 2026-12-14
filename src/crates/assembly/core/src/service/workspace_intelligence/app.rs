@@ -782,6 +782,9 @@ pub struct ScanReport {
     /// `no_learnable_input` for pages read and refused whole (including items excluded for their own
     /// length), then `scan_deferred` again when nothing was read and Sessions were left unread, and
     /// `no_input` only when nothing was read and nothing was left behind.
+    ///
+    /// A page that was read whole and refused whole settles on its own, so `no_learnable_input` is
+    /// answered once for such an interval and a later pass has nothing left to read there.
     pub code: String,
     /// The explicit model reference the pass ran under, when it got that far.
     pub model_id: Option<String>,
@@ -791,14 +794,17 @@ pub struct ScanReport {
     /// pass answers how much there was to look at, and [`Self::sessions_pending`] says how much of it
     /// stayed for later.
     pub sessions_listed: usize,
-    /// Sessions the pass read.
+    /// Sessions whose covered interval this pass accepted.
+    ///
+    /// An interval that was read whole and refused whole is accepted without a generation behind it,
+    /// so a deterministically refused Session is counted here exactly once and is not offered again.
     pub sessions_scanned: usize,
     /// Sessions whose interval read produced a page.
     ///
     /// A page is read even when every row of it is refused or excluded, which is what this counter is
-    /// for. It differs from [`Self::sessions_scanned`] exactly then: `sessionsRead > 0` with
-    /// `sessionsScanned == 0` is "there was material and it was refused", which is what
-    /// [`Self::code`] answers with `no_learnable_input`.
+    /// for. It differs from [`Self::sessions_scanned`] when the page could not be settled: a bound, a
+    /// hole, a record the source could not prove or an unlearnable answer leaves that Session pending,
+    /// and [`Self::code`] names why.
     pub sessions_read: usize,
     /// Prompt items the pages admitted.
     pub prompts_examined: usize,
@@ -827,24 +833,28 @@ pub struct ScanReport {
     /// Candidates the reply yielded, held as pending proposals.
     pub candidates: usize,
     /// Sessions whose cursors advanced.
+    ///
+    /// It counts the Sessions settled through an acceptance, whether a generation stood behind that
+    /// acceptance or the interval was refused whole and needed none.
     pub sessions_settled: usize,
     /// Sessions this pass did not settle and could not finish.
     ///
-    /// It is the Sessions the walk never reached - outside its window, behind a full batch, or behind
-    /// a source fault that ended the pass - plus the ones a bound, a hole, a source fault or an
-    /// unlearnable answer left pending. A Session with nothing left to read is **not** here: it is
-    /// caught up, and counting it would make a drained scope look stalled for as long as it stays
-    /// quiet. A pass that stops early counts every Session it never reached here - the fault itself is
-    /// named in [`Self::sessions_inconsistent`] and [`Self::source_codes`] - so a fault reads as work
-    /// left for the next pass rather than as absence.
+    /// It is the Sessions the walk never reached - outside its window or behind a full batch - plus
+    /// the ones a bound, a hole, an unlearnable answer or a source fault left pending. A Session with
+    /// nothing left to read is **not** here: it is caught up, and counting it would make a drained
+    /// scope look stalled for as long as it stays quiet. A per-Session source fault no longer ends the
+    /// pass: that Session is isolated, counted here and named in [`Self::sessions_inconsistent`] and
+    /// [`Self::source_codes`], so a fault reads as work left for the next pass rather than as absence.
     pub sessions_pending: usize,
     /// Sessions this pass walked whose own storage genuinely holds no turn.
     ///
     /// The "idle, not broken" answer: such a Session has no turn on disk at all. A Session whose
-    /// turn storage cannot be read is counted in [`Self::sessions_inconsistent`] instead, and the
-    /// pass answers with that code rather than `no_input`.
+    /// turn storage cannot be read is counted in [`Self::sessions_inconsistent`] instead, and a pass
+    /// with nothing else to answer names that fault rather than `no_input`.
     pub sessions_without_turns: usize,
     /// Sessions whose own source could not be read: an inconsistent turn set or an unreadable record.
+    ///
+    /// Such a Session is diagnosed and never settled, and the Sessions beside it are still read.
     pub sessions_inconsistent: usize,
     /// The stable codes those per-Session source faults answered, in the order they were seen.
     pub source_codes: Vec<String>,

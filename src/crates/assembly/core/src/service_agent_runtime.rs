@@ -412,6 +412,15 @@ impl AgentDialogTurnPort for ConfiguredPluginDialogTurnPort {
         &self,
         request: openbitfun_runtime_ports::DialogQueueRequest,
     ) -> PortResult<openbitfun_runtime_ports::DialogQueueSnapshot> {
+        let origin = openbitfun_runtime_ports::DialogQueueOrigin::Unknown;
+        self.manage_dialog_queue_from(request, origin).await
+    }
+
+    async fn manage_dialog_queue_from(
+        &self,
+        request: openbitfun_runtime_ports::DialogQueueRequest,
+        origin: openbitfun_runtime_ports::DialogQueueOrigin,
+    ) -> PortResult<openbitfun_runtime_ports::DialogQueueSnapshot> {
         if matches!(
             &request.action,
             openbitfun_runtime_ports::DialogQueueAction::Submit { .. }
@@ -419,7 +428,7 @@ impl AgentDialogTurnPort for ConfiguredPluginDialogTurnPort {
         ) {
             self.submission.ensure_session(&request.session_id).await;
         }
-        self.inner.manage_dialog_queue(request).await
+        self.inner.manage_dialog_queue_from(request, origin).await
     }
 
     async fn submit_dialog_turn(
@@ -1167,6 +1176,20 @@ fn core_dialog_submission_policy(policy: RemoteDialogSubmissionPolicy) -> Dialog
     };
 
     DialogSubmissionPolicy::new(trigger_source, queue_priority)
+}
+
+/// The queue origin this host can vouch for when one of its own remote
+/// surfaces enqueues a message. The source is host-owned: the relay listener
+/// and the bot router each pass their own, and no wire payload can set it.
+#[cfg(feature = "remote-connect")]
+fn remote_dialog_queue_origin(
+    source: RemoteConnectSubmissionSource,
+) -> openbitfun_runtime_ports::DialogQueueOrigin {
+    let trigger_source = match source {
+        RemoteConnectSubmissionSource::Relay => DialogTriggerSource::RemoteRelay,
+        RemoteConnectSubmissionSource::Bot => DialogTriggerSource::Bot,
+    };
+    openbitfun_runtime_ports::DialogQueueOrigin::confirmed(trigger_source)
 }
 
 #[cfg(feature = "remote-connect")]
@@ -3094,6 +3117,29 @@ impl<'a> CoreRemoteDialogRuntimeHost<'a> {
         &self,
         request: openbitfun_runtime_ports::DialogQueueRequest,
     ) -> Result<openbitfun_runtime_ports::DialogQueueSnapshot, String> {
+        let origin = openbitfun_runtime_ports::DialogQueueOrigin::Unknown;
+        self.manage_queue_with_origin(request, origin).await
+    }
+
+    /// Queue management for the surface this host received the command from.
+    ///
+    /// The host owns the source: its relay listener and its bot router each
+    /// know which one delivered the command, and the wire request carries no
+    /// source of its own.
+    pub(crate) async fn manage_dialog_queue_from(
+        &self,
+        request: openbitfun_runtime_ports::DialogQueueRequest,
+        source: RemoteConnectSubmissionSource,
+    ) -> Result<openbitfun_runtime_ports::DialogQueueSnapshot, String> {
+        let origin = remote_dialog_queue_origin(source);
+        self.manage_queue_with_origin(request, origin).await
+    }
+
+    async fn manage_queue_with_origin(
+        &self,
+        request: openbitfun_runtime_ports::DialogQueueRequest,
+        origin: openbitfun_runtime_ports::DialogQueueOrigin,
+    ) -> Result<openbitfun_runtime_ports::DialogQueueSnapshot, String> {
         let binding = self.resolve_binding_workspace(&request.session_id).await;
         if !self.remote_session_exists(&request.session_id).await? {
             let binding = binding
@@ -3102,7 +3148,7 @@ impl<'a> CoreRemoteDialogRuntimeHost<'a> {
                 .await?;
         }
         self.runtime
-            .manage_dialog_queue(request)
+            .manage_dialog_queue_from(request, origin)
             .await
             .map_err(CoreServiceAgentRuntime::runtime_error_message)
     }

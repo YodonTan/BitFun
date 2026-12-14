@@ -3324,6 +3324,14 @@ impl AgentDialogTurnPort for DialogScheduler {
         self.manage_host_queue(request).await
     }
 
+    async fn manage_dialog_queue_from(
+        &self,
+        request: openbitfun_runtime_ports::DialogQueueRequest,
+        origin: openbitfun_runtime_ports::DialogQueueOrigin,
+    ) -> PortResult<openbitfun_runtime_ports::DialogQueueSnapshot> {
+        self.manage_host_queue_from(request, origin).await
+    }
+
     async fn submit_dialog_turn(
         &self,
         request: AgentDialogTurnRequest,

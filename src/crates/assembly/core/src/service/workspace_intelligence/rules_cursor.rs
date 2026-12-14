@@ -116,6 +116,10 @@
 //! [`RulesAcceptOutcome::Applied`] moves a caller's position. A legitimate zero-candidate batch is
 //! an acceptance like any other.
 //!
+//! A page that admitted nothing at all is such a batch too: [`settles_without_generation`] names
+//! the one shape a caller may accept without a generation behind it, and it is deliberately the
+//! shape that read its whole interval and refused every turn of it - never a page that stopped.
+//!
 //! A re-delivered batch is answered [`RulesAcceptOutcome::Replayed`]: the store already holds that
 //! range, it writes nothing, and the caller's settled position stays exactly where it is. A replay
 //! therefore never re-advances a cursor and is never counted as a second unit of progress. An old
@@ -710,6 +714,27 @@ fn deferred_position(
         return turn.turn_index.checked_add(1);
     }
     settled.and_then(|point| point.turn_index.checked_add(1))
+}
+
+/// Whether one finished page may settle on its own, without a generation behind it.
+///
+/// A page that covered its frozen bound, stopped in front of nothing and admitted no item at all
+/// carries no learning material: every turn inside the interval it read was refused by a
+/// deterministic fact of its own persisted record - a denied submission kind, a known
+/// system-generated marker, an empty text, a missing id, or a text excluded whole for its own
+/// length. Nothing about such an interval depends on a model, so a caller may accept it directly
+/// instead of re-reading the same refusals on every later pass. The acceptance is an ordinary one,
+/// fenced by the same bound and the same page facts as any other, so it can never name a range the
+/// page did not read.
+///
+/// A page that did not cover its bound, or that stopped in front of a gap or a record the source
+/// could not prove, is never this: input it did not read stays pending, and settling it would skip
+/// past input nobody processed.
+pub(crate) fn settles_without_generation(page: &RulesPagedBatch) -> bool {
+    page.reached_upper
+        && page.stopped_before_gap.is_none()
+        && page.admitted.is_empty()
+        && page.items.is_empty()
 }
 
 /// Whether one finished page may be offered to the candidate owner at all.
@@ -1691,6 +1716,45 @@ mod tests {
             .await,
             RulesAcceptOutcome::Replayed { revision: 4 },
             "a re-delivered batch is not a second unit of progress"
+        );
+    }
+
+    /// Blocks the regression where a page that stopped short of its bound is settled because it
+    /// admitted nothing: only a page that read its whole interval and refused every turn of it may
+    /// settle without a generation behind it.
+    #[test]
+    fn only_a_page_that_covered_its_bound_settles_without_a_generation() {
+        let stored = turns(3);
+        let frozen = bounds(16, 1_024, 64);
+        let upper = freeze_upper_bound(&stored, None, &frozen).expect("the interval freezes");
+        let page = page_batch(&stored, &provenance(), None, &upper, &frozen)
+            .expect("the bound the freeze named is a forward interval");
+        assert!(
+            !settles_without_generation(&page),
+            "a page that admitted input needs a generation before it may settle"
+        );
+
+        let denied: Vec<DialogTurnData> = (0..3)
+            .map(|index| denied_turn(index, &format!("prompt {index}")))
+            .collect();
+        let upper = freeze_upper_bound(&denied, None, &frozen).expect("the interval freezes");
+        let page = page_batch(&denied, &provenance(), None, &upper, &frozen)
+            .expect("the bound the freeze named is a forward interval");
+        assert!(page.items.is_empty() && page.admitted.is_empty());
+        assert!(page.reached_upper && page.stopped_before_gap.is_none());
+        assert!(
+            settles_without_generation(&page),
+            "an interval that was read whole and refused whole may settle on its own"
+        );
+
+        let gapped = vec![denied_turn(0, "prompt 0"), denied_turn(2, "prompt 2")];
+        let upper = turn_point(&gapped[1]);
+        let page = page_batch(&gapped, &provenance(), None, &upper, &frozen)
+            .expect("the interval is a forward one");
+        assert!(page.stopped_before_gap.is_some());
+        assert!(
+            !settles_without_generation(&page),
+            "a page that stopped in front of a hole must stay pending"
         );
     }
 }

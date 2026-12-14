@@ -7,7 +7,8 @@ use openbitfun_core_types::{
 };
 use openbitfun_events::{AgenticEvent, ToolEventData};
 use openbitfun_runtime_ports::{
-    AgentSubmissionSource, RemoteControlSessionState, RemoteControlStateSnapshot,
+    AgentSubmissionSource, DialogQueueAction, DialogQueueRequest, DialogQueueSnapshot,
+    RemoteControlSessionState, RemoteControlStateSnapshot,
 };
 use openbitfun_services_integrations::remote_connect::{
     agent_input_attachment_from_remote_image_context, build_lan_relay_url_with_ip,
@@ -1097,6 +1098,7 @@ struct RecordingCommandHost {
     submitted_dialog: Mutex<Option<RemoteDialogSubmissionRequest<String>>>,
     steered_dialog: Mutex<Option<RemoteDialogSteerRequest<String>>>,
     cancel_request: Mutex<Option<RemoteCancelTaskRequest>>,
+    queued_dialog: Mutex<Option<(DialogQueueRequest, RemoteConnectSubmissionSource)>>,
     explicit_context_ids: Mutex<Vec<String>>,
     legacy_image_names: Mutex<Vec<String>>,
 }
@@ -1104,6 +1106,14 @@ struct RecordingCommandHost {
 impl RecordingCommandHost {
     fn events(&self) -> Vec<String> {
         self.events.lock().unwrap().clone()
+    }
+
+    fn queued_dialog(&self) -> (DialogQueueRequest, RemoteConnectSubmissionSource) {
+        self.queued_dialog
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("dialog queue requested")
     }
 
     fn submitted_dialog(&self) -> RemoteDialogSubmissionRequest<String> {
@@ -1198,6 +1208,38 @@ impl RemoteCommandRuntimeHost for RecordingCommandHost {
         }
     }
 
+    async fn manage_dialog_queue(
+        &self,
+        _request: DialogQueueRequest,
+    ) -> Result<DialogQueueSnapshot, String> {
+        self.events.lock().unwrap().push("queue".to_string());
+        Err("dialog_queue_v1 is not supported".into())
+    }
+
+    async fn manage_dialog_queue_from(
+        &self,
+        request: DialogQueueRequest,
+        source: RemoteConnectSubmissionSource,
+    ) -> Result<DialogQueueSnapshot, String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("queue_from:{}", source.metadata_source()));
+        let session_id = request.session_id.clone();
+        *self.queued_dialog.lock().unwrap() = Some((request, source));
+        Ok(DialogQueueSnapshot {
+            session_id,
+            queue_epoch: "owner".to_string(),
+            revision: 0,
+            active_turn_id: None,
+            items: Vec::new(),
+            supports_reorder: Some(true),
+            capacity: 10,
+            used: 0,
+            receipt: None,
+        })
+    }
+
     async fn submit_dialog(
         &self,
         request: RemoteDialogSubmissionRequest<Self::ImageContext>,
@@ -1253,6 +1295,54 @@ impl RemoteCommandRuntimeHost for RecordingCommandHost {
         *self.explicit_context_ids.lock().unwrap() = ids.clone();
         ids.into_iter().map(|id| format!("explicit:{id}")).collect()
     }
+}
+
+/// Blocks the host dropping the surface it received a queue command from.
+///
+/// The host itself knows whether its relay listener or its bot router delivered
+/// the command, and the queue wire carries no source, so a client that
+/// self-reports one must not change what the host can attest.
+#[tokio::test]
+async fn dialog_queue_command_keeps_the_host_side_source() {
+    let host = RecordingCommandHost::default();
+    let command: RemoteCommand = serde_json::from_value(serde_json::json!({
+        "cmd": "dialog_queue",
+        "request": {
+            "sessionId": "session-1",
+            "queueEpoch": "owner",
+            "action": "submit",
+            "message": {"turnId": "queued-1", "content": "follow up", "agentType": "Standard"},
+            "origin": "desktop_ui",
+            "source": "desktop_ui",
+            "sourceAttested": true
+        }
+    }))
+    .unwrap();
+
+    let bot = RemoteConnectSubmissionSource::Bot;
+    let response = handle_remote_command(&host, &command, bot).await;
+    assert!(matches!(response, RemoteResponse::DialogQueue { .. }));
+    let (request, source) = host.queued_dialog();
+    assert_eq!(source, RemoteConnectSubmissionSource::Bot);
+    assert_eq!(request.session_id, "session-1");
+    let DialogQueueAction::Submit { message } = &request.action else {
+        panic!("submit")
+    };
+    assert!(
+        message.metadata.is_empty(),
+        "a self-reported source must not reach the queued message"
+    );
+    assert!(
+        !host.events().contains(&"queue".to_string()),
+        "the host-side source must not be dropped"
+    );
+
+    let relay = RemoteConnectSubmissionSource::Relay;
+    handle_remote_command(&host, &command, relay).await;
+    assert_eq!(
+        host.queued_dialog().1,
+        RemoteConnectSubmissionSource::Relay
+    );
 }
 
 #[tokio::test]

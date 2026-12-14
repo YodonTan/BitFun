@@ -290,6 +290,52 @@ it('keeps an unknown source code as its own raw text instead of dropping it', as
   expect(part('scanSourcesInconsistent')?.textContent).toContain('intelligence.rules.sourcesInconsistent(1)');
 });
 
+// A pass that learned something and still could not read every source keeps the source fault visible:
+// a partial success is not a clean pass, and the fault is stated beside the pass's own facts.
+it('keeps a source the pass could not read visible when the pass still learned something', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'generated', candidates: 2, promptsSent: 4,
+    answersSent: 1, sessionsListed: 3, sessionsRead: 2, sessionsScanned: 2, sessionsInconsistent: 1,
+    sourceCodes: ['session_source_inconsistent'] }));
+  mocks.listRuleCandidates.mockResolvedValue(list({ effective: [candidate({ candidateId: 'rule-1' })] }));
+  await render();
+  await click(part('scan'));
+  // What the pass did is still its own answer.
+  expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.generated');
+  expect(part('scanCandidates')?.textContent).toBe('2');
+  // What it could not read stays visible with its count and its stable code.
+  const note = part('scanSourcesInconsistent');
+  expect(note?.getAttribute('role')).toBe('status');
+  expect(note?.textContent).toContain('intelligence.rules.sourcesInconsistent(1)');
+  expect(part('scanSourceCode')?.textContent).toBe('session_source_inconsistent');
+  // It is a fact beside the pass rather than a failure of the call, and the rules in force stay listed.
+  expect(part('rulesFailure')).toBeNull();
+  expect(all('effectiveRule')).toHaveLength(1);
+});
+
+// A pass that settled its Sessions and had every row it read refused is neither an idle workspace nor
+// a pass that found nothing to read: the gate sentence and the refusal counts say what happened.
+it('does not call a settled pass whose rows were all refused idle or unread', async () => {
+  mocks.scanRules.mockResolvedValue(scan({ code: 'no_learnable_input', candidates: 0, promptsSent: 0,
+    answersSent: 0, promptsExamined: 0, answersExamined: 0, sessionsListed: 2, sessionsRead: 2,
+    sessionsScanned: 2, sessionsSettled: 2, sessionsPending: 0, sessionsWithoutTurns: 0,
+    sessionsInconsistent: 0, promptsRejected: 4,
+    rejectionCounts: [{ code: 'denied_submission_kind', count: 3 }, { code: 'not_user_dialog', count: 1 }] }));
+  await render();
+  await click(part('scan'));
+  // The overall answer names the gate, never "nothing to read".
+  expect(part('scanCode')?.textContent).toBe('intelligence.rules.code.no_learnable_input');
+  expect(part('scanSessions')?.textContent).toBe('intelligence.rules.sessionsValue(2|2|2)');
+  // The refusal line carries both counts and keeps every gate code as its own chip.
+  expect(part('scanRejected')?.textContent).toContain('intelligence.rules.rowsRejected(2|4)');
+  expect(all('scanRejectionCode').map(node => node.textContent))
+    .toEqual(['denied_submission_kind · 3', 'not_user_dialog · 1']);
+  // Nothing suggests an idle or unread workspace, and nothing suggests the call failed.
+  expect(part('scanWithoutTurns')).toBeNull();
+  expect(part('scanSourcesInconsistent')).toBeNull();
+  expect(part('scanPending')).toBeNull();
+  expect(part('rulesFailure')).toBeNull();
+});
+
 // The empty-Session case is a fact about the workspace, not a failure of the read: it says so
 // without an alert, and it only speaks when it is the whole story of the pass.
 it('says the listed sessions store no turn yet instead of calling that a read failure', async () => {
@@ -897,6 +943,76 @@ it('refuses an approval whose rule text is already in force and keeps the candid
   // A refusal is not a failure, and the proposal is still listed as one.
   expect(container.querySelector('[role="alert"]')).toBeNull();
   expect(all('candidate')).toHaveLength(1);
+});
+
+// The merge applies more than the row the user looks at, so the block has to say, before the press,
+// that the press is the authorization for that batch: what it puts in force at once, and what it
+// leaves for a human to decide. Nothing else may authorize a batch, so no read, pass or workspace
+// switch may send one.
+it('states that pressing merge authorizes this batch, and sends no merge on its own', async () => {
+  mocks.listRuleCandidates.mockResolvedValue(list({ pending: [candidate()] }));
+  mocks.scanRules.mockResolvedValue(scan());
+  mocks.mergeRuleCandidates.mockResolvedValue(merge({ applied: ['candidate-1'] }));
+  await render();
+  const authorization = part('mergeAuthorization');
+  expect(authorization?.textContent).toBe('intelligence.rules.merge.authorization');
+  // It is stated with the control it authorizes, above the hint that describes the merge itself.
+  expect(part('mergeHint')?.previousElementSibling).toBe(authorization);
+  // Reading the list and running a pass authorize nothing.
+  expect(mocks.mergeRuleCandidates).not.toHaveBeenCalled();
+  await click(part('scan'));
+  expect(mocks.scanRules).toHaveBeenCalledTimes(1);
+  expect(mocks.mergeRuleCandidates).not.toHaveBeenCalled();
+  // The press itself is the authorization, so it adds no second confirmation to the existing one.
+  await click(part('merge'));
+  expect(mocks.mergeRuleCandidates).toHaveBeenCalledExactlyOnceWith('project-a');
+  expect(mocks.confirm).not.toHaveBeenCalled();
+  // The statement stays on screen after the answer, so what was authorized is still readable.
+  expect(part('mergeAuthorization')?.textContent).toBe('intelligence.rules.merge.authorization');
+
+  // Browsing another project authorizes nothing either.
+  await act(async () => { root.render(<span />); });
+  await render(true, 'project-b');
+  expect(mocks.listRuleCandidates).toHaveBeenCalledTimes(4);
+  expect(mocks.mergeRuleCandidates).toHaveBeenCalledTimes(1);
+
+  // A workspace that offers no merge states no authorization for one.
+  await act(async () => { root.render(<span />); });
+  await renderWith({ tier: 'baseline' });
+  expect(part('merge')).toBeNull();
+  expect(part('mergeAuthorization')).toBeNull();
+});
+
+// The catalog has to carry that statement in its own words, and the rest of the block may not
+// contradict it: approving a candidate is not the only way a learned rule takes effect.
+it('spells what the merge click authorizes and what it leaves for a human decision', () => {
+  const rules = englishRules() as { description: string; noBackgroundLearning: string;
+    merge: { authorization: string; hint: string } };
+  const text = rules.merge.authorization;
+  // The press is the authorization for the batch, and what it applies needs no separate approval.
+  expect(text).toMatch(/\bmerge\b/i);
+  expect(text).toMatch(/authoriz/i);
+  expect(text).toMatch(/no separate approval|no further approval/i);
+  // A candidate that conflicts with nothing and restates no rule in force takes effect at once.
+  expect(text).toMatch(/conflict/i);
+  expect(text).toMatch(/immediately|right away|at once/i);
+  // A conflict, a restatement and whatever the check could not decide stay proposals a human decides.
+  expect(text).toMatch(/could not decide|cannot decide|unsure|uncertain/i);
+  expect(text).toMatch(/proposal/i);
+  expect(text).toMatch(/\b(stays|remains|still)\b/i);
+  expect(text).toMatch(/\bapprove\b/i);
+  expect(text).toMatch(/\breject\b/i);
+  // Nothing in it promises an unattended path.
+  expect(text).not.toMatch(/\bautomatic(ally)?\b|\bschedule\b|\bbackground\b|\bwithout you\b/i);
+  // The description and the subtitle must not claim that approving a candidate is the only way a
+  // learned rule takes effect, and both have to name the merge as the other explicit human action.
+  for (const claim of [rules.description, rules.noBackgroundLearning]) {
+    expect(claim).not.toMatch(/only after you approve it/i);
+    expect(claim).toMatch(/merge/i);
+  }
+  // The subtitle keeps the explicit-action fact and now covers merging as well.
+  expect(rules.noBackgroundLearning).toMatch(/only when you/i);
+  expect(rules.noBackgroundLearning).toMatch(/nothing scans or merges/i);
 });
 
 it('merges once, reports what the merge did, and names the rules it applied', async () => {

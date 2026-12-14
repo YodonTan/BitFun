@@ -3430,6 +3430,22 @@ pub trait RemoteCommandRuntimeHost: Send + Sync {
         Err("dialog_queue_v1 is not supported".into())
     }
 
+    /// Queue management for the surface this host received the command from.
+    ///
+    /// `source` is host-owned: the relay listener and the bot router each pass
+    /// their own, and the wire request carries no source of its own. A host that
+    /// does not override this keeps the unattested behaviour of
+    /// `manage_dialog_queue`, because an origin it cannot honour must never
+    /// become an attestation.
+    async fn manage_dialog_queue_from(
+        &self,
+        request: openbitfun_runtime_ports::DialogQueueRequest,
+        source: RemoteConnectSubmissionSource,
+    ) -> Result<openbitfun_runtime_ports::DialogQueueSnapshot, String> {
+        let _ = source;
+        self.manage_dialog_queue(request).await
+    }
+
     async fn submit_dialog(
         &self,
         request: RemoteDialogSubmissionRequest<Self::ImageContext>,
@@ -3458,7 +3474,8 @@ where
 {
     match command {
         RemoteCommand::DialogQueue { request } => {
-            match host.manage_dialog_queue(request.clone()).await {
+            let queued = host.manage_dialog_queue_from(request.clone(), source);
+            match queued.await {
                 Ok(snapshot) => RemoteResponse::DialogQueue { snapshot },
                 Err(message) => RemoteResponse::Error { message },
             }

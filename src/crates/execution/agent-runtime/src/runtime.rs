@@ -1640,12 +1640,23 @@ impl AgentRuntime {
         &self,
         request: openbitfun_runtime_ports::DialogQueueRequest,
     ) -> Result<openbitfun_runtime_ports::DialogQueueSnapshot, RuntimeError> {
+        let origin = openbitfun_runtime_ports::DialogQueueOrigin::Unknown;
+        self.manage_dialog_queue_from(request, origin).await
+    }
+
+    /// Queue management for a caller that can vouch for where the request came
+    /// from. The origin is host-owned and never wire data.
+    pub async fn manage_dialog_queue_from(
+        &self,
+        request: openbitfun_runtime_ports::DialogQueueRequest,
+        origin: openbitfun_runtime_ports::DialogQueueOrigin,
+    ) -> Result<openbitfun_runtime_ports::DialogQueueSnapshot, RuntimeError> {
         let session_id = request.session_id.clone();
         let result = self
             .dialog_turn
             .as_ref()
             .ok_or(RuntimeError::MissingDialogTurnPort)?
-            .manage_dialog_queue(request)
+            .manage_dialog_queue_from(request, origin)
             .await
             .map_err(RuntimeError::from)?;
         if result.session_id != session_id {

@@ -67,7 +67,13 @@ import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntell
  * The offline merge is the one action here that applies more than the row it names, so it is
  * user-triggered only and reports what it did: it applies the proposals the semantic check found
  * clearly new, leaves every other proposal a proposal with the reason that kept it out, and never
- * removes an approved rule. The rollback is reachable from the merge result row — only while that
+ * removes an approved rule. Pressing that button is the user's authorization for the whole batch,
+ * which the block states next to the control before anything is pressed: a proposal the check proves
+ * conflicts with nothing and restates no rule in force takes effect at once, while a conflict, a
+ * restatement and anything the check could not decide stay pending proposals a human still approves
+ * or rejects. No read, pass, activation or workspace switch authorizes a batch - this build runs no
+ * merge that nobody pressed - so an unattended run can never put an unapproved proposal in force.
+ * The rollback is reachable from the merge result row — only while that
  * answer states an applied batch, because a refused or failed merge applied nothing — and from every
  * row that names a merge which still has a rule in force right now — an effective rule or a proposal
  * that merge kept — because a merge id is the host's own fact and not a memory of this session. It
@@ -1031,6 +1037,13 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
               {t('intelligence.rules.merge.action')}
             </Button>
           </div>
+          {/* Pressing the control above is the authorization for this batch, so it is stated before
+              the press and stays after it: what takes effect at once, and what stays a proposal for
+              a human decision. Nothing else sends a merge, so this line is the whole of what an
+              unattended run can never do. */}
+          <p className="project-intelligence__empty" data-intelligence-part="mergeAuthorization">
+            {t('intelligence.rules.merge.authorization')}
+          </p>
           <p className="project-intelligence__empty" data-intelligence-part="mergeHint">
             {t('intelligence.rules.merge.hint')}
           </p>

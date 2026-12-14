@@ -289,6 +289,16 @@ impl RemoteCommandRuntimeHost for CoreRemoteCommandRuntimeHost<'_> {
             .await
     }
 
+    async fn manage_dialog_queue_from(
+        &self,
+        request: openbitfun_runtime_ports::DialogQueueRequest,
+        source: RemoteConnectSubmissionSource,
+    ) -> std::result::Result<openbitfun_runtime_ports::DialogQueueSnapshot, String> {
+        CoreServiceAgentRuntime::remote_dialog_host(self.dispatcher)?
+            .manage_dialog_queue_from(request, source)
+            .await
+    }
+
     async fn submit_dialog(
         &self,
         request: RemoteDialogSubmissionRequest<Self::ImageContext>,

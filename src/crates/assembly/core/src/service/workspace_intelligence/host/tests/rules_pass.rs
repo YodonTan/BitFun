@@ -21,7 +21,7 @@ use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
     CandidateDecision, CandidateProvenance, CandidateSourceKind, CandidateState, DedupIncrement,
     DedupVerdict, EffectiveRuleSet, StoredCandidate, StoredDedupIncrement,
 };
-use crate::service::workspace_intelligence::rules_cursor::turn_identity;
+use crate::service::workspace_intelligence::rules_cursor::{turn_identity, turn_point};
 use crate::service::workspace_intelligence::rules_pass::{
     pending_candidates, scan_rules_once, scan_rules_once_with_deadline, RulesGenerator,
     RulesGeneratorError, RulesRejectionCount, ScanReport, GENERATOR_CANCELLED_CODE,
@@ -52,8 +52,8 @@ use openbitfun_services_core::workspace_intelligence_rules_answers::{
     read_scan_state, record_answer, TrustedAnswerAuthor, TrustedAnswerRecord, MAX_ITEM_SEND_BYTES,
 };
 use openbitfun_services_core::workspace_intelligence_rules_sidecar::{
-    RulesSidecarExpectation, RulesSidecarOutcome, RulesSidecarStore, RulesUnverifiableReason,
-    RULES_SIDECAR_SCHEMA_VERSION,
+    RulesFrozenBound, RulesSidecarExpectation, RulesSidecarOutcome, RulesSidecarStore,
+    RulesUnverifiableReason, RULES_SIDECAR_SCHEMA_VERSION,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -3166,8 +3166,12 @@ async fn a_denied_submission_kind_is_refused_beside_the_human_turns() {
     assert_eq!(generator.calls(), 1);
 }
 
-/// Every kind on the deny list refuses the whole Session, and the pass says so instead of
+/// Every kind on the deny list refuses every turn of the Session, and the pass says so instead of
 /// reporting a workspace with nothing to read.
+///
+/// The refusal is deterministic - a fact of each record's own persisted provenance - so the interval
+/// the pass covered settles on its own: no model is asked for a page that carries nothing to learn,
+/// and the next pass has nothing left to read instead of re-reading the same refusals for ever.
 #[tokio::test]
 async fn every_denied_submission_kind_refuses_the_session() {
     for kind in ["scheduled_job", "bot", "agent_session", "sdk_host"] {
@@ -3196,7 +3200,14 @@ async fn every_denied_submission_kind_refuses_the_session() {
             report.sessions_read, 1,
             "{kind}: the Session's page was read"
         );
-        assert_eq!(report.sessions_scanned, 0, "nothing was sent, so nothing settles");
+        assert_eq!(
+            report.sessions_scanned, 1,
+            "{kind}: the covered interval settles without a generation"
+        );
+        assert_eq!(
+            report.sessions_settled, 1,
+            "{kind}: a deterministically refused interval is terminal, not pending"
+        );
         assert_eq!(report.prompts_examined, 0);
         assert_eq!(report.prompts_rejected, DIAGNOSTIC_TURNS);
         assert_eq!(
@@ -3211,12 +3222,20 @@ async fn every_denied_submission_kind_refuses_the_session() {
         assert_eq!(report.candidates, 0);
         assert_eq!(report.sessions_without_turns, 0, "it stores turns");
         assert_eq!(report.sessions_inconsistent, 0, "a refused turn is not a source fault");
-        assert_eq!(generator.calls(), 0);
-        assert_eq!(host.settled(SESSION).await, None);
+        assert_eq!(
+            generator.calls(),
+            0,
+            "{kind}: no model is asked for a page that carries nothing to learn"
+        );
+        assert_eq!(
+            host.settled(SESSION).await,
+            Some(DIAGNOSTIC_TURNS - 1),
+            "{kind}: the interval the pass covered is settled"
+        );
         assert_eq!(
             host.frozen(SESSION).await,
             None,
-            "the bound the pass froze is given back, so the next pass offers the same interval"
+            "{kind}: the acceptance consumed the bound the pass froze"
         );
     }
 }
@@ -3298,16 +3317,15 @@ async fn a_session_with_no_turn_file_still_reports_no_input() {
     assert_eq!(host.settled(SESSION).await, None);
 }
 
-/// Blocks the regression where a fatal refusal of a later Session wipes the refusal facts an earlier
-/// Session already answered.
+/// Blocks the regression where one Session's own read fault ends the pass and wipes what the
+/// Sessions before it already answered.
 ///
-/// The pass folds the admission counters page by page and can stop on a Session's own read fault, so
-/// the report must carry what the pages it did read already said: `sessions_read == 1` beside
-/// `prompts_rejected == 0` would tell a surface that one Session was read and nothing was refused,
-/// which is the opposite of what happened. The Sessions are listed in key order, so `session-a` is
-/// read first and `session-b` is the fault.
+/// The fault is isolated to its own Session: it is diagnosed, it is never settled, and the pass
+/// carries on with the Sessions it can read - so the report carries what the earlier page said, and
+/// the earlier Session really settles. The Sessions are listed in key order, so `session-a` is read
+/// first and `session-b` is the fault.
 #[tokio::test]
-async fn a_fatal_refusal_keeps_the_refusals_an_earlier_session_answered() {
+async fn a_session_source_fault_keeps_the_refusals_an_earlier_session_answered() {
     let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
     // session-a: two turns submitted by a bot, two by a human with no record at all.
     write_real_shaped_session(
@@ -3320,7 +3338,7 @@ async fn a_fatal_refusal_keeps_the_refusals_an_earlier_session_answered() {
     )
     .await;
     // session-b: its derived catalog claims a turn, and the record it claims is gone. That is a read
-    // fault this pass cannot continue past.
+    // fault of that one Session, not of the scope.
     write_session_with_catalog(
         &host.sessions_root,
         "session-b",
@@ -3336,13 +3354,13 @@ async fn a_fatal_refusal_keeps_the_refusals_an_earlier_session_answered() {
     let report = run(&host, &generator).await;
 
     assert_eq!(
-        report.code, SCAN_SOURCE_UNREADABLE_CODE,
-        "the pass stops on the Session whose source it could not prove"
+        report.code, SCAN_NO_CANDIDATES_CODE,
+        "the Session that could be read still generates and settles"
     );
     assert_eq!(report.sessions_listed, 2);
     assert_eq!(
         report.sessions_read, 1,
-        "the first Session's page was read before the pass stopped"
+        "the first Session's page was read"
     );
     assert_eq!(
         report.prompts_rejected, 2,
@@ -3356,7 +3374,29 @@ async fn a_fatal_refusal_keeps_the_refusals_an_earlier_session_answered() {
         }],
         "and they are still split by reason, in the declared order"
     );
-    assert_eq!(generator.calls(), 0, "nothing is generated: the pass stopped");
+    assert_eq!(
+        report.sessions_inconsistent, 1,
+        "the faulting Session is diagnosed, not hidden"
+    );
+    assert_eq!(
+        report.source_codes,
+        vec![SCAN_SOURCE_UNREADABLE_CODE.to_owned()]
+    );
+    assert_eq!(
+        report.sessions_pending, 1,
+        "only the faulting Session stays pending"
+    );
+    assert_eq!(
+        host.settled(SESSION).await,
+        Some(DIAGNOSTIC_TURNS - 1),
+        "the readable Session settles"
+    );
+    assert_eq!(
+        host.settled("session-b").await,
+        None,
+        "a Session whose source could not be proved is never settled"
+    );
+    assert_eq!(generator.calls(), 1, "the readable material is generated from");
 }
 
 /// How many of these Sessions hold a settled position.
@@ -3573,6 +3613,9 @@ async fn a_deferred_session_still_reports_the_page_it_read() {
 
 /// A Session whose every turn is excluded whole for its own length is *read*: the pass does not call
 /// it absent input, and the exclusion is reported on its own counter instead of as a gate refusal.
+///
+/// The exclusion is terminal - no bound can ever take that record - so the interval the pass covered
+/// settles on its own and the next pass has nothing left to read.
 #[tokio::test]
 async fn an_overlong_only_session_is_read_and_excluded_whole() {
     let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
@@ -3594,12 +3637,26 @@ async fn an_overlong_only_session_is_read_and_excluded_whole() {
     );
     assert_eq!(report.prompts_sent, 0);
     assert_eq!(report.candidates, 0);
-    assert_eq!(generator.calls(), 0);
+    assert_eq!(generator.calls(), 0, "no model is asked for an excluded page");
+    assert_eq!(
+        report.sessions_settled, 1,
+        "an interval that holds only terminal exclusions settles on its own"
+    );
     assert_eq!(
         host.settled(SESSION).await,
-        None,
-        "nothing is settled from a page that carried no learnable item"
+        Some(0),
+        "the excluded record is settled, so it is not offered again"
     );
+    assert_eq!(host.frozen(SESSION).await, None, "the acceptance consumed the bound");
+
+    let second = run(&host, &generator).await;
+    assert_eq!(
+        second.code, SCAN_NO_INPUT_CODE,
+        "a settled Session is caught up, not re-read on every later pass"
+    );
+    assert_eq!(second.sessions_read, 0);
+    assert_eq!(second.prompts_excluded, 0);
+    assert_eq!(generator.calls(), 0);
 }
 
 /// Blocks any branch walking past the window: a quiet scope costs one read per Session it walks, so
@@ -3683,15 +3740,15 @@ async fn a_pass_that_only_deferred_input_is_not_reported_as_no_input() {
     assert_eq!(host.settled(SESSION).await, None);
 }
 
-/// Blocks a fault pinning the window forever: a pass that stops on one Session's unreadable source
-/// still counts the Sessions it never reached as pending, and the next pass starts after the one that
-/// stopped it - so the Sessions behind the fault are read instead of waiting on it forever.
+/// Blocks a fault starving the Sessions beside it: a Session whose own source cannot be proved is
+/// isolated, diagnosed and never settled, and the pass reads the Sessions around it in the same
+/// pass - so one broken Session can no longer keep the rest of the scope unread.
 #[tokio::test]
 async fn a_fault_in_the_window_does_not_pin_it_forever() {
     const HEALTHY: &str = "session-b";
     let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
     // session-a: its catalog claims a turn and the record it claims is gone, which is a source fault
-    // the pass cannot continue past.
+    // of that one Session.
     write_session_with_catalog(
         &host.sessions_root,
         SESSION,
@@ -3712,45 +3769,346 @@ async fn a_fault_in_the_window_does_not_pin_it_forever() {
     let generator = FakeGenerator::returning(empty_reply());
 
     let first = run(&host, &generator).await;
-    assert_eq!(first.code, SCAN_SOURCE_UNREADABLE_CODE);
+    assert_eq!(
+        first.code, SCAN_NO_CANDIDATES_CODE,
+        "the Session beside the fault is read, generated from and settled in the same pass"
+    );
     assert_eq!(first.sessions_listed, 2);
     assert_eq!(
+        first.sessions_inconsistent, 1,
+        "the fault is diagnosed, not hidden behind an empty scope"
+    );
+    assert_eq!(
+        first.source_codes,
+        vec![SCAN_SOURCE_UNREADABLE_CODE.to_owned()]
+    );
+    assert_eq!(
         first.sessions_pending, 1,
-        "the Session the pass never reached is pending, not absent"
+        "only the faulting Session is pending"
     );
     assert_eq!(
         host.settled(HEALTHY).await,
+        Some(0),
+        "the Session beside the fault settles"
+    );
+    assert_eq!(
+        host.settled(SESSION).await,
         None,
-        "the faulting Session came first, so this pass read nothing behind it"
+        "a Session whose source could not be proved is never settled"
     );
+    assert_eq!(
+        host.frozen(SESSION).await,
+        None,
+        "and nothing it froze is left pinned"
+    );
+    assert_eq!(generator.calls(), 1, "the readable material is generated from");
 
-    // The next pass starts after the fault, so the Session behind it is read even though the fault is
-    // still there. Its material stays unlearned while a fatal source fault stops the pass - the pass
-    // that stops keeps nothing it collected - but the Sessions behind the fault are no longer starved
-    // of reading, and the reason stays named instead of turning into "nothing here".
+    // The next pass still names the fault instead of dropping it, and has nothing new to read.
     let second = run(&host, &generator).await;
-    assert_eq!(second.code, SCAN_SOURCE_UNREADABLE_CODE);
     assert_eq!(
-        second.sessions_read, 1,
-        "the Session behind the fault is read instead of waiting on it forever"
+        second.code, SCAN_SOURCE_UNREADABLE_CODE,
+        "with nothing new to learn, the fault is the reason worth naming"
     );
-    assert_eq!(
-        second.prompts_examined, 1,
-        "the turn behind the fault is examined by the admission gates"
-    );
+    assert_eq!(second.sessions_inconsistent, 1);
     assert_eq!(
         second.source_codes,
-        vec![SCAN_SOURCE_UNREADABLE_CODE.to_owned()],
-        "the stop still names its reason instead of reading as an empty scope"
+        vec![SCAN_SOURCE_UNREADABLE_CODE.to_owned()]
+    );
+    assert_eq!(second.sessions_pending, 1);
+    assert_eq!(host.settled(SESSION).await, None);
+    assert_eq!(generator.calls(), 1, "a settled scope asks no model again");
+}
+
+/// One persisted turn whose provenance record names a kind on the deny list.
+fn bot_turn(session_id: &str, index: usize) -> DialogTurnData {
+    let mut denied = turn(session_id, index, &format!("prompt {index}"));
+    denied.user_message.metadata = Some(json!({
+        USER_MESSAGE_PROVENANCE_METADATA_KEY: provenance_record("bot"),
+    }));
+    denied
+}
+
+/// Blocks one Session's corruption ending the whole pass: a Session whose own source cannot be
+/// proved is isolated, diagnosed and left unsettled, while the Sessions that can be read are still
+/// generated from and settled in the same pass.
+#[tokio::test]
+async fn a_source_fault_isolates_its_session_and_the_rest_still_generates() {
+    const BROKEN: &str = "session-broken";
+    const HEALTHY: &str = "session-healthy";
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    // BROKEN: its catalog claims a turn the turn files no longer hold.
+    write_session_with_catalog(
+        &host.sessions_root,
+        BROKEN,
+        WORKSPACE,
+        &session_turns(BROKEN, 1),
+        CatalogShape::Exact,
+    )
+    .await;
+    let turns_dir = SessionStorageLayout::new(&host.sessions_root).turns_dir(BROKEN);
+    std::fs::remove_dir_all(&turns_dir).expect("prune the broken fixture's turn files");
+    write_session(
+        &host.sessions_root,
+        HEALTHY,
+        WORKSPACE,
+        &session_turns(HEALTHY, 2),
+    )
+    .await;
+    let cited = turn_identity(&turn(HEALTHY, 0, "prompt 0")).message_id;
+    let generator =
+        FakeGenerator::returning(reply_citing(&[&cited], "run the focused test first"));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_GENERATED_CODE,
+        "one broken Session does not stop the pass"
+    );
+    assert_eq!(generator.calls(), 1, "the readable material is generated from");
+    assert_eq!(report.candidates, 1);
+    assert_eq!(report.sessions_inconsistent, 1, "the fault is diagnosed");
+    assert_eq!(
+        report.source_codes,
+        vec![SCAN_SOURCE_UNREADABLE_CODE.to_owned()]
     );
     assert_eq!(
-        second.sessions_pending, 0,
-        "both Sessions of the window were walked, so nothing is left behind this time"
+        report.sessions_pending, 1,
+        "only the broken Session is pending"
+    );
+    assert_eq!(
+        host.settled(BROKEN).await,
+        None,
+        "a Session whose source could not be proved is never settled"
+    );
+    assert_eq!(
+        host.frozen(BROKEN).await,
+        None,
+        "and nothing it froze is left pinned"
     );
     assert_eq!(
         host.settled(HEALTHY).await,
-        None,
-        "a pass that stops on a fault keeps none of what it collected"
+        Some(1),
+        "the healthy Session settles beside it"
     );
-    assert_eq!(generator.calls(), 0, "no batch was generated");
+}
+
+/// Blocks an all-refusal Session being re-read for ever: the interval the pass covered holds nothing
+/// this build will ever learn from, so it settles on its own and the next pass has nothing to read.
+#[tokio::test]
+async fn an_all_refused_session_settles_once_and_the_next_pass_reads_nothing() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let records: Vec<(usize, Value)> = (0..DIAGNOSTIC_TURNS)
+        .map(|index| (index, provenance_record("bot")))
+        .collect();
+    write_real_shaped_session(&host.sessions_root, SESSION, &records).await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let first = run(&host, &generator).await;
+    assert_eq!(first.code, SCAN_NO_LEARNABLE_INPUT_CODE);
+    assert_eq!(first.sessions_read, 1);
+    assert_eq!(first.prompts_rejected, DIAGNOSTIC_TURNS);
+    assert_eq!(
+        first.sessions_settled, 1,
+        "a deterministically refused interval is terminal, not pending"
+    );
+    assert_eq!(host.settled(SESSION).await, Some(DIAGNOSTIC_TURNS - 1));
+    assert_eq!(
+        generator.calls(),
+        0,
+        "no model is asked for a page that carries nothing to learn"
+    );
+
+    let second = run(&host, &generator).await;
+    assert_eq!(
+        second.code, SCAN_NO_INPUT_CODE,
+        "the second pass has nothing left to read"
+    );
+    assert_eq!(second.sessions_read, 0);
+    assert_eq!(second.prompts_rejected, 0);
+    assert_eq!(second.sessions_settled, 0);
+    assert_eq!(generator.calls(), 0);
+}
+
+/// Blocks a mixed Session settling past input nobody processed: two turns the gates refuse sit in
+/// front of a record the source cannot prove, and the refused prefix must not advance past it.
+#[tokio::test]
+async fn a_mixed_session_never_settles_past_a_record_it_could_not_read() {
+    const HEALTHY: &str = "session-healthy";
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    write_real_shaped_session(
+        &host.sessions_root,
+        SESSION,
+        &[
+            (0, provenance_record("bot")),
+            (1, provenance_record("bot")),
+        ],
+    )
+    .await;
+    // The third record cannot be decoded, so the read stops in front of it and names it.
+    std::fs::write(
+        SessionStorageLayout::new(&host.sessions_root).turn_path(SESSION, 2),
+        b"{ not json",
+    )
+    .expect("damage one stored record");
+    write_session(
+        &host.sessions_root,
+        HEALTHY,
+        WORKSPACE,
+        &session_turns(HEALTHY, 1),
+    )
+    .await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_NO_CANDIDATES_CODE,
+        "the Session that can be read still generates"
+    );
+    assert_eq!(
+        host.settled(SESSION).await,
+        None,
+        "the refused prefix must not settle past the record nobody could read"
+    );
+    assert_eq!(report.sessions_inconsistent, 1);
+    assert_eq!(
+        report.source_codes,
+        vec![SCAN_SOURCE_UNREADABLE_CODE.to_owned()]
+    );
+    assert_eq!(
+        host.settled(HEALTHY).await,
+        Some(0),
+        "the healthy Session beside it still settles"
+    );
+    assert_eq!(generator.calls(), 1);
+}
+
+/// Blocks a deferred interval settling what it read: a bound this pass cannot cover stays pending, so
+/// neither its admitted items nor the turns the gates refused in front of them may advance.
+#[tokio::test]
+async fn a_deferred_interval_never_settles_what_it_read() {
+    const DEFERRED: &str = "session-deferred";
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let mut stored = vec![bot_turn(DEFERRED, 0), bot_turn(DEFERRED, 1)];
+    stored.extend((2..40).map(|index| turn(DEFERRED, index, &format!("prompt {index}"))));
+    write_session(&host.sessions_root, DEFERRED, WORKSPACE, &stored).await;
+
+    // A bound a crashed pass left behind names an interval wider than this pass's whole batch, so the
+    // read it is reclaimed under defers before it can cover the bound.
+    let generation = host
+        .fixture
+        .control()
+        .read(&host.scope)
+        .await
+        .expect("the control record reads")
+        .expect("the control record exists")
+        .control_generation;
+    let frozen = RulesSidecarStore::new(host.sidecar_root(), vec![RULES_SIDECAR_SCHEMA_VERSION])
+        .freeze_upper_bound(
+            &host.scope,
+            &RulesSidecarExpectation {
+                file_revision: None,
+                control_generation: generation,
+            },
+            &RulesFrozenBound {
+                session_id: DEFERRED.to_owned(),
+                settled: None,
+                upper: turn_point(&turn(DEFERRED, 39, "prompt 39")),
+            },
+        )
+        .await
+        .expect("the crashed pass's bound is stored");
+    assert!(matches!(frozen, RulesSidecarOutcome::Applied { .. }));
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(
+        report.code, SCAN_DEFERRED_CODE,
+        "input this pass could not take is a deferral, never a settled interval"
+    );
+    assert_eq!(
+        host.settled(DEFERRED).await,
+        None,
+        "a deferred interval settles nothing it read, refused turns included"
+    );
+    assert_eq!(
+        host.frozen(DEFERRED).await,
+        None,
+        "its bound is given back instead of staying pinned"
+    );
+    assert_eq!(report.sessions_pending, 1);
+    assert_eq!(report.sessions_settled, 0);
+    assert_eq!(generator.calls(), 0);
+}
+
+/// Blocks an all-refusal prompt page settling while the same Session still holds an answer nobody
+/// processed: that answer is unprocessed input, so nothing about the Session may advance.
+#[tokio::test]
+async fn an_all_refused_session_with_an_unlearnable_answer_never_settles() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let records: Vec<(usize, Value)> = (0..DIAGNOSTIC_TURNS)
+        .map(|index| (index, provenance_record("bot")))
+        .collect();
+    write_real_shaped_session(&host.sessions_root, SESSION, &records).await;
+    // Blank after projection: the store hands it over and the projection will not turn it into an item.
+    host.record_answer(SESSION, "answer-1", "   ").await;
+    let generator = FakeGenerator::returning(empty_reply());
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_ANSWER_UNPROJECTABLE_CODE);
+    assert_eq!(
+        report.sessions_settled, 0,
+        "an unprocessed answer keeps the whole Session unsettled"
+    );
+    assert_eq!(
+        host.settled(SESSION).await,
+        None,
+        "the refused prompt interval does not settle either"
+    );
+    assert_eq!(
+        host.frozen(SESSION).await,
+        None,
+        "the bound the pass froze is given back"
+    );
+    assert_eq!(
+        host.answer_cursors(SESSION)
+            .await
+            .and_then(|cursors| cursors.settled_seq),
+        None,
+        "the unlearnable answer is never marked accepted"
+    );
+    assert_eq!(generator.calls(), 0);
+}
+
+/// The other half of the same interaction: a Session whose prompts are all refused still holds an
+/// answer to learn from, so it travels through the generation and both cursors settle with it.
+#[tokio::test]
+async fn an_all_refused_session_with_a_learnable_answer_still_generates() {
+    let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
+    let records: Vec<(usize, Value)> = (0..DIAGNOSTIC_TURNS)
+        .map(|index| (index, provenance_record("bot")))
+        .collect();
+    write_real_shaped_session(&host.sessions_root, SESSION, &records).await;
+    host.record_answer(SESSION, "answer-1", "a typed answer").await;
+    let generator =
+        FakeGenerator::returning(reply_citing(&["answer-1"], "a rule from the answer"));
+
+    let report = run(&host, &generator).await;
+
+    assert_eq!(report.code, SCAN_GENERATED_CODE);
+    assert_eq!(report.prompts_sent, 0, "no refused prompt travels");
+    assert_eq!(report.answers_sent, 1, "the attested answer is the batch");
+    assert_eq!(generator.calls(), 1);
+    assert_eq!(
+        host.settled(SESSION).await,
+        Some(DIAGNOSTIC_TURNS - 1),
+        "the prompt interval settles with the answer it was read beside"
+    );
+    let cursors = host
+        .answer_cursors(SESSION)
+        .await
+        .expect("the answer cursor exists");
+    assert_eq!(cursors.settled_seq, Some(1), "the answer shard settles too");
 }

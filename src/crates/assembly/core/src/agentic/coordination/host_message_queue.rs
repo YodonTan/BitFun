@@ -1,7 +1,7 @@
 //! User queue receipts and management. Execution stays in DialogScheduler.
 use super::*;
 use openbitfun_runtime_ports::{
-    DialogQueueAction, DialogQueueItem, DialogQueueMessage, DialogQueueRequest,
+    DialogQueueAction, DialogQueueItem, DialogQueueMessage, DialogQueueOrigin, DialogQueueRequest,
     DialogQueueSnapshot, DialogQueueStatus,
 };
 use sha2::{Digest, Sha256};
@@ -349,18 +349,37 @@ impl DialogScheduler {
         &self,
         request: DialogQueueRequest,
     ) -> PortResult<DialogQueueSnapshot> {
+        let origin = DialogQueueOrigin::Unknown;
+        self.manage_host_queue_from(request, origin).await
+    }
+    /// Queue management for a caller that can vouch for where the request came
+    /// from. The origin is host-owned: it is never wire data, so a transport
+    /// cannot declare one.
+    pub(super) async fn manage_host_queue_from(
+        &self,
+        request: DialogQueueRequest,
+        origin: DialogQueueOrigin,
+    ) -> PortResult<DialogQueueSnapshot> {
         // Once sent to the host, a mutation must outlive a disconnected RPC.
         let scheduler = self
             .self_ref
             .upgrade()
             .ok_or_else(|| error("Queue owner unavailable"))?;
-        tokio::spawn(async move { scheduler.execute_queue_request(request).await })
+        tokio::spawn(async move { scheduler.execute_queue_request_from(request, origin).await })
             .await
             .map_err(|e| PortError::new(PortErrorKind::Backend, e.to_string()))?
     }
     pub(super) async fn execute_queue_request(
         &self,
         request: DialogQueueRequest,
+    ) -> PortResult<DialogQueueSnapshot> {
+        let origin = DialogQueueOrigin::Unknown;
+        self.execute_queue_request_from(request, origin).await
+    }
+    pub(super) async fn execute_queue_request_from(
+        &self,
+        request: DialogQueueRequest,
+        origin: DialogQueueOrigin,
     ) -> PortResult<DialogQueueSnapshot> {
         let session = &request.session_id;
         openbitfun_core_types::validate_session_id(session).map_err(error)?;
@@ -416,7 +435,7 @@ impl DialogScheduler {
                 Ok(self.queue_snapshot(session, Some(&turn_id)))
             }
             DialogQueueAction::Submit { message } => {
-                self.submit_host_message(session, message).await
+                self.submit_host_message(session, message, origin).await
             }
             action => self.mutate_host_queue(session, action).await,
         }
@@ -425,6 +444,7 @@ impl DialogScheduler {
         &self,
         session: &str,
         message: DialogQueueMessage,
+        origin: DialogQueueOrigin,
     ) -> PortResult<DialogQueueSnapshot> {
         if message.turn_id.trim().is_empty()
             || message.turn_id.len() > 200
@@ -519,14 +539,22 @@ impl DialogScheduler {
             remote_connection_id: binding.config.remote_connection_id.clone(),
             remote_ssh_host: binding.config.remote_ssh_host.clone(),
             // This host queue accepts submissions from every transport (the
-            // local UI, a remote controller, a peer host, a scripted client)
-            // and the queued message carries no original source, so the host
-            // cannot attest one. Keep the user-work routing label and clear the
-            // attestation: a queued message persists unattested instead of
-            // claiming a desktop UI submission the enqueuing transport may
-            // never have made.
-            policy: DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi)
-                .without_source_attestation(),
+            // local UI, a remote controller, a peer host, a scripted client).
+            // A queued message carries no original source on the wire, so the
+            // host attests only what the admitting caller could vouch for:
+            //
+            // - a host-owned origin (its own relay listener or bot router) is
+            //   kept through to the final submission, so a source the
+            //   rules-learning deny list refuses cannot be laundered into an
+            //   unattested row it would admit as human-typed text;
+            // - any other caller keeps the user-work routing label and clears
+            //   the attestation, because the host cannot attest a source it
+            //   never received the work from.
+            policy: match origin.attested_trigger_source() {
+                Some(source) => DialogSubmissionPolicy::for_source(source),
+                None => DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi)
+                    .without_source_attestation(),
+            },
             execution: Default::default(),
             output_schema: None,
             reply_route: None,
