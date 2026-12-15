@@ -14,16 +14,17 @@ use super::*;
 
 use crate::service::workspace_intelligence::rules_injection::{
     append_rules_tail, installed, note_compaction, note_sent, revalidate_before_send,
-    system_prompt_with_rules, DeliveredRules, RulesCredential, RulesTail, SendGate,
-    MAX_TRACKED_SESSIONS, RULES_SCOPE_OFF_CODE, RULES_STORE_REFUSED_CODE,
+    system_prompt_with_rules, system_prompt_with_rules_in, DeliveredRules, RulesCredential,
+    RulesTail, SendGate, SharedSnapshots, MAX_SHARED_SNAPSHOTS, MAX_TRACKED_SESSIONS,
+    RULES_SCOPE_OFF_CODE, RULES_STORE_REFUSED_CODE,
 };
 use crate::service::workspace_intelligence::rules_projection::{
     APPENDED_CODE, APPEND_BOUND_CODE, NOTHING_TO_APPEND_CODE, PROJECTION_COMPLETE_CODE,
     PROJECTION_OVERFLOW_CODE, RULES_SECTION_TITLE,
 };
 use openbitfun_services_core::workspace_intelligence_rules_candidate_store::{
-    append_human_rule, decide_candidate, record_pending_candidates, CandidateDecision,
-    CandidateProvenance, PendingCandidate, RULES_CANDIDATES_DIRECTORY,
+    append_human_rule, decide_candidate, read_merge_input, record_pending_candidates,
+    CandidateDecision, CandidateProvenance, PendingCandidate, RULES_CANDIDATES_DIRECTORY,
 };
 
 /// The workspace every case delivers rules for.
@@ -1145,5 +1146,336 @@ async fn an_off_scope_has_nothing_to_check_at_the_send_boundary() {
     assert!(
         credential.is_none(),
         "a prompt that carries no tail binds no credential, so there is nothing to re-assemble"
+    );
+}
+
+/// Blocks every Session of one scope re-rendering the same stable projection.
+///
+/// One immutable snapshot is built per path owner, scope, control generation and effective-set
+/// digest, and every other Session reuses it: the rendered prefix is a fact of that key, never of
+/// the Session that happened to read first.
+#[tokio::test]
+async fn a_scope_snapshot_is_built_once_and_reused_by_every_session() {
+    let scope = intelligent().await;
+    scope.approve("keep the focused test green").await;
+    let memory = DeliveredRules::new();
+    let snapshots = SharedSnapshots::new();
+
+    let (first, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-a",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+    let (second, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-b",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+    let (third, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-c",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+
+    assert_eq!(
+        snapshots.stats(),
+        (1, 2),
+        "one snapshot is built and the other Sessions reuse it"
+    );
+    assert_eq!(snapshots.tracked(), 1);
+    assert!(first.contains("keep the focused test green"));
+    assert_eq!(first, second, "the same immutable projection reaches every Session");
+    assert_eq!(second, third);
+}
+
+/// Blocks a reused snapshot outliving the effective set it was rendered from.
+#[tokio::test]
+async fn a_changed_effective_set_rebuilds_the_shared_snapshot() {
+    let scope = intelligent().await;
+    let id = scope.approve("keep the focused test green").await;
+    let memory = DeliveredRules::new();
+    let snapshots = SharedSnapshots::new();
+
+    let (before, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-revoke",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+    assert_eq!(snapshots.stats(), (1, 0));
+    assert!(before.contains("keep the focused test green"));
+
+    scope.revoke(&id).await;
+
+    let (after, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-revoke",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+    assert_eq!(
+        snapshots.stats(),
+        (2, 0),
+        "a changed effective set builds a new snapshot"
+    );
+    assert!(
+        !after.contains("keep the focused test green"),
+        "the withdrawn rule leaves with the snapshot it was rendered into: {after}"
+    );
+
+    system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-revoke",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+    assert_eq!(snapshots.stats(), (2, 1), "an unchanged world reuses it again");
+}
+
+/// Blocks a snapshot being reused under an authorization it was not read under.
+#[tokio::test]
+async fn a_moved_control_generation_rebuilds_the_shared_snapshot() {
+    let scope = intelligent().await;
+    scope.approve("keep the focused test green").await;
+    let memory = DeliveredRules::new();
+    let snapshots = SharedSnapshots::new();
+
+    let (first, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-generation",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+    assert_eq!(snapshots.stats(), (1, 0));
+
+    // The authorization view moves: storing another model reference advances the control generation.
+    set_reference(&scope.fixture, &scope.scope, Some("workspace-model-inject-2")).await;
+
+    let (second, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-generation",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+    assert_eq!(
+        snapshots.stats(),
+        (2, 0),
+        "a moved authorization never reuses the snapshot it was not read under"
+    );
+    assert_eq!(
+        first, second,
+        "the same rules still render the same text under the new generation"
+    );
+
+    system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-generation",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+    assert_eq!(snapshots.stats(), (2, 1));
+}
+
+/// Blocks a commit-time fact changing the effective prefix.
+///
+/// A storage revision is a fact of the document, not of the rules in force: a proposal nobody
+/// approved moves it and leaves the effective set - and therefore the delivered prefix - alone.
+#[tokio::test]
+async fn a_storage_revision_that_keeps_the_effective_set_reuses_the_snapshot() {
+    let scope = intelligent().await;
+    scope.approve("keep the focused test green").await;
+    let memory = DeliveredRules::new();
+    let snapshots = SharedSnapshots::new();
+
+    let (first, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-revision",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+    assert_eq!(snapshots.stats(), (1, 0));
+    let before = read_merge_input(&scope.candidates_root(), &scope.scope, WORKSPACE)
+        .await
+        .expect("the store reads")
+        .revision;
+
+    scope.propose("a proposal nobody approved").await;
+    let after = read_merge_input(&scope.candidates_root(), &scope.scope, WORKSPACE)
+        .await
+        .expect("the store reads")
+        .revision;
+    assert!(after > before, "the storage revision moved");
+
+    let (second, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        scope.fixture.paths.as_ref(),
+        "session-snapshot-revision",
+        WORKSPACE,
+        &memory,
+        &snapshots,
+    )
+    .await;
+    assert_eq!(
+        snapshots.stats(),
+        (1, 1),
+        "a storage revision that keeps the effective set reuses the snapshot"
+    );
+    assert_eq!(
+        first, second,
+        "the effective prefix does not change with a commit-time fact"
+    );
+}
+
+/// Blocks one scope's rule text reaching another scope, or another owner's scope, through a shared
+/// snapshot.
+#[tokio::test]
+async fn a_snapshot_is_never_shared_across_scopes_or_owners() {
+    let fixture = Fixture::new().await;
+    let host_id = fixture.anchor().await;
+    let scope_a = fixture.scope(&host_id, "workspace-snapshot-a");
+    let scope_b = fixture.scope(&host_id, "workspace-snapshot-b");
+    fixture.seed_control(&scope_a, true, None).await;
+    fixture.seed_control(&scope_b, true, None).await;
+    let root = fixture.paths.workspace_intelligence_rules_candidates_dir();
+    append_human_rule(&root, &scope_a, "workspace-snapshot-a", 1, "alpha rule")
+        .await
+        .expect("the human rule is recorded");
+    append_human_rule(&root, &scope_b, "workspace-snapshot-b", 1, "beta rule")
+        .await
+        .expect("the human rule is recorded");
+
+    let memory = DeliveredRules::new();
+    let snapshots = SharedSnapshots::new();
+    let (first, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        fixture.paths.as_ref(),
+        "session-snapshot-scope-a",
+        "workspace-snapshot-a",
+        &memory,
+        &snapshots,
+    )
+    .await;
+    let (second, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        fixture.paths.as_ref(),
+        "session-snapshot-scope-b",
+        "workspace-snapshot-b",
+        &memory,
+        &snapshots,
+    )
+    .await;
+
+    assert_eq!(snapshots.stats(), (2, 0), "two scopes build two snapshots");
+    assert!(
+        first.contains("alpha rule") && !first.contains("beta rule"),
+        "one scope's rule never reaches another: {first}"
+    );
+    assert!(
+        second.contains("beta rule") && !second.contains("alpha rule"),
+        "one scope's rule never reaches another: {second}"
+    );
+
+    // Another owner reads the same workspace id and the same rule text: it never reuses the first
+    // owner's snapshot.
+    let other = Fixture::new().await;
+    let other_host = other.anchor().await;
+    let other_scope = other.scope(&other_host, "workspace-snapshot-a");
+    other.seed_control(&other_scope, true, None).await;
+    append_human_rule(
+        &other.paths.workspace_intelligence_rules_candidates_dir(),
+        &other_scope,
+        "workspace-snapshot-a",
+        1,
+        "alpha rule",
+    )
+    .await
+    .expect("the human rule is recorded");
+
+    let (third, _, _) = system_prompt_with_rules_in(
+        CORE.to_owned(),
+        other.paths.as_ref(),
+        "session-snapshot-owner",
+        "workspace-snapshot-a",
+        &memory,
+        &snapshots,
+    )
+    .await;
+    assert_eq!(
+        snapshots.stats(),
+        (3, 0),
+        "another owner builds its own snapshot"
+    );
+    assert!(third.contains("alpha rule"));
+}
+
+/// Blocks the shared snapshot memory growing without a bound.
+#[tokio::test]
+async fn the_shared_snapshot_memory_is_bounded() {
+    let fixture = Fixture::new().await;
+    let host_id = fixture.anchor().await;
+    let memory = DeliveredRules::new();
+    let snapshots = SharedSnapshots::new();
+
+    for index in 0..(MAX_SHARED_SNAPSHOTS + 2) {
+        let workspace = format!("workspace-snapshot-bounded-{index}");
+        let scope = fixture.scope(&host_id, &workspace);
+        fixture.seed_control(&scope, true, None).await;
+        append_human_rule(
+            &fixture.paths.workspace_intelligence_rules_candidates_dir(),
+            &scope,
+            &workspace,
+            1,
+            "keep one rule",
+        )
+        .await
+        .expect("the human rule is recorded");
+        system_prompt_with_rules_in(
+            CORE.to_owned(),
+            fixture.paths.as_ref(),
+            &format!("session-snapshot-bounded-{index}"),
+            &workspace,
+            &memory,
+            &snapshots,
+        )
+        .await;
+    }
+
+    assert_eq!(
+        snapshots.tracked(),
+        MAX_SHARED_SNAPSHOTS,
+        "the shared memory evicts instead of growing without limit"
     );
 }

@@ -137,6 +137,13 @@
 //! session, and approved rules stay in their own projection with only their version facts travelling
 //! with a plan.
 //!
+//! The feature-free `context_snapshot` module is the WP4.0b-2 shared baseline: one bounded,
+//! immutable version of what every session of one owner, one workspace and one authorization view may
+//! share. It carries the role catalog with the public duties and boundaries, the slow project
+//! cognition baseline, the catalog of rules, Skills and knowledge, and a bounded set of session
+//! summaries - never a role's detailed template, never a rule body, never session-private material
+//! and never pending content. Its identity keys are the `context_assembly` contract's own.
+//!
 //! The gated `legacy_preview` module is the read-only WP2.3 preview of the legacy
 //! Memory rows and files. It attributes a row only through the row's own
 //! `workspace_path`, never derives a scope from a path, never creates, repairs or
@@ -367,6 +374,15 @@ pub(crate) mod entries_contract;
 // retrieval bypass are later slices.
 #[allow(dead_code)]
 pub(crate) mod context_assembly;
+// WP4.0b-2 (52B) shared baseline snapshot: one bounded, immutable version of what every session of
+// one owner, one workspace and one authorization view may share - the role catalog with the public
+// duties and boundaries, the slow project cognition baseline, the catalog of rules, Skills and
+// knowledge, and a bounded set of session summaries. Pure like `context_assembly`: it renders no
+// text, places no `cache_control` breakpoint, reads no store, calls no model and reaches no
+// learning entry, and its identity keys are that contract's own. No consumer in this tree yet:
+// activation belongs to a later slice.
+#[allow(dead_code)]
+pub(crate) mod context_snapshot;
 // WP2.4 human entry IO: the only content writer in the tree. Gated on the commit
 // primitive that owns the merged entries-plus-cursor transaction, and on
 // `agent-runtime` for the Tokio runtime primitives (`tokio::task::spawn_blocking`

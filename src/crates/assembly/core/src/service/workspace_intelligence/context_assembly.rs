@@ -283,6 +283,29 @@ impl AssemblyPlan {
     }
 }
 
+/// Builds the identity key of one segment.
+///
+/// It carries the shared safety scope, the control generation and the digest of that segment's
+/// effective content, plus the segment's own structural facts - and never the storage revision: a
+/// pending change moves a store's revision without changing what is effective, so a key that carried
+/// it would invalidate every prefix on every write. Every producer of a key in this tree builds it
+/// here, so the plan and the shared baseline cannot drift apart.
+pub(crate) fn segment_identity(
+    segment: ContextSegment,
+    scope: &SharedScope,
+    control_generation: u64,
+    effective_digest: &str,
+    facts: SegmentFacts,
+) -> SegmentIdentity {
+    SegmentIdentity {
+        segment,
+        scope: scope.clone(),
+        control_generation,
+        effective_digest: effective_digest.to_owned(),
+        facts,
+    }
+}
+
 /// Re-checks, before a send, whether a plan's rule version is still the one in force.
 ///
 /// The two dimensions are kept apart on purpose. A control generation that moved may mean a revoked
@@ -325,13 +348,13 @@ pub(crate) fn plan(request: &AssemblyRequest) -> AssemblyPlan {
     }
 
     let identity = |segment: ContextSegment, facts: SegmentFacts, effective_digest: &str| {
-        SegmentIdentity {
+        segment_identity(
             segment,
-            scope: request.scope.clone(),
-            control_generation: request.control_generation,
-            effective_digest: effective_digest.to_owned(),
+            &request.scope,
+            request.control_generation,
+            effective_digest,
             facts,
-        }
+        )
     };
     // The order is the contract: the segment that changes most often sits last, so a change in ③
     // leaves every earlier key intact.

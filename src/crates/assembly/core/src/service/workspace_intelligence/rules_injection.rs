@@ -60,6 +60,23 @@
 //! unchecked one, because the request carries the facts it needs to re-assemble; and every attempt
 //! plans again, so a confirmation only ever records what that attempt really sent.
 //!
+//! # One snapshot per scope, shared by every Session
+//!
+//! The Session-independent projections of an effective set - what a first delivery answers, what a
+//! rebuild after a compaction answers, and the front text an append compares against - are facts of
+//! the scope, not of the Session that happened to read first. [`SharedSnapshots`] keeps one
+//! immutable snapshot per key, and every other Session reuses it. The key is the whole admission of
+//! a reuse: the path owner the read came from, the owner-and-workspace scope it resolved, the
+//! control generation it observed and the digest of the effective set. A storage revision is
+//! deliberately **not** part of it: it is a commit-time fact of the document, and the effective
+//! prefix may not change with it. Nothing here is decided by a file timestamp. A snapshot is built
+//! under the store lock and handed out behind an [`Arc`], so a plan can never observe a half-built
+//! one, and the store is bounded by [`MAX_SHARED_SNAPSHOTS`].
+//!
+//! This saves rendering, never reading: every assembly and every send boundary still reads the
+//! scope, the control record and the effective set, because that read is the only authoritative
+//! answer to what is in force right now.
+//!
 //! # Cost, and what this module never does
 //!
 //! One assembly performs at most one effective-set read, and a scope whose switch is off performs
@@ -75,7 +92,7 @@
 //! no model, resolves no model reference and reads no clock. It never writes a repository file and
 //! never names `AGENTS.md`.
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use openbitfun_services_core::workspace_intelligence_rules_candidate_store::read_merge_input;
 
@@ -94,6 +111,13 @@ use crate::infrastructure::PathManager;
 /// section at the front of its next prompt and nothing else: the bound is a cost ceiling, never a
 /// correctness one.
 pub(crate) const MAX_TRACKED_SESSIONS: usize = 64;
+
+/// The number of scope snapshots this process shares between Sessions.
+///
+/// A snapshot is immutable and keyed by everything that bounds it, so evicting one only costs the
+/// next read of that scope a rebuild of its projection. The bound is a cost ceiling, never a
+/// correctness one.
+pub(crate) const MAX_SHARED_SNAPSHOTS: usize = 8;
 
 /// What separates the template-built core system prompt from the appended rules tail.
 pub(crate) const RULES_TAIL_SEPARATOR: &str = "\n\n";
@@ -260,12 +284,181 @@ pub(crate) enum SendGate {
     },
 }
 
+/// Everything that bounds one shared snapshot.
+///
+/// The key is the whole admission of a reuse: the path owner the read came from, the
+/// owner-and-workspace scope it resolved, the control generation it observed and the digest of the
+/// effective set the projections were rendered from. A storage revision is deliberately **not** part
+/// of it: it is a commit-time fact of the document, and the effective prefix may not change with
+/// it. Nothing here is derived from a file timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotKey {
+    /// The candidate root this read came from, so two owners never share a snapshot.
+    owner: String,
+    /// The owner-and-workspace scope encoding the read resolved.
+    scope: String,
+    /// The control generation the read observed: the authorization this snapshot was read under.
+    generation: u64,
+    /// The digest of the effective set the projections were rendered from.
+    digest: String,
+}
+
+/// One immutable read of a scope's effective rules, with the Session-independent projections of it.
+///
+/// A Session only ever reads this: the projection of a first delivery, the projection a rebuild
+/// after a compaction answers, and the front text an append compares against are facts of the
+/// effective set, not of the Session that happened to read first. It is built under the store lock
+/// and handed out behind an [`Arc`], so a plan can never observe a half-built snapshot.
+#[derive(Debug, Clone)]
+struct RulesSnapshot {
+    /// The effective set this snapshot was rendered from, in the store's own order.
+    rules: Vec<(String, String)>,
+    /// The content digest the projections were rendered under.
+    version: u64,
+    /// What a first delivery of this set answers.
+    front: (RulesTail, Option<Delivery>),
+    /// What the first assembly after a compaction answers.
+    rebuild: (RulesTail, Option<Delivery>),
+    /// The text a front render produces, which an append compares against what a Session carries.
+    front_text: String,
+}
+
+impl RulesSnapshot {
+    /// Renders the Session-independent projections of one effective set.
+    fn build(effective: &[(String, String)], version: u64) -> Self {
+        let front = DeliveredRules::front(effective, version, project_current);
+        let rebuild = DeliveredRules::front(effective, version, rebuild_after_compaction);
+        let front_text = front.0.text.clone().unwrap_or_default();
+        Self {
+            rules: effective.to_vec(),
+            version,
+            front,
+            rebuild,
+            front_text,
+        }
+    }
+}
+
+/// The snapshots one process shares between Sessions, bounded by [`MAX_SHARED_SNAPSHOTS`].
+#[derive(Debug)]
+pub(crate) struct SharedSnapshots {
+    inner: Mutex<SnapshotMemory>,
+}
+
+/// The interior state: the entries, the touch counter and the build/reuse counters.
+#[derive(Debug, Default)]
+struct SnapshotMemory {
+    entries: Vec<SnapshotEntry>,
+    tick: u64,
+    builds: u64,
+    reuses: u64,
+}
+
+/// One remembered snapshot and its recency.
+#[derive(Debug)]
+struct SnapshotEntry {
+    key: SnapshotKey,
+    snapshot: Arc<RulesSnapshot>,
+    /// Monotonic touch counter; the smallest value is the least recently used entry.
+    touched: u64,
+}
+
+impl Default for SharedSnapshots {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(SnapshotMemory::default()),
+        }
+    }
+}
+
+impl SharedSnapshots {
+    /// An empty store. Production uses [`installed_snapshots`]; a test uses its own instance.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Takes the store, ignoring a poisoned lock: a panic in one assembly must not lose the
+    /// snapshot every other Session reuses.
+    fn lock(&self) -> MutexGuard<'_, SnapshotMemory> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Answers the immutable snapshot of this key, building it once.
+    ///
+    /// The build is pure computation over the effective set the caller has just read - no store
+    /// read, no clock, no await - so it happens under the lock and no reader can observe a
+    /// half-built snapshot.
+    fn shared(
+        &self,
+        key: SnapshotKey,
+        build: impl FnOnce() -> RulesSnapshot,
+    ) -> Arc<RulesSnapshot> {
+        let mut memory = self.lock();
+        memory.tick = memory.tick.saturating_add(1);
+        let touched = memory.tick;
+        let reused = memory
+            .entries
+            .iter_mut()
+            .find(|entry| entry.key == key)
+            .map(|entry| {
+                entry.touched = touched;
+                Arc::clone(&entry.snapshot)
+            });
+        if let Some(snapshot) = reused {
+            memory.reuses = memory.reuses.saturating_add(1);
+            return snapshot;
+        }
+        let snapshot = Arc::new(build());
+        memory.builds = memory.builds.saturating_add(1);
+        memory.entries.push(SnapshotEntry {
+            key,
+            snapshot: Arc::clone(&snapshot),
+            touched,
+        });
+        evict_snapshots(&mut memory);
+        snapshot
+    }
+
+    /// How many snapshots this process shares right now.
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> usize {
+        self.lock().entries.len()
+    }
+
+    /// How many snapshots were built, and how many reads reused one instead of building.
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        let memory = self.lock();
+        (memory.builds, memory.reuses)
+    }
+}
+
+/// Drops the least recently used snapshots until the store fits its bound.
+fn evict_snapshots(memory: &mut SnapshotMemory) {
+    while memory.entries.len() > MAX_SHARED_SNAPSHOTS {
+        let Some((index, _)) = memory
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.touched)
+        else {
+            return;
+        };
+        memory.entries.remove(index);
+    }
+}
+
+/// The process-wide snapshots the prompt assembly shares between Sessions.
+fn installed_snapshots() -> &'static SharedSnapshots {
+    static INSTALLED: OnceLock<SharedSnapshots> = OnceLock::new();
+    INSTALLED.get_or_init(SharedSnapshots::new)
+}
+
 /// The remembered projections of one process, bounded by [`MAX_TRACKED_SESSIONS`].
 #[derive(Debug)]
 pub(crate) struct DeliveredRules {
     inner: Mutex<Memory>,
 }
-
 /// The interior state: the entries, the touch counter and the plan counter.
 #[derive(Debug, Default)]
 struct Memory {
@@ -367,11 +560,26 @@ impl DeliveredRules {
     }
 
     /// Composes the tail and answers the ticket a send boundary confirms it with.
+    ///
+    /// This is the entry a caller that already holds an effective set uses; production shares one
+    /// [`RulesSnapshot`] per scope through [`SharedSnapshots`] instead, so the Session-independent
+    /// projections are rendered once per key rather than once per read.
+    #[cfg(test)]
     pub(crate) fn plan_with_send(
         &self,
         session_id: &str,
         effective: &[(String, String)],
         version: u64,
+    ) -> (RulesTail, SendTicket) {
+        let snapshot = RulesSnapshot::build(effective, version);
+        self.plan_with_snapshot(session_id, &snapshot)
+    }
+
+    /// Composes the tail from an immutable snapshot of the scope's effective set.
+    fn plan_with_snapshot(
+        &self,
+        session_id: &str,
+        snapshot: &RulesSnapshot,
     ) -> (RulesTail, SendTicket) {
         let mut memory = self.lock();
         memory.tick = memory.tick.saturating_add(1);
@@ -383,14 +591,12 @@ impl DeliveredRules {
             .and_then(|entry| entry.delivered.clone());
 
         let (tail, next) = match remembered {
-            None => Self::front(effective, version, project_current),
-            Some(Delivery::NeedsRebuild) => {
-                Self::front(effective, version, rebuild_after_compaction)
-            }
+            None => snapshot.front.clone(),
+            Some(Delivery::NeedsRebuild) => snapshot.rebuild.clone(),
             Some(Delivery::Shown {
                 section,
                 statements,
-            }) => Self::append(section, statements, effective, version),
+            }) => Self::append(section, statements, snapshot),
         };
 
         memory.plans = memory.plans.saturating_add(1);
@@ -508,9 +714,10 @@ impl DeliveredRules {
     fn append(
         section: ProjectedRulesSection,
         statements: Vec<(String, String)>,
-        effective: &[(String, String)],
-        version: u64,
+        snapshot: &RulesSnapshot,
     ) -> (RulesTail, Option<Delivery>) {
+        let effective = snapshot.rules.as_slice();
+        let version = snapshot.version;
         let retired = retired_statements(&statements, effective);
         let tail = append_only_tail(Some(&section), effective, &retired, version);
         let code = tail.code();
@@ -532,11 +739,9 @@ impl DeliveredRules {
         // its text and one stable code instead of alternating `projection_overflow` and
         // `append_bound_reached` for the rest of its life. Different means the front has the room the
         // tail lacked: human rules lead there, or the set shrank (a withdrawal, or rules retired
-        // since the delivery), so one rebuild delivers it.
-        let rebuild = tail.omitted > 0 && {
-            let front = project_current(effective, version);
-            front.section.map(|front| front.text).unwrap_or_default() != delivered
-        };
+        // since the delivery), so one rebuild delivers it. The front text is the snapshot's, so this
+        // comparison never re-renders the whole section.
+        let rebuild = tail.omitted > 0 && snapshot.front_text != delivered;
         let next = if rebuild {
             Some(Delivery::NeedsRebuild)
         } else {
@@ -709,10 +914,33 @@ struct PlannedTail {
 ///
 /// Every answer that injects nothing supersedes the Session's earlier plan, so a tail that was never
 /// sent can never be confirmed afterwards.
+///
+/// The read is unchanged by the shared snapshot: this still reads the scope, the control record and
+/// the effective set, and the snapshot only saves the Session-independent projections from being
+/// rendered again for a key that is already known.
 async fn plan_tail(paths: &PathManager, session_id: &str, workspace_id: &str) -> PlannedTail {
+    plan_tail_with(
+        paths,
+        session_id,
+        workspace_id,
+        installed(),
+        installed_snapshots(),
+    )
+    .await
+}
+
+/// One read of the scope through the given stores, so a test can count what a shared snapshot built
+/// and reused.
+async fn plan_tail_with(
+    paths: &PathManager,
+    session_id: &str,
+    workspace_id: &str,
+    memory: &DeliveredRules,
+    snapshots: &SharedSnapshots,
+) -> PlannedTail {
     let (control, scope) = match resolve_scope_handle(paths, workspace_id).await {
         Ok(resolved) => resolved,
-        Err(refusal) => return unbound(session_id, scope_refusal_code(refusal)),
+        Err(refusal) => return unbound_with(memory, session_id, scope_refusal_code(refusal)),
     };
     // The tier is derived from the one control read this handle takes; the model reference is
     // never resolved, because only the tier decides whether this prompt carries rules.
@@ -723,28 +951,23 @@ async fn plan_tail(paths: &PathManager, session_id: &str, workspace_id: &str) ->
         .await
     {
         Ok(observed) => observed,
-        Err(_) => return unbound(session_id, RULES_SCOPE_UNOBSERVABLE_CODE),
+        Err(_) => return unbound_with(memory, session_id, RULES_SCOPE_UNOBSERVABLE_CODE),
     };
     // Only the switch decides whether this prompt carries rules. A baseline workspace has no model
     // to learn with, but it does have rules in force - including the ones a human typed - so it
     // injects them; an off workspace has nothing in force to carry.
     if observed.mode.tier == WorkspaceIntelligenceTier::Off {
-        return unbound(session_id, RULES_SCOPE_OFF_CODE);
+        return unbound_with(memory, session_id, RULES_SCOPE_OFF_CODE);
     }
     // A tail is only composed from an authoritative record, so the generation a later re-check
     // compares is the one this read observed.
     let ControlAuthority::Observed { generation, .. } = observed.authority else {
-        return unbound(session_id, RULES_SCOPE_UNOBSERVABLE_CODE);
+        return unbound_with(memory, session_id, RULES_SCOPE_UNOBSERVABLE_CODE);
     };
-    let read = match read_merge_input(
-        &paths.workspace_intelligence_rules_candidates_dir(),
-        &scope.as_str(),
-        workspace_id,
-    )
-    .await
-    {
+    let candidates_root = paths.workspace_intelligence_rules_candidates_dir();
+    let read = match read_merge_input(&candidates_root, &scope.as_str(), workspace_id).await {
         Ok(read) => read,
-        Err(_) => return unbound(session_id, RULES_STORE_REFUSED_CODE),
+        Err(_) => return unbound_with(memory, session_id, RULES_STORE_REFUSED_CODE),
     };
     let rules: Vec<(String, String)> = read
         .effective
@@ -752,25 +975,38 @@ async fn plan_tail(paths: &PathManager, session_id: &str, workspace_id: &str) ->
         .map(|rule| (rule.candidate_id, rule.rule_text))
         .collect();
     let version = projection_version(&rules);
-    let (tail, ticket) = installed().plan_with_send(session_id, &rules, version);
+    let digest = effective_digest(version);
+    let scope_key = scope.as_str();
+    // The snapshot is keyed by everything that bounds it, so a reuse can never cross an owner, a
+    // scope, an authorization or an effective set.
+    let snapshot = snapshots.shared(
+        SnapshotKey {
+            owner: candidates_root.to_string_lossy().into_owned(),
+            scope: scope_key.clone(),
+            generation,
+            digest: digest.clone(),
+        },
+        || RulesSnapshot::build(&rules, version),
+    );
+    let (tail, ticket) = memory.plan_with_snapshot(session_id, &snapshot);
     PlannedTail {
         tail,
         ticket: Some(ticket),
         planned: Some(PlannedSend {
             workspace_id: workspace_id.to_owned(),
-            scope: scope.as_str(),
+            scope: scope_key,
             version: RuleVersionFacts {
                 control_generation: generation,
                 storage_revision: read.revision,
-                effective_digest: effective_digest(version),
+                effective_digest: digest,
             },
         }),
     }
 }
 
 /// Answers a read that carries no rules at all and supersedes this Session's earlier plan.
-fn unbound(session_id: &str, code: &'static str) -> PlannedTail {
-    installed().plan_nothing(session_id);
+fn unbound_with(memory: &DeliveredRules, session_id: &str, code: &'static str) -> PlannedTail {
+    memory.plan_nothing(session_id);
     PlannedTail {
         tail: RulesTail::nothing(code),
         ticket: None,
@@ -849,7 +1085,28 @@ pub(crate) async fn system_prompt_with_rules(
     session_id: &str,
     workspace_id: &str,
 ) -> (String, RulesTail, Option<RulesCredential>) {
-    let planned = plan_tail(paths, session_id, workspace_id).await;
+    system_prompt_with_rules_in(
+        core,
+        paths,
+        session_id,
+        workspace_id,
+        installed(),
+        installed_snapshots(),
+    )
+    .await
+}
+
+/// Composes one turn's system prompt through the given stores, so a test can state which snapshot
+/// the read reused. Production goes through [`system_prompt_with_rules`].
+pub(crate) async fn system_prompt_with_rules_in(
+    core: String,
+    paths: &PathManager,
+    session_id: &str,
+    workspace_id: &str,
+    memory: &DeliveredRules,
+    snapshots: &SharedSnapshots,
+) -> (String, RulesTail, Option<RulesCredential>) {
+    let planned = plan_tail_with(paths, session_id, workspace_id, memory, snapshots).await;
     let prompt = append_rules_tail(core.clone(), planned.tail.text.as_deref());
     let credential = planned.planned.map(|facts| RulesCredential {
         paths: paths.clone(),
@@ -942,8 +1199,8 @@ mod tests {
             .next()
             .expect("the source reads");
         assert!(
-            production.contains("installed().plan_with_send(session_id, &rules, version)"),
-            "the assembly composes a plan"
+            production.contains("memory.plan_with_snapshot(session_id, &snapshot)"),
+            "the assembly composes a plan from the immutable snapshot of its scope"
         );
         assert!(
             production.contains("pub(crate) fn note_sent(ticket: SendTicket) -> bool"),
@@ -1071,5 +1328,42 @@ mod tests {
             !memory.note_sent(ticket),
             "a prompt that carries no tail confirms nothing"
         );
+    }
+
+    /// Blocks a shared snapshot being reused across any dimension that bounds it.
+    ///
+    /// The key is the whole admission: the path owner, the owner-and-workspace scope, the control
+    /// generation and the digest of the effective set. Moving any one of them builds a new snapshot;
+    /// nothing else may decide that a projection is still the one in force.
+    #[test]
+    fn a_snapshot_key_isolates_owner_scope_generation_and_digest() {
+        use super::{RulesSnapshot, SharedSnapshots, SnapshotKey};
+
+        let rules = effective(&[(RULE_ID, RULE_TEXT)]);
+        let snapshots = SharedSnapshots::new();
+        let key = |owner: &str, scope: &str, generation: u64, digest: &str| SnapshotKey {
+            owner: owner.to_owned(),
+            scope: scope.to_owned(),
+            generation,
+            digest: digest.to_owned(),
+        };
+        let build = || RulesSnapshot::build(&rules, 1);
+
+        let first = snapshots.shared(key("/owner-a", "scope-a", 7, "digest-1"), build);
+        let again = snapshots.shared(key("/owner-a", "scope-a", 7, "digest-1"), build);
+        assert_eq!(snapshots.stats(), (1, 1), "one key builds once and reuses");
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+
+        // Every dimension of the key is a boundary: none of them may be crossed by a reuse.
+        snapshots.shared(key("/owner-b", "scope-a", 7, "digest-1"), build);
+        snapshots.shared(key("/owner-a", "scope-b", 7, "digest-1"), build);
+        snapshots.shared(key("/owner-a", "scope-a", 8, "digest-1"), build);
+        snapshots.shared(key("/owner-a", "scope-a", 7, "digest-2"), build);
+        assert_eq!(
+            snapshots.stats(),
+            (5, 1),
+            "an owner, a scope, a control generation and a digest each build their own snapshot"
+        );
+        assert!(snapshots.tracked() <= super::MAX_SHARED_SNAPSHOTS);
     }
 }
