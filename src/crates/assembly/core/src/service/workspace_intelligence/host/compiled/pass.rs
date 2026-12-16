@@ -51,7 +51,10 @@ impl HostCore {
     /// immediately instead of queueing a second pass.
     pub(super) async fn evaluate(self: &Arc<Self>) {
         let _in_flight = InFlight::enter(Arc::clone(self));
-        let Ok(_pass) = self.pass.try_lock() else {
+        // The evaluation pass keeps its own reentrancy guard: two passes of this host never
+        // overlap, and no user-facing pass of one scope excludes it, because the two exclude
+        // different things.
+        let Ok(_pass) = self.evaluation.try_lock() else {
             return;
         };
         if self.shutdown_requested() {
@@ -832,6 +835,11 @@ impl HostCore {
     /// the observed marker is idempotent (the next pass answers that it is a duplicate), the
     /// claim still holds its lease while it advances, and the book discards the published
     /// tenure when it observes the teardown.
+    ///
+    /// This stage writes the cognition partition of a scope and reads its Session root; it never
+    /// touches the rules cursors, the answer store or the candidate store, which is why it runs
+    /// beside a user-facing rules pass of the same scope instead of excluding it. A stage that ever
+    /// touches a scope's rules cursors must take that scope's exclusive registration first.
     ///
     /// Diagnostics carry the scope label and the stable codes only: never the marker text,
     /// which is a digest of user content.

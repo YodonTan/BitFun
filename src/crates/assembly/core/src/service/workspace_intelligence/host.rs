@@ -746,6 +746,11 @@ mod compiled {
     use self::support::{anchor_error_code, anchor_root, redacted_marker};
     use self::tenure::{HostCore, Tenancy};
 
+    // The scope-keyed exclusive pass: why one scope's registration could not be taken, and the
+    // guard that holds it. Gated like the entry that takes it.
+    #[cfg(feature = "agent-runtime")]
+    pub(crate) use self::tenure::{ExclusivePassRefusal, ScopePassGuard};
+
     pub(crate) use self::initial_enable::{InitialEnableRefusal, ScopeDisableOutcome};
     #[cfg(feature = "agent-runtime")]
     pub(crate) use self::entries::EntryRefusal;
@@ -976,17 +981,20 @@ mod compiled {
             self.core.shutdown().await
         }
 
-        /// Takes this host's exclusive pass, or reports that one is already running.
+        /// Takes one scope's exclusive pass, or reports why it cannot.
         ///
-        /// A caller that must not overlap a pass - the user-initiated rescan is the one such
-        /// caller - holds the guard for the whole operation. The call never waits: `None` means a
-        /// pass is running now, and the caller answers without touching anything. Gated exactly
-        /// like that entry: a build without the runtime the entry needs has no caller at all.
+        /// A caller that must not overlap a pass of its own scope - the user-initiated rescan is
+        /// one such caller - holds the guard for the whole operation. The call never waits: a
+        /// `Busy` answer means the same scope is running a pass now, a `Stopping` answer means
+        /// this host is draining or stopped, and in both cases the caller answers without touching
+        /// anything. Gated exactly like that entry: a build without the runtime the entry needs
+        /// has no caller at all.
         #[cfg(feature = "agent-runtime")]
         pub(crate) fn try_begin_exclusive_pass(
             &self,
-        ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-            self.core.try_begin_exclusive_pass()
+            scope_key: &str,
+        ) -> Result<ScopePassGuard<'_>, ExclusivePassRefusal> {
+            self.core.try_begin_exclusive_pass(scope_key)
         }
 
         /// This host's own storage paths.
@@ -1039,9 +1047,13 @@ mod compiled {
             .await
         }
 
-        /// The real exclusive-pass guard, held by the caller for as long as it lives.
-        pub(crate) fn pass_guard_for_tests(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-            self.core.try_begin_exclusive_pass()
+        /// The real registration of one scope's exclusive pass, held by the caller for as long as
+        /// it lives.
+        pub(crate) fn pass_guard_for_tests(
+            &self,
+            scope_key: &str,
+        ) -> Result<ScopePassGuard<'_>, ExclusivePassRefusal> {
+            self.core.try_begin_exclusive_pass(scope_key)
         }
     }
 
@@ -1141,6 +1153,16 @@ pub(crate) use compiled::InitialEnableRefusal;
 /// codes, so no path, scope or payload crosses a boundary with it.
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 pub(crate) use compiled::EntryRefusal;
+/// The scope-keyed exclusive pass: why one scope's registration could not be taken, and the
+/// guard that holds it. Only the pass, the rescan and the facade entries name either.
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(crate) use compiled::{ExclusivePassRefusal, ScopePassGuard};
+/// The stable code a user-facing entry answers once this host is draining or stopped.
+///
+/// It is the word the app facade already answers for its own stopping refusal, so a surface
+/// learns one vocabulary for "this host starts no new work".
+#[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
+pub(crate) const HOST_STOPPING_CODE: &str = "stopping";
 
 #[allow(unused_imports)]
 #[cfg(all(test, feature = "workspace-intelligence-host"))]

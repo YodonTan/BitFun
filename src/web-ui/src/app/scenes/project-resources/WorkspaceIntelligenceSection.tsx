@@ -193,7 +193,26 @@ const MODEL_ANSWER_KEYS: Record<string, string> = {
   nothing_selected: 'intelligence.model.code.nothing_selected',
   selection_unresolvable: 'intelligence.model.code.selection_unresolvable',
   blank_model_reference: 'intelligence.model.code.blank_model_reference',
+  // This project's own pass holds this scope's registration, so the host answered without touching
+  // the control record.
+  scope_busy: 'intelligence.model.code.scope_busy',
+  // A draining host refused the write before it touched the control record; the sentence is the one
+  // this card already shows for a stopping host.
+  stopping: 'intelligence.disable.notice.hostStopping',
 };
+
+/**
+ * One workspace's in-flight governance-model write.
+ *
+ * `token` identifies the write that started the entry, so a late answer of an older write can
+ * neither paint nor release a newer one, and `active` is false while the write still waits for its
+ * confirmation: both controls are already disabled, but no control claims an answer is on its way.
+ */
+interface ModelFlight {
+  kind: 'bind' | 'clear';
+  token: number;
+  active: boolean;
+}
 
 /**
  * Whether this build delivers the AI governance capability an `intelligent` tier promises.
@@ -241,8 +260,12 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
   const [modelsFailure, setModelsFailure] = useState<string | null>(null);
   const [modelAnswer, setModelAnswer] = useState<string | null>(null);
   const [modelFailure, setModelFailure] = useState<ModelFailure | null>(null);
-  const [binding, setBinding] = useState(false);
-  const [clearing, setClearing] = useState(false);
+  // One in-flight model write per workspace: browsing another project is never blocked by this
+  // one's bind or clear, this one's own write is never sent twice, and a late answer of an older
+  // write can neither paint here nor release another workspace's.
+  const [modelFlights, setModelFlights] = useState<Record<string, ModelFlight>>({});
+  const modelFlightsRef = useRef<Record<string, ModelFlight>>({});
+  const nextModelToken = useRef(0);
   // Bumped whenever the model truth can have moved (a settled bind or clear, and every scope
   // status re-read), so the one list read this card performs follows it instead of being cached
   // for the life of the card.
@@ -250,7 +273,6 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
   const workspaceId = workspace.id;
   const generation = useRef(0);
   const pending = useRef(false);
-  const modelPending = useRef(false);
   const mounted = useRef(true);
   const quietRead = useRef(false);
   const awaitingOff = useRef(false);
@@ -272,6 +294,33 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
 
   const stillCurrent = () => mounted.current && latest.current.isActive
     && latest.current.scope.isCurrent() && latest.current.workspaceId === workspaceId;
+
+  /** Starts one model write for this workspace, or returns null while its own write is running. */
+  const beginModelWrite = (kind: ModelFlight['kind'], active: boolean): ModelFlight | null => {
+    if (modelFlightsRef.current[workspaceId]) return null;
+    const token = nextModelToken.current + 1;
+    nextModelToken.current = token;
+    const own: ModelFlight = { kind, token, active };
+    const next = { ...modelFlightsRef.current, [workspaceId]: own };
+    modelFlightsRef.current = next;
+    setModelFlights(next);
+    return own;
+  };
+  /** Marks the started write as the one whose answer is awaited, once its confirmation was given. */
+  const markModelWrite = (own: ModelFlight) => {
+    if (!mounted.current || modelFlightsRef.current[workspaceId]?.token !== own.token) return;
+    const next = { ...modelFlightsRef.current, [workspaceId]: { ...own, active: true } };
+    modelFlightsRef.current = next;
+    setModelFlights(next);
+  };
+  /** Releases exactly the write that started it; a newer write and every other workspace stay. */
+  const endModelWrite = (own: ModelFlight) => {
+    if (modelFlightsRef.current[workspaceId]?.token !== own.token) return;
+    const next = { ...modelFlightsRef.current };
+    delete next[workspaceId];
+    modelFlightsRef.current = next;
+    if (mounted.current) setModelFlights(next);
+  };
 
   useEffect(() => {
     const order = generation.current + 1;
@@ -450,7 +499,12 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
   // A remote workspace keeps the line that says why this card will not touch its governance
   // model, in the same place the row would be, but sends nothing to find out.
   const showsModelRemoteRefusal = row !== undefined && local && remote && row.tier !== 'off';
-  const modelBusy = binding || clearing;
+  const modelFlight = modelFlights[workspaceId];
+  const clearing = modelFlight?.kind === 'clear' && modelFlight.active;
+  // The confirmation is part of the write: while this workspace's write is in flight - a clear still
+  // sitting in its confirmation included - both controls are disabled, so a second click is refused
+  // by the control itself instead of silently doing nothing.
+  const modelBusy = modelFlight !== undefined;
   const modelOptionsListed = models?.models ?? [];
   const modelSelectOptions = modelOptionsListed.map(option => ({
     value: option.modelId,
@@ -484,22 +538,23 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
   // One model, chosen by the user: nothing binds a model on its own and this action never
   // picks one. Changing the binding needs no confirmation, so there is none here.
   const chooseModel = async (modelId: string) => {
-    if (modelPending.current || !stillCurrent() || !local || remote || !modelId) return;
+    if (!stillCurrent() || !local || remote || !modelId) return;
     if (row === undefined || row.tier === 'off' || row.controlFault !== null) return;
-    modelPending.current = true;
-    setBinding(true);
+    const own = beginModelWrite('bind', true);
+    if (!own) return;
     setModelAnswer(null);
     setModelFailure(null);
     try {
       const report = await workspaceIntelligenceAPI
         .setWorkspaceIntelligenceModel(workspaceId, modelId);
-      if (!mounted.current) return;
+      // The answer belongs to the workspace that asked for it: a user who moved on never sees it.
+      if (!stillCurrent()) return;
       applyModelAnswer(report);
     } catch (error) {
-      if (mounted.current) modelFailed(error);
+      if (!stillCurrent()) return;
+      modelFailed(error);
     } finally {
-      modelPending.current = false;
-      if (mounted.current) setBinding(false);
+      endModelWrite(own);
     }
   };
 
@@ -507,10 +562,12 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
   // and names what stops: the rules this workspace would learn are not learned or injected
   // until a model is selected again, and the approved rules it already stores are kept.
   const clearModel = async (trigger?: HTMLElement) => {
-    if (modelPending.current || !stillCurrent() || !local || remote) return;
+    if (!stillCurrent() || !local || remote) return;
     if (row === undefined || row.tier === 'off' || row.controlFault !== null) return;
     if (selection === null) return;
-    modelPending.current = true;
+    // The confirmation comes first, so the write is in flight before its answer is awaited.
+    const own = beginModelWrite('clear', false);
+    if (!own) return;
     try {
       const confirmed = await confirmDialog({
         anchor: captureConfirmationAnchor(trigger),
@@ -521,17 +578,18 @@ export function WorkspaceIntelligenceSection({ workspace, scope, isActive, onEna
         confirmText: t('intelligence.model.clearConfirm'),
       });
       if (!confirmed || !stillCurrent()) return;
-      setClearing(true);
+      markModelWrite(own);
       setModelAnswer(null);
       setModelFailure(null);
       const report = await workspaceIntelligenceAPI.clearWorkspaceIntelligenceModel(workspaceId);
-      if (!mounted.current) return;
+      // The answer belongs to the workspace that asked for it: a user who moved on never sees it.
+      if (!stillCurrent()) return;
       applyModelAnswer(report);
     } catch (error) {
-      if (mounted.current) modelFailed(error);
+      if (!stillCurrent()) return;
+      modelFailed(error);
     } finally {
-      modelPending.current = false;
-      if (mounted.current) setClearing(false);
+      endModelWrite(own);
     }
   };
 

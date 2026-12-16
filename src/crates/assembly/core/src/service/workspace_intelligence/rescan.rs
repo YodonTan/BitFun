@@ -40,10 +40,12 @@
 //!
 //! [`rescan_rules`] is the entry the product command calls. It resolves this host's scope, refuses
 //! anything that is not the `Intelligent` tier, reads the control generation the stores are fenced
-//! with, and only then takes the host's exclusive pass. The pass is the fence: while one pass runs,
-//! a second rescan answers `scope_busy` without waiting and without touching a store, and the guard
-//! is released on every exit path - the refusal, the success and the panic-free return alike. The
-//! entry never starts a scan, never resolves a model and never writes a stage report.
+//! with, and only then takes this scope's exclusive registration. That registration is the fence:
+//! while a pass of this very scope runs, a second rescan answers `scope_busy` without waiting and
+//! without touching a store, a draining or stopped host answers `stopping`, and the guard is
+//! released on every exit path - the refusal, the success and the panic-free return alike. Another
+//! workspace's pass never reaches this step. The entry never starts a scan, never resolves a model
+//! and never writes a stage report.
 
 use std::path::Path;
 
@@ -60,7 +62,7 @@ use crate::infrastructure::PathManager;
 
 use super::scope::WorkspaceControlScope;
 #[cfg(feature = "agent-runtime")]
-use super::host::WorkspaceIntelligenceHost;
+use super::host::{ExclusivePassRefusal, WorkspaceIntelligenceHost, HOST_STOPPING_CODE};
 #[cfg(feature = "agent-runtime")]
 use super::mode::WorkspaceIntelligenceTier;
 #[cfg(feature = "agent-runtime")]
@@ -275,17 +277,18 @@ impl RescanReport {
     }
 }
 
-/// The one entry the product command calls: admission, tier, then the fence, then both resets.
+/// The one entry the product command calls: admission, tier, then this scope's registration, then
+/// both resets.
 ///
 /// The order is the contract. This host's scope is resolved first, so a scope that cannot be named
 /// is refused before anything is read. The tier must be [`WorkspaceIntelligenceTier::Intelligent`]:
 /// an off or baseline workspace is refused with [`SCOPE_NOT_INTELLIGENT_CODE`] and nothing is
 /// touched, because there is no learning to rescan. The control generation the request is fenced
 /// with is read next, from the authoritative control record of that same scope. Only then does the
-/// entry take the host's exclusive pass, so a rescan never overlaps a running pass and never
-/// discards a cursor a pass is reading: a busy host answers [`SCOPE_BUSY_CODE`] immediately, with
-/// both stores `NotAttempted`, and never waits for the guard. The guard is held across both store
-/// resets and released on every exit path.
+/// entry take this scope's exclusive registration, so a rescan never overlaps a pass of its own
+/// workspace and never discards a cursor that pass is reading: a scope whose own pass is running
+/// answers [`SCOPE_BUSY_CODE`] immediately, with both stores `NotAttempted`, and never waits for
+/// the guard. The guard is held across both store resets and released on every exit path.
 ///
 /// It starts no scan, resolves no model and writes no stage report: the only writes are the two
 /// stores' own single atomic replacements.
@@ -319,10 +322,13 @@ pub(crate) async fn rescan_rules(
         Ok(Some(record)) => record.control_generation,
         Ok(None) | Err(_) => return RescanReport::refused("control_unavailable"),
     };
-    // The fence is taken last and held across both resets, so a rescan can never run beside a pass
-    // of this host and can never leave the guard behind: the binding drops on every return path.
-    let Some(_pass) = host.try_begin_exclusive_pass() else {
-        return RescanReport::refused(SCOPE_BUSY_CODE);
+    // The scope's registration is taken last and held across both resets, so a rescan can never run
+    // beside a pass of its own scope and can never leave the guard behind: the binding drops on
+    // every return path. Another workspace's pass never reaches this step.
+    let _pass = match host.try_begin_exclusive_pass(&scope_id) {
+        Ok(guard) => guard,
+        Err(ExclusivePassRefusal::Busy) => return RescanReport::refused(SCOPE_BUSY_CODE),
+        Err(ExclusivePassRefusal::Stopping) => return RescanReport::refused(HOST_STOPPING_CODE),
     };
     reset_learning_progress(
         paths,
@@ -1033,7 +1039,9 @@ mod tests {
             std::fs::read(only_file(&answers_root(&paths).join(ANSWERS_DIRECTORY)))
                 .expect("answers bytes");
 
-        let guard = host.pass_guard_for_tests().expect("the pass is free");
+        let guard = host
+            .pass_guard_for_tests(&scope_id)
+            .expect("the scope's registration is free");
         let report = rescan_rules(&paths, &host, WORKSPACE, &sidecar_root(&paths)).await;
 
         assert_eq!(report.code, "scope_busy");
@@ -1068,7 +1076,9 @@ mod tests {
         seed_answers(&answers_root(&paths), &scope_id).await;
 
         // Busy: the refused call took nothing, so the next call reaches the stores.
-        let guard = host.pass_guard_for_tests().expect("the pass is free");
+        let guard = host
+            .pass_guard_for_tests(&scope_id)
+            .expect("the scope's registration is free");
         assert_eq!(
             rescan_rules(&paths, &host, WORKSPACE, &sidecar_root(&paths))
                 .await

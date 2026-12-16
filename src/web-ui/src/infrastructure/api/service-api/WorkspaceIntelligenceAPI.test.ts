@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { isDeletableEntryState, workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntelligenceRefusalKind }
+import { isDeletableEntryState, WORKSPACE_INTELLIGENCE_PASS_TIMEOUT_MS, workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntelligenceRefusalKind }
   from './WorkspaceIntelligenceAPI';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -81,12 +81,17 @@ describe('workspace intelligence command boundary', () => {
   });
 
   // The rules group keeps the unprefixed command names it landed under, so a rename of the
-  // surface wrapper must never rename the wire boundary with it.
-  it('runs one scan and one rescan as workspace-scoped requests', async () => {
+  // surface wrapper must never rename the wire boundary with it. Both passes run a governance
+  // model inside the host for as long as that model needs and cannot be cancelled from here, so
+  // each one carries a deadline of its own instead of the client default that stopped waiting
+  // while the host was still working.
+  it('runs one scan and one rescan as workspace-scoped requests with their own deadline', async () => {
     await workspaceIntelligenceAPI.scanRules('workspace-a');
-    expect(invoke).toHaveBeenLastCalledWith('scan_rules', { request: { workspaceId: 'workspace-a' } });
+    expect(invoke).toHaveBeenLastCalledWith('scan_rules', { request: { workspaceId: 'workspace-a' } },
+      { timeout: WORKSPACE_INTELLIGENCE_PASS_TIMEOUT_MS });
     await workspaceIntelligenceAPI.rescanRules('workspace-a');
-    expect(invoke).toHaveBeenLastCalledWith('rescan_rules', { request: { workspaceId: 'workspace-a' } });
+    expect(invoke).toHaveBeenLastCalledWith('rescan_rules', { request: { workspaceId: 'workspace-a' } },
+      { timeout: WORKSPACE_INTELLIGENCE_PASS_TIMEOUT_MS });
   });
 
   // The governance model is one workspace-scoped choice: the listing asks which models the
@@ -136,12 +141,14 @@ describe('workspace intelligence command boundary', () => {
   });
 
   // The merge and its undo are one command each: the merge names the workspace, the rollback
-  // names the merge id the answer reported, and neither sends a policy of its own.
+  // names the merge id the answer reported, and neither sends a policy of its own. The merge is
+  // the third pass that runs the governance model inside the host, so it carries the same
+  // deadline of its own; the rollback is not a model pass and keeps the client default.
   it('merges one workspace candidates and rolls one merge back by its id', async () => {
     await workspaceIntelligenceAPI.mergeRuleCandidates('workspace-a');
     expect(invoke).toHaveBeenLastCalledWith('merge_rule_candidates', {
       request: { workspaceId: 'workspace-a' },
-    });
+    }, { timeout: WORKSPACE_INTELLIGENCE_PASS_TIMEOUT_MS });
     await workspaceIntelligenceAPI.rollbackRuleMerge('workspace-a', 'merge-1');
     expect(invoke).toHaveBeenLastCalledWith('rollback_rule_merge', {
       request: { workspaceId: 'workspace-a', mergeId: 'merge-1' },

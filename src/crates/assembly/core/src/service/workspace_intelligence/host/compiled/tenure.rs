@@ -8,10 +8,10 @@
 //! read-only admission steps the pass and the initial-enable flow both start from.
 //! The pass itself is `pass.rs`; the first-enable lifecycle is `initial_enable.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use openbitfun_services_core::workspace_intelligence_claim::GovernedClaim;
 use openbitfun_services_core::workspace_intelligence_host_anchor::{
@@ -313,7 +313,18 @@ pub(super) struct HostCore {
     pub(super) cognition_root: PathBuf,
     pub(super) lease_root: PathBuf,
     pub(super) book: Mutex<Book>,
-    pub(super) pass: Mutex<()>,
+    /// The background evaluation pass's own reentrancy guard.
+    ///
+    /// Two evaluation passes of one host never overlap, and no user-facing pass of one scope
+    /// excludes it: the two facts are separate because they exclude different things.
+    pub(super) evaluation: Mutex<()>,
+    /// Short-lived registrations of the user-facing passes, keyed by canonical workspace scope.
+    ///
+    /// The plain mutex is held for a lookup, a clone and one non-blocking try - never across an
+    /// await - and the guard that takes an entry removes it again when it was the last holder, so
+    /// the registry never keeps a scope that is not running.
+    #[cfg(feature = "agent-runtime")]
+    pub(super) scope_passes: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(super) stop: watch::Sender<bool>,
     pub(super) in_flight: AtomicUsize,
     pub(super) idle: tokio::sync::Notify,
@@ -352,6 +363,45 @@ pub(super) struct HostCore {
     /// "anchors read", not "scopes resolved".
     #[cfg(all(test, feature = "test-support", feature = "agent-runtime"))]
     pub(super) anchor_reads: AtomicUsize,
+}
+
+/// Why one scope's exclusive pass could not be taken.
+#[cfg(feature = "agent-runtime")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExclusivePassRefusal {
+    /// The same scope already runs one.
+    Busy,
+    /// This host is draining or stopped, so it starts no new pass.
+    Stopping,
+}
+
+/// The registration one scope's exclusive pass holds.
+///
+/// Dropping it releases the scope's registration first and only then decides whether the registry
+/// entry is still needed, so a caller that reaches the registry next can take the same entry and
+/// no entry outlives the pass that created it.
+#[cfg(feature = "agent-runtime")]
+pub(crate) struct ScopePassGuard<'a> {
+    registry: &'a StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    key: String,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+#[cfg(feature = "agent-runtime")]
+impl Drop for ScopePassGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if registry
+            .get(&self.key)
+            .is_some_and(|entry| Arc::strong_count(entry) == 1)
+        {
+            registry.remove(&self.key);
+        }
+    }
 }
 
 impl HostCore {
@@ -407,7 +457,9 @@ impl HostCore {
             stop,
             in_flight: AtomicUsize::new(0),
             idle: tokio::sync::Notify::new(),
-            pass: Mutex::new(()),
+            evaluation: Mutex::new(()),
+            #[cfg(feature = "agent-runtime")]
+            scope_passes: StdMutex::new(HashMap::new()),
             book: Mutex::new(Book::new()),
             timing,
             tenancy: tenancy_slot,
@@ -438,15 +490,44 @@ impl HostCore {
         *self.stop.borrow()
     }
 
-    /// Takes the exclusive pass, or reports that one is already running.
+    /// Takes one scope's exclusive pass, or reports why it cannot.
     ///
-    /// This is the host's one mutual-exclusion fact, so a caller that must not run beside a pass
-    /// asks here instead of adding a second lock of its own. It never waits: a caller that cannot
-    /// take the pass has to answer without it. Dropping the returned guard releases the pass, which
+    /// The registration is keyed by the canonical workspace scope, so a pass of one workspace
+    /// never excludes another workspace's scan, reset, model selection, human rule or the
+    /// evaluation that settles its switch. Inside one scope the mutual exclusion is unchanged: a
+    /// second pass, a reset and the settings writes of that scope all answer [`ExclusivePassRefusal::Busy`]
+    /// instead of running beside a pass that may reach a model.
+    ///
+    /// It never waits: a caller that cannot take the registration has to answer without it, and a
+    /// host that is draining or stopped starts no new pass at all. Dropping the returned guard
+    /// releases the registration and removes the registry entry when it was the last holder, which
     /// is what makes every exit path of the caller release it too.
     #[cfg(feature = "agent-runtime")]
-    pub(super) fn try_begin_exclusive_pass(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        self.pass.try_lock().ok()
+    pub(super) fn try_begin_exclusive_pass(
+        &self,
+        scope_key: &str,
+    ) -> Result<ScopePassGuard<'_>, ExclusivePassRefusal> {
+        if self.shutdown_requested() {
+            return Err(ExclusivePassRefusal::Stopping);
+        }
+        // The registry lock spans a lookup, one clone and one non-blocking try, and never an
+        // await. An entry this call creates is always taken by this call, so a refused attempt
+        // leaves nothing behind.
+        let mut registry = self
+            .scope_passes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = registry
+            .entry(scope_key.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())));
+        match Arc::clone(entry).try_lock_owned() {
+            Ok(guard) => Ok(ScopePassGuard {
+                registry: &self.scope_passes,
+                key: scope_key.to_owned(),
+                guard: Some(guard),
+            }),
+            Err(_) => Err(ExclusivePassRefusal::Busy),
+        }
     }
 
     /// Sets a terminal state without evaluating anything.

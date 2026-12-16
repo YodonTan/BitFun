@@ -151,6 +151,19 @@ impl WorkspaceIntelligenceHost {
     pub(crate) async fn evaluate_for_tests(&self) {
         self.core.evaluate().await;
     }
+
+    /// Registrations this host currently holds for the scope-keyed exclusive passes.
+    ///
+    /// A fixture uses it to prove that a finished or refused pass leaves no entry behind, so the
+    /// registry cannot grow with the number of scopes a host ever touched.
+    #[cfg(feature = "agent-runtime")]
+    pub(crate) fn scope_pass_registrations_for_tests(&self) -> usize {
+        self.core
+            .scope_passes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
 }
 
 /// Test-only bridge for the crate-root confirmation test.

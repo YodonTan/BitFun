@@ -30,8 +30,15 @@ import { api } from './ApiClient';
  * order to obtain the owner's explicit refusal. No surface may treat any of those answers as
  * local state.
  *
- * Each method performs one `api.invoke`. No method retries, caches, deduplicates
- * or decides policy: the caller owns the surface fence and the retry entry.
+ * Each method performs one `api.invoke`. No method retries, caches or decides policy: the caller
+ * owns the surface fence and the retry entry. The three commands that take a scope's registration in
+ * the host are the one exception to "nothing is deduplicated": a scan and a merge run the governance
+ * model inside the host, a rescan runs no model at all - it only resets the progress the stores
+ * remember - and the frontend cannot cancel any of them, so each is remembered per workspace while
+ * it runs ({@link invokeGovernancePass}) and gets a deadline of its own
+ * ({@link WORKSPACE_INTELLIGENCE_PASS_TIMEOUT_MS}). A second caller - a remounted surface, or a user
+ * who browsed A -> B -> A - therefore waits for the running call instead of sending a second one the
+ * host could only answer `scope_busy`.
  */
 export type WorkspaceIntelligenceTier = 'off' | 'baseline' | 'intelligent' | (string & {});
 export type WorkspaceIntelligenceAvailability =
@@ -874,6 +881,61 @@ export function workspaceIntelligenceRefusalKind(
   return PEER_REFUSAL_TEXTS.some(pattern => pattern.test(text)) ? 'unsupported_remote' : 'host';
 }
 
+/**
+ * The deadline one registration-taking command gets from this build.
+ *
+ * The host bounds the model passes itself - one generation and one classification are each bounded,
+ * and a scan walks two of them plus its own IO - so this deadline only has to outlive the host's
+ * own worst case. A rescan runs no model and needs far less; it shares this one deadline so the
+ * three commands that take a scope's registration are treated alike. The deadline is deliberately
+ * independent of the shared request deadline: no other command is widened by it, and no pass is
+ * retried when it elapses.
+ *
+ * It is not a cancellation. `ApiClient` stops waiting when a deadline elapses and the transport
+ * keeps running, so a caller that meets this deadline must say that it stopped waiting and that
+ * nothing was cancelled.
+ */
+export const WORKSPACE_INTELLIGENCE_PASS_TIMEOUT_MS = 360_000;
+
+/**
+ * The three commands that take a scope's exclusive registration in the host.
+ *
+ * A scan and a merge run the governance model; a rescan only resets the progress the stores
+ * remember and calls no model.
+ */
+type GovernancePassCommand = 'scan_rules' | 'rescan_rules' | 'merge_rule_candidates';
+
+/**
+ * The registration-taking calls this build is waiting for, one per workspace and command.
+ *
+ * The key is the command and the workspace id together, so two workspaces never wait for each
+ * other and a different command of one workspace is its own item. An entry lives exactly as long
+ * as its call: a settled pass is forgotten, so a later pass of the same workspace is a new request.
+ */
+const governancePassesInFlight = new Map<string, Promise<unknown>>();
+
+/**
+ * Sends one long pass, or hands back the one already running for this workspace and command.
+ *
+ * The host answers a second pass of a workspace whose pass is still running with `scope_busy`, and
+ * this build cannot cancel the running one, so a second request would only produce an answer about
+ * a pass the caller never started. The running call is therefore the answer for every caller that
+ * asks for the same item while it runs, which is what keeps a remount or an A -> B -> A from
+ * submitting the same pass twice.
+ */
+function invokeGovernancePass<T>(command: GovernancePassCommand, workspaceId: string): Promise<T> {
+  const key = `${command}\u0000${workspaceId}`;
+  const running = governancePassesInFlight.get(key) as Promise<T> | undefined;
+  if (running) return running;
+  const call = api.invoke<T>(command, { request: { workspaceId } },
+    { timeout: WORKSPACE_INTELLIGENCE_PASS_TIMEOUT_MS });
+  const tracked = call.finally(() => {
+    if (governancePassesInFlight.get(key) === tracked) governancePassesInFlight.delete(key);
+  });
+  governancePassesInFlight.set(key, tracked);
+  return tracked;
+}
+
 export class WorkspaceIntelligenceAPI {
   getStatus(): Promise<WorkspaceIntelligenceAppStatus> {
     return api.invoke<WorkspaceIntelligenceAppStatus>('workspace_intelligence_get_status', {});
@@ -954,7 +1016,7 @@ export class WorkspaceIntelligenceAPI {
    * pending proposals: it approves, publishes and applies nothing by itself.
    */
   scanRules(workspaceId: string): Promise<WorkspaceIntelligenceScanReport> {
-    return api.invoke<WorkspaceIntelligenceScanReport>('scan_rules', { request: { workspaceId } });
+    return invokeGovernancePass<WorkspaceIntelligenceScanReport>('scan_rules', workspaceId);
   }
 
   /**
@@ -963,9 +1025,12 @@ export class WorkspaceIntelligenceAPI {
    *
    * Approved rules and pending candidates are kept: only the progress the stores remember
    * is dropped, which is why this is the "start over" entry rather than "clear".
+   *
+   * It runs no model and starts no scan: it is a reset, not a pass that calls the AI, so nothing is
+   * learned by calling it - the next scan is what reads the input again.
    */
   rescanRules(workspaceId: string): Promise<WorkspaceIntelligenceRescanReport> {
-    return api.invoke<WorkspaceIntelligenceRescanReport>('rescan_rules', { request: { workspaceId } });
+    return invokeGovernancePass<WorkspaceIntelligenceRescanReport>('rescan_rules', workspaceId);
   }
 
   /**
@@ -1009,9 +1074,7 @@ export class WorkspaceIntelligenceAPI {
    * a caller names the applied texts from the listing it already holds.
    */
   mergeRuleCandidates(workspaceId: string): Promise<WorkspaceIntelligenceOfflineMerge> {
-    return api.invoke<WorkspaceIntelligenceOfflineMerge>('merge_rule_candidates', {
-      request: { workspaceId },
-    });
+    return invokeGovernancePass<WorkspaceIntelligenceOfflineMerge>('merge_rule_candidates', workspaceId);
   }
 
   /**

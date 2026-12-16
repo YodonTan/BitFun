@@ -442,8 +442,9 @@ pub(crate) mod trusted_answers;
 #[cfg(feature = "workspace-intelligence-host")]
 pub(crate) mod rescan;
 // One explicit rules-generation pass: the generator port, one generation, and the two cursors.
-// Gated on `agent-runtime` because it resolves the model seam, opens the answer store and takes the
-// host's exclusive pass. The product reaches it through `scan_rules_once_with_deadline`, which the
+// Gated on `agent-runtime` because it resolves the model seam, opens the answer store and takes its
+// scope's exclusive registration. The product reaches it through `scan_rules_once_with_deadline`,
+// which the
 // facade's `scan_rules` calls and the desktop command `scan_rules` triggers; the rescan path resets
 // the progress first. It is deliberately on no periodic, idle or on-open trigger - a pass runs only
 // when a human asks for one - so an unwired scheduler is this term's design, not a missing wire.

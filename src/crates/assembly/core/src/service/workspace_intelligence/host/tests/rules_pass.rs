@@ -660,8 +660,9 @@ fn unique_for(request: &DedupRequest) -> DedupVerdicts {
 
 /// A classifier that never answers, so a case can prove the pass does not wait for one.
 ///
-/// The pass runs under the host-wide exclusive fence, so a classifier that never returns would pin
-/// every scope's `scan_rules` and `rescan_rules` at `scope_busy` for as long as the process lives.
+/// The pass runs under its own scope's exclusive registration, so a classifier that never returns
+/// would pin that scope's `scan_rules`, `rescan_rules` and settings writes at `scope_busy` for as
+/// long as the process lives.
 struct HungDedup;
 
 #[async_trait::async_trait]
@@ -1039,7 +1040,10 @@ async fn a_busy_scope_does_no_io() {
     let generator = FakeGenerator::returning(reply_citing(&[&identity(0).message_id], "one rule"));
     let before = host.session_bytes();
 
-    let guard = host.host.pass_guard_for_tests().expect("the pass is free");
+    let guard = host
+        .host
+        .pass_guard_for_tests(&host.scope)
+        .expect("the scope's registration is free");
     let report = run(&host, &generator).await;
 
     assert_eq!(report.code, SCOPE_BUSY_CODE);
@@ -2248,10 +2252,10 @@ fn the_two_bounds_cannot_drift() {
 
 #[tokio::test]
 async fn a_hung_classifier_does_not_hold_the_pass() {
-    // Blocks a classifier pinning the pass - and with it the host-wide fence, and with that every
-    // other scope's scan and rescan - for as long as the process lives. The deadline is a parameter
-    // of the pass, so this case states a short one; the outer timeout is what turns a regression
-    // into a failing case instead of a hung suite.
+    // Blocks a classifier pinning the pass - and with it this scope's registration, and with that
+    // this scope's own scan, reset and settings writes - for as long as the process lives. The
+    // deadline is a parameter of the pass, so this case states a short one; the outer timeout is
+    // what turns a regression into a failing case instead of a hung suite.
     let host = boot(true, Some(REFERENCE), WorkspaceModelResolution::Resolved).await;
     write_session(&host.sessions_root, SESSION, WORKSPACE, &turns(2)).await;
     let generator = FakeGenerator::returning(reply_citing(

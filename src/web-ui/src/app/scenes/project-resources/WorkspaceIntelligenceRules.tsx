@@ -64,6 +64,14 @@ import { workspaceIntelligenceAPI, workspaceIntelligenceFailure, workspaceIntell
  * out of `effective` and into that last group, which is why the decision line, not a row, is what
  * reports the moment it happened.
  *
+ * In-flight work is partitioned by workspace. A pass runs inside the host and this build cannot
+ * cancel one, so each workspace holds at most one action of its own: browsing another project is
+ * never blocked by this one's pass, coming back to a workspace whose pass is still running sends
+ * nothing a second time, and a late answer or `finally` of an older action never paints into or
+ * releases another workspace's. A transport deadline that elapses is reported as what it is - the
+ * frontend stopped waiting and cancelled nothing - and the host's `scope_busy` answer reads as its
+ * own sentence on every path that can meet it.
+ *
  * The offline merge is the one action here that applies more than the row it names, so it is
  * user-triggered only and reports what it did: it applies the proposals the semantic check found
  * clearly new, leaves every other proposal a proposal with the reason that kept it out, and never
@@ -142,6 +150,22 @@ interface Deciding {
 }
 
 /**
+ * One workspace's in-flight action.
+ *
+ * `token` identifies the action that started the entry, so a late answer of an older action can
+ * neither paint nor release a newer one, and `active` is false while the action still waits for its
+ * confirmation: the workspace is busy and sends nothing else, but no row claims an answer is on its
+ * way yet.
+ */
+interface Flight {
+  kind: 'scan' | 'rescan' | 'merge' | 'rollback' | 'decide' | 'add';
+  token: number;
+  active: boolean;
+  candidateId?: string;
+  decision?: WorkspaceIntelligenceCandidateDecisionKind;
+}
+
+/**
  * The two refusal codes that are product states, and the sentence each one answers.
  *
  * `remote_workspace_unsupported` is this build's own answer for a workspace the host does not
@@ -156,7 +180,26 @@ interface Deciding {
 const PLAIN_REFUSAL_KEYS: Record<string, string> = {
   remote_workspace_unsupported: 'intelligence.rules.refusal.remote_workspace_unsupported',
   scope_not_intelligent: 'intelligence.rules.refusal.scope_not_intelligent',
+  // Only a pass of this very workspace holds this scope's registration in the host, so `scope_busy`
+  // means this project's own pass is running and the host answered without touching anything. That
+  // is a state of this project, not a fault of the call.
+  scope_busy: 'intelligence.rules.refusal.scope_busy',
 };
+
+/** The transport's own code for a request deadline that elapsed while the host kept running. */
+const TRANSPORT_TIMEOUT_CODE = 'REQUEST_TIMEOUT';
+
+/**
+ * The host's own answer to a command that reaches it while it drains, and the sentence this surface
+ * already shows for it.
+ *
+ * A scan, a rescan, a model write and a rule a human writes all take this scope's registration in
+ * the host, so a draining host answers each of them with this code. The sentence is the one the
+ * section already shows for a stopping host: nothing was written, and the useful answer is to try
+ * again after the app restarts.
+ */
+const HOST_STOPPING_CODE = 'stopping';
+const HOST_STOPPING_KEY = 'intelligence.disable.notice.hostStopping';
 
 /**
  * The answer items the host excluded whole for their own length, or `null` when it reported none.
@@ -211,6 +254,8 @@ const CODE_KEYS: Record<string, string> = {
   model_unresolvable: 'intelligence.rules.code.model_unresolvable',
   scope_busy: 'intelligence.rules.code.scope_busy',
   scope_not_intelligent: 'intelligence.rules.code.scope_not_intelligent',
+  // A draining host refused the pass before it read anything.
+  [HOST_STOPPING_CODE]: HOST_STOPPING_KEY,
   invalid_reply: 'intelligence.rules.code.invalid_reply',
   store_refused: 'intelligence.rules.code.store_refused',
   reset: 'intelligence.rules.code.reset',
@@ -246,6 +291,8 @@ const DECISION_CODE_KEYS: Record<string, string> = {
  */
 const MERGE_CODE_KEYS: Record<string, string> = {
   merged: 'intelligence.rules.merge.code.merged',
+  // This project's own pass is running, so the host answered without applying anything.
+  scope_busy: 'intelligence.rules.merge.code.scope_busy',
   nothing_applied: 'intelligence.rules.merge.code.nothing_applied',
   already_merged: 'intelligence.rules.merge.code.already_merged',
   no_pending_candidates: 'intelligence.rules.merge.code.no_pending_candidates',
@@ -323,6 +370,10 @@ const HUMAN_ANSWER_KEYS: Record<string, string> = {
   // is already in force is refused instead of becoming a second effective copy of that rule.
   duplicate_rule_text: 'intelligence.rules.human.duplicate',
   scope_off: 'intelligence.rules.human.off',
+  // This project's own pass is running, so the write was refused before anything was stored.
+  scope_busy: 'intelligence.rules.human.busy',
+  // A draining host refused the write before anything was stored.
+  [HOST_STOPPING_CODE]: HOST_STOPPING_KEY,
 };
 
 /** The one answer that says the write landed, which is the only one carrying a rule. */
@@ -369,28 +420,68 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
   const { t, formatNumber } = useI18n('scenes/project-resources');
   const [snapshot, setSnapshot] = useState<Snapshot>({ status: 'loading' });
   const [outcome, setOutcome] = useState<Outcome | null>(null);
-  const [scanning, setScanning] = useState(false);
-  const [rescanner, setRescanner] = useState(false);
-  const [merging, setMerging] = useState(false);
-  const [rollingBack, setRollingBack] = useState(false);
-  const [deciding, setDeciding] = useState<Deciding | null>(null);
   const [rolledBackIds, setRolledBackIds] = useState<string[]>([]);
-  // The human-rule composer: the text being typed, whether its write is in flight, the last
-  // answer it gave, and the rules this block's own writes produced. Those rows are the host's
-  // answer, not a local guess, so they are shown until the listing it re-reads carries them.
+  // One in-flight action per workspace. Browsing another project is never blocked by this one's
+  // pass, and this one's own item is never submitted twice - not when the user browses A -> B -> A,
+  // and not when this block is mounted again while the host is still running it. Every entry
+  // carries the token that started it, so a late answer of an older action can neither paint nor
+  // release a newer one, and no `finally` of one workspace ever touches another workspace's entry.
+  const [flights, setFlights] = useState<Record<string, Flight>>({});
+  const flightsRef = useRef<Record<string, Flight>>({});
+  const nextToken = useRef(0);
+  // The human-rule composer: the text being typed, the last answer its write gave, and the rules
+  // this block's own writes produced. Those rows are the host's answer, not a local guess, so they
+  // are shown until the listing it re-reads carries them.
   const [draft, setDraft] = useState('');
-  const [adding, setAdding] = useState(false);
   const [humanAnswer, setHumanAnswer] = useState<string | null>(null);
   const [humanRules, setHumanRules] = useState<WorkspaceIntelligenceRuleCandidate[]>([]);
   const [revision, setRevision] = useState(0);
   const generation = useRef(0);
-  const inFlight = useRef(false);
   const mounted = useRef(true);
   const latest = useRef({ isActive, scope, workspaceId });
   latest.current = { isActive, scope, workspaceId };
   const local = isLocalSurface(scope.surfaceId);
+  // What this workspace is waiting for, and whether the answer is the one it is waiting for: an
+  // action still sitting in its confirmation is in flight without showing a spinner.
+  const flight = flights[workspaceId];
+  const busy = flight !== undefined;
+  const scanning = flight?.kind === 'scan' && flight.active;
+  const rescanner = flight?.kind === 'rescan' && flight.active;
+  const merging = flight?.kind === 'merge' && flight.active;
+  const rollingBack = flight?.kind === 'rollback' && flight.active;
+  const adding = flight?.kind === 'add' && flight.active;
+  const deciding: Deciding | null = flight?.kind === 'decide' && flight.active && flight.candidateId
+    ? { candidateId: flight.candidateId, decision: flight.decision as WorkspaceIntelligenceCandidateDecisionKind }
+    : null;
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+
+  /** Starts one action for this workspace, or returns null while its own item is still running. */
+  const begin = (kind: Flight['kind'], started: Partial<Flight> = {}): Flight | null => {
+    if (flightsRef.current[workspaceId]) return null;
+    const token = nextToken.current + 1;
+    nextToken.current = token;
+    const own: Flight = { kind, token, active: true, ...started };
+    const next = { ...flightsRef.current, [workspaceId]: own };
+    flightsRef.current = next;
+    setFlights(next);
+    return own;
+  };
+  /** Marks the started action as the one whose answer is awaited, once its confirmation was given. */
+  const mark = (own: Flight, change: Partial<Flight>) => {
+    if (!mounted.current || flightsRef.current[workspaceId]?.token !== own.token) return;
+    const next = { ...flightsRef.current, [workspaceId]: { ...own, ...change } };
+    flightsRef.current = next;
+    setFlights(next);
+  };
+  /** Releases exactly the action that started it; a newer item and every other workspace stay. */
+  const end = (own: Flight) => {
+    if (flightsRef.current[workspaceId]?.token !== own.token) return;
+    const next = { ...flightsRef.current };
+    delete next[workspaceId];
+    flightsRef.current = next;
+    if (mounted.current) setFlights(next);
+  };
 
   // A report describes one workspace's pass, so browsing another project starts this block
   // without the previous project's answer or its undo history. A rule one workspace's user wrote
@@ -454,9 +545,9 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
   };
 
   const scan = async () => {
-    if (inFlight.current || !stillCurrent() || !local) return;
-    inFlight.current = true;
-    setScanning(true);
+    if (!stillCurrent() || !local) return;
+    const own = begin('scan');
+    if (!own) return;
     setOutcome(null);
     try {
       const report = await workspaceIntelligenceAPI.scanRules(workspaceId);
@@ -469,15 +560,18 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
       if (!stillCurrent()) return;
       setOutcome(classify(error));
     } finally {
-      inFlight.current = false;
-      if (mounted.current) setScanning(false);
+      end(own);
     }
   };
 
+  // A rescan is a reset, not a pass that calls the model: it discards the learning progress the two
+  // stores remember, starts no scan, resolves no model and learns nothing itself - the next scan is
+  // what reads the input again. It is still one write this build cannot cancel, so it holds this
+  // workspace's item exactly as a scan does.
   const rescan = async () => {
-    if (inFlight.current || !stillCurrent() || !local) return;
-    inFlight.current = true;
-    setRescanner(true);
+    if (!stillCurrent() || !local) return;
+    const own = begin('rescan');
+    if (!own) return;
     setOutcome(null);
     try {
       const report = await workspaceIntelligenceAPI.rescanRules(workspaceId);
@@ -489,14 +583,19 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
       if (!stillCurrent()) return;
       setOutcome(classify(error));
     } finally {
-      inFlight.current = false;
-      if (mounted.current) setRescanner(false);
+      end(own);
     }
   };
 
   const decide = async (candidate: WorkspaceIntelligenceRuleCandidate,    decision: WorkspaceIntelligenceCandidateDecisionKind, trigger?: HTMLElement) => {
-    if (inFlight.current || !stillCurrent() || !local) return;
-    inFlight.current = true;
+    if (!stillCurrent() || !local) return;
+    // A revoke confirms first, so its item starts as an in-flight action whose answer is not
+    // awaited yet: this workspace sends nothing else, and the row's spinner appears only once the
+    // confirmation was accepted. An approval and a rejection have nothing to confirm.
+    const own = begin('decide', decision === 'revoke'
+      ? { active: false }
+      : { candidateId: candidate.candidateId, decision });
+    if (!own) return;
     try {
       if (decision === 'revoke') {
         // A revoke takes a rule that is in force out of force, so it confirms first through the
@@ -512,8 +611,8 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
         });
         // Dismissing the confirmation sends nothing, so no decision line appears either.
         if (!confirmed || !stillCurrent()) return;
+        mark(own, { active: true, candidateId: candidate.candidateId, decision });
       }
-      setDeciding({ candidateId: candidate.candidateId, decision });
       setOutcome(null);
       const settled = await workspaceIntelligenceAPI.decideRuleCandidate(
         workspaceId, candidate.candidateId, decision);
@@ -529,8 +628,7 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
       if (!stillCurrent()) return;
       setOutcome(classify(error));
     } finally {
-      inFlight.current = false;
-      if (mounted.current) setDeciding(null);
+      end(own);
     }
   };
 
@@ -540,9 +638,9 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
   // handler refusing it.
   const addRule = async () => {
     const text = draft.trim();
-    if (inFlight.current || !stillCurrent() || !local || remote || !text) return;
-    inFlight.current = true;
-    setAdding(true);
+    if (!stillCurrent() || !local || remote || !text) return;
+    const own = begin('add');
+    if (!own) return;
     setHumanAnswer(null);
     setOutcome(null);
     try {
@@ -561,15 +659,14 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
       if (!stillCurrent()) return;
       setOutcome(classify(error));
     } finally {
-      inFlight.current = false;
-      if (mounted.current) setAdding(false);
+      end(own);
     }
   };
 
   const mergePending = async () => {
-    if (inFlight.current || !stillCurrent() || !local) return;
-    inFlight.current = true;
-    setMerging(true);
+    if (!stillCurrent() || !local) return;
+    const own = begin('merge');
+    if (!own) return;
     setOutcome(null);
     try {
       const merge = await workspaceIntelligenceAPI.mergeRuleCandidates(workspaceId);
@@ -586,16 +683,17 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
       if (!stillCurrent()) return;
       setOutcome(classify(error));
     } finally {
-      inFlight.current = false;
-      if (mounted.current) setMerging(false);
+      end(own);
     }
   };
 
   const rollbackMerge = async (mergeId: string, trigger?: HTMLElement) => {
     // The guard is the id itself: an answer that handed out no id names no merge, so there is
     // nothing to undo and no call to make.
-    if (inFlight.current || !stillCurrent() || !local || !mergeId) return;
-    inFlight.current = true;
+    if (!stillCurrent() || !local || !mergeId) return;
+    // The confirmation comes first, so the item is in flight before its answer is awaited.
+    const own = begin('rollback', { active: false });
+    if (!own) return;
     try {
       // A rollback takes rules that are in force out of force, so it confirms first and names the
       // merge and how many rules still in force for it this call withdraws.
@@ -612,7 +710,7 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
       });
       // Dismissing the confirmation sends nothing, so no rollback line appears either.
       if (!confirmed || !stillCurrent()) return;
-      setRollingBack(true);
+      mark(own, { active: true });
       // The merge result this rollback is about stays on screen while the call runs: it owns the
       // control that reports the call, and clearing it would take that control away mid-flight.
       const merge = await workspaceIntelligenceAPI.rollbackRuleMerge(workspaceId, mergeId);
@@ -624,8 +722,7 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
       if (!stillCurrent()) return;
       setOutcome(classify(error));
     } finally {
-      inFlight.current = false;
-      if (mounted.current) setRollingBack(false);
+      end(own);
     }
   };
 
@@ -735,7 +832,6 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
     && scanReport.answersSent === 0;
   const quietIdleSessions = idleSessions > 0 && emptyPass && inconsistentSessions === 0
     && rejectedRows === 0 && pendingSessions === 0 && scanReport?.code !== 'no_learnable_input';
-  const busy = scanning || rescanner || merging || rollingBack || deciding !== null || adding;
   const failure = snapshot.status === 'failed' ? snapshot : undefined;
   const refused = snapshot.status === 'refused' ? snapshot : undefined;
   return <div className="project-intelligence__entries" data-intelligence-part="rules"
@@ -951,6 +1047,12 @@ export function WorkspaceIntelligenceRules({ workspaceId, scope, isActive, tier,
           {/* An intelligent workspace whose governance model stopped resolving is degraded, not
               unlearned: the reference is kept, and the sentence says which of the two applies. */}
           {t('intelligence.rules.failure.modelUnresolvable')}
+        </p>}
+        {outcome.code === TRANSPORT_TIMEOUT_CODE && <p className="project-intelligence__status" role="status"
+          data-intelligence-part="transportTimeout">
+          {/* A deadline elapsing is not a cancellation: the transport keeps running, so this line
+              says what really happened instead of claiming the pass was stopped. */}
+          {t('intelligence.rules.failure.transportTimeout')}
         </p>}
         {outcome.message && <details className="project-intelligence__details" data-intelligence-part="refusalDetails">
           <summary>{t('intelligence.technicalDetails')}</summary>

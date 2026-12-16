@@ -20,6 +20,11 @@ mod initial_enable_anchor_preparation;
 mod initial_enable_confirmation;
 mod initial_enable_preparation;
 mod latch;
+// The scope-keyed exclusive pass: what one workspace's pass may block and what it may not. It
+// parks a real pass inside its model call and drives the real app facade, so it needs both the
+// model seam the pass is gated on and the runtime the settings entries are gated on.
+#[cfg(all(feature = "ai-adapter-runtime", feature = "agent-runtime"))]
+mod scope_pass_isolation;
 mod profile_and_process;
 mod publish_windows;
 // The rules stage is gated on the model seam it calls, exactly as the stage itself is: a

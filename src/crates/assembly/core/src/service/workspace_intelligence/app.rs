@@ -68,7 +68,7 @@ use super::host::{
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 use super::host::WorkspaceIntelligenceHostUnsupportedScope;
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
-use super::host::EntryRefusal;
+use super::host::{EntryRefusal, ExclusivePassRefusal, HOST_STOPPING_CODE};
 #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
 use super::legacy_preview::{
     AttributedCandidate, LegacyPreview, LegacySourceFingerprint, PreviewDiagnostic,
@@ -1616,8 +1616,8 @@ impl WorkspaceIntelligenceApp {
     /// an already bound scope stores the new id directly: no confirmation, no comparison and no
     /// merge, because the value is one fact the human states.
     ///
-    /// The write runs under this host's exclusive pass and against the control generation read
-    /// in the same call, so a record another writer moved is reported as
+    /// The write runs under this workspace's own exclusive registration and against the control
+    /// generation read in the same call, so a record another writer moved is reported as
     /// `control_generation_conflict` instead of being overwritten. Nothing here repairs,
     /// re-derives or substitutes a reference: a bound id that stopped resolving stays exactly as
     /// stored, degraded, until a human changes it.
@@ -1683,8 +1683,9 @@ impl WorkspaceIntelligenceApp {
     /// stored, and the derived tier returns to `baseline`. A scope that binds no reference
     /// answers `nothing_selected` and is not rewritten for it.
     ///
-    /// Like the bind, the write runs under this host's exclusive pass and against the control
-    /// generation read in the same call. A reference that no longer resolves is cleared exactly
+    /// Like the bind, the write runs under this workspace's own exclusive registration and against
+    /// the control generation read in the same call. A reference that no longer resolves is cleared
+    /// exactly
     /// like any other: this entry never judges, repairs or replaces what it was asked to remove.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     pub async fn clear_workspace_model(
@@ -1727,15 +1728,16 @@ impl WorkspaceIntelligenceApp {
 
     /// The one write path both model-selection entries share.
     ///
-    /// The order is the contract: the host's exclusive pass first, so a selection never lands in
-    /// the middle of a pass of this host; then the admission, so a workspace this host does not
-    /// govern is refused before any read; then the control authority, read and written under the
-    /// generation expectation the same read produced.
+    /// The order is the contract: the admission first, so a workspace this host does not govern
+    /// is refused before any read; then this scope's own exclusive registration, so a selection
+    /// never lands in the middle of a pass of its own workspace; then the control authority, read
+    /// and written under the generation expectation the same read produced.
     ///
-    /// The pass is this host's one mutual exclusion fact and it is not reentrant, so a caller
-    /// that already holds it calls [`Self::mutate_workspace_model_under_pass`] instead of this
-    /// entry. Nothing here invents a second lock, and nothing here waits: a host that is
-    /// scanning answers `scope_busy` rather than queueing behind a pass that may reach a model.
+    /// The registration is keyed by this workspace's canonical scope, so another workspace's
+    /// generation never holds this write back: only a pass of this very scope answers `scope_busy`,
+    /// and a draining or stopped host answers `stopping`. Nothing here invents a second lock, and
+    /// nothing here waits: a workspace whose own pass is running answers `scope_busy` rather than
+    /// queueing behind a pass that may reach a model.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     async fn mutate_workspace_model(
         &self,
@@ -1743,16 +1745,23 @@ impl WorkspaceIntelligenceApp {
         mutation: super::control::ControlMutation,
         bound: Option<(String, Option<String>)>,
     ) -> Result<WorkspaceModelSelectionReport, AppRefusal> {
-        let Some(_pass) = self.host.try_begin_exclusive_pass() else {
-            return Ok(WorkspaceModelSelectionReport::refused(
-                super::rescan::SCOPE_BUSY_CODE,
-            ));
+        let governed = self.governed_scope(workspace_id).await?;
+        let _pass = match self.host.try_begin_exclusive_pass(&governed.1.as_str()) {
+            Ok(guard) => guard,
+            Err(ExclusivePassRefusal::Busy) => {
+                return Ok(WorkspaceModelSelectionReport::refused(
+                    super::rescan::SCOPE_BUSY_CODE,
+                ))
+            }
+            Err(ExclusivePassRefusal::Stopping) => {
+                return Ok(WorkspaceModelSelectionReport::refused(HOST_STOPPING_CODE))
+            }
         };
-        self.mutate_workspace_model_under_pass(workspace_id, mutation, bound)
+        self.mutate_workspace_model_under_pass(governed, mutation, bound)
             .await
     }
 
-    /// The same write for a caller that already holds this host's exclusive pass.
+    /// The same write for a caller that already holds this scope's exclusive registration.
     ///
     /// A record this build cannot decode is reported with its own stable fault and is never
     /// overwritten, and a record that is not there at all is reported as `control_unavailable`
@@ -1760,7 +1769,10 @@ impl WorkspaceIntelligenceApp {
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     async fn mutate_workspace_model_under_pass(
         &self,
-        workspace_id: &str,
+        governed: (
+            super::control::WorkspaceIntelligenceControl,
+            super::scope::WorkspaceControlScope,
+        ),
         mutation: super::control::ControlMutation,
         bound: Option<(String, Option<String>)>,
     ) -> Result<WorkspaceModelSelectionReport, AppRefusal> {
@@ -1770,7 +1782,7 @@ impl WorkspaceIntelligenceApp {
         use super::mode::{CapabilityDelivery, WorkspaceModelResolution};
 
         let clearing = bound.is_none();
-        let (control, scope) = self.governed_scope(workspace_id).await?;
+        let (control, scope) = governed;
         // This path reads the switch and the generation only: it resolves no reference, so it
         // must not read configuration for a resolution it cannot use.
         let observed = control
@@ -1842,9 +1854,10 @@ impl WorkspaceIntelligenceApp {
     /// not in the persisted catalogue.
     ///
     /// What follows is the core entry, unchanged: the tier must be `Intelligent` (an off or
-    /// baseline workspace answers `scope_not_intelligent`), the host's exclusive pass is taken
-    /// or the call answers `scope_busy` without waiting, and both stores are reset under that
-    /// pass - the rules sidecar first, the answer store second - so a partial result is reported
+    /// baseline workspace answers `scope_not_intelligent`), this scope's exclusive registration is
+    /// taken or the call answers `scope_busy` without waiting, and both stores are reset under that
+    /// registration - the rules sidecar first, the answer store second - so a partial result is
+    /// reported
     /// as `partial_reset(<store code>)` rather than as a rollback.
     ///
     /// A reset rewinds the read cursor only: every stored answer keeps its id, its sequence and its
@@ -1881,8 +1894,9 @@ impl WorkspaceIntelligenceApp {
     /// the pass re-checks the same record, so its own callers get the same refusal.
     ///
     /// What follows is the pass itself, unchanged: the tier must be `Intelligent` (an off or baseline
-    /// workspace answers `scope_not_intelligent` without IO), the host's exclusive pass is taken or
-    /// the call answers `scope_busy` without waiting, the input is frozen before a byte is generated,
+    /// workspace answers `scope_not_intelligent` without IO), this scope's exclusive registration is
+    /// taken or the call answers `scope_busy` without waiting, the input is frozen before a byte is
+    /// generated,
     /// one generation runs, and only a validated reply advances. This call never starts a schedule,
     /// never injects a rule into a turn and never writes a repository file.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
@@ -2068,8 +2082,9 @@ impl WorkspaceIntelligenceApp {
     /// deliberately **not** required here; that gate belongs to learning, and this entry learns
     /// nothing.
     ///
-    /// The write runs under this host's exclusive pass, so it never lands in the middle of a scan or
-    /// a merge of this host ([`SCOPE_BUSY_CODE`] rather than queueing), and the control generation
+    /// The write runs under this workspace's own exclusive registration, so it never lands in the
+    /// middle of a scan or a merge of this workspace ([`SCOPE_BUSY_CODE`] rather than queueing), and
+    /// the control generation
     /// read in the same call is stored with the rule, so an audit reader can name the record it was
     /// written under. The store itself is the compare-and-swap for the document it writes, under its
     /// own cross-process lock and checkpoint; this call writes no control record and therefore has no
@@ -2088,28 +2103,36 @@ impl WorkspaceIntelligenceApp {
         workspace_id: &str,
         rule_text: &str,
     ) -> Result<WorkspaceRuleAddView, AppRefusal> {
-        // The admission first, the pass second. A workspace this host does not govern - a remote one
-        // above all - is refused with its own code, so it can never answer `scope_busy` instead, and
-        // a refused call never takes (and so never blocks) the host-wide pass another scope's scan
-        // needs. The store re-reads the document under its own lock after this, so resolving the
-        // scope before the pass costs nothing.
+        // The admission first, this scope's registration second. A workspace this host does not
+        // govern - a remote one above all - is refused with its own code, so it can never answer
+        // `scope_busy` instead, and a refused call never takes (and so never blocks) the
+        // registration another workspace's scan needs. The store re-reads the document under its
+        // own lock after this, so resolving the scope before the registration costs nothing.
         let governed = self.governed_scope(workspace_id).await?;
-        let Some(_pass) = self.host.try_begin_exclusive_pass() else {
-            return Ok(WorkspaceRuleAddView::refused(super::rescan::SCOPE_BUSY_CODE));
+        let _pass = match self.host.try_begin_exclusive_pass(&governed.1.as_str()) {
+            Ok(guard) => guard,
+            Err(ExclusivePassRefusal::Busy) => {
+                return Ok(WorkspaceRuleAddView::refused(
+                    super::rescan::SCOPE_BUSY_CODE,
+                ))
+            }
+            Err(ExclusivePassRefusal::Stopping) => {
+                return Ok(WorkspaceRuleAddView::refused(HOST_STOPPING_CODE))
+            }
         };
         self.add_workspace_rule_under_pass(governed, workspace_id, rule_text)
             .await
     }
 
-    /// The write body, split out so a caller that already holds this host's exclusive pass can reach
-    /// it without taking the pass twice.
+    /// The write body, split out so a caller that already holds this scope's exclusive registration
+    /// can reach it without taking the registration twice.
     ///
-    /// The pass is this host's one mutual exclusion fact and it is not reentrant. This entry is
-    /// private and has exactly one caller today - [`Self::add_workspace_rule`], which resolves the
-    /// scope, takes the pass and calls it - so it exists as a seam rather than as a second entry
-    /// point: nothing else in this tree holds the pass and writes a rule. A caller that ever does
-    /// must pass the governed scope it already resolved (this entry runs no admission of its own) and
-    /// must not take the pass again.
+    /// The registration is this scope's one mutual exclusion fact and it is not reentrant. This
+    /// entry is private and has exactly one caller today - [`Self::add_workspace_rule`], which
+    /// resolves the scope, takes the registration and calls it - so it exists as a seam rather than
+    /// as a second entry point: nothing else in this tree holds a registration and writes a rule. A
+    /// caller that ever does must pass the governed scope it already resolved (this entry runs no
+    /// admission of its own) and must not take the registration again.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "agent-runtime"))]
     async fn add_workspace_rule_under_pass(
         &self,
@@ -4267,13 +4290,13 @@ mod tests {
         assert!(!conflicted.effective);
     }
 
-    /// A workspace this host does not govern is refused by the admission, not by the host-wide
-    /// pass: the pass is taken only for a scope that can actually be written, so a remote workspace
-    /// answers its own refusal instead of `scope_busy`, and a refused call never blocks another
-    /// scope's scan.
+    /// A workspace this host does not govern is refused by the admission, not by the registration:
+    /// the registration is taken only for a scope that can actually be written, so a remote
+    /// workspace answers its own refusal instead of `scope_busy`, and a refused call never takes
+    /// (and so never blocks) the registration another workspace's scan needs.
     #[cfg(all(feature = "workspace-intelligence-host", feature = "test-support"))]
     #[tokio::test]
-    async fn a_rule_entry_refuses_a_foreign_scope_before_it_takes_the_host_pass() {
+    async fn a_rule_entry_refuses_a_foreign_scope_before_it_takes_its_registration() {
         use openbitfun_services_core::runtime_ownership::RuntimeDeployment;
 
         use super::super::host::WorkspaceIntelligenceHost;
@@ -4281,6 +4304,7 @@ mod tests {
             enable_workspace, seed_assistant_workspace, seed_local_workspace, seed_remote_workspace,
             test_path_manager,
         };
+        use super::super::scoped_read_io::resolve_scope_handle;
         use super::super::WorkspaceIntelligenceHostSurface;
 
         const WORKSPACE_ID: &str = "workspace-pass-local";
@@ -4293,7 +4317,7 @@ mod tests {
             .await
             .expect("seed one local workspace");
         // The anchor and the control record are what make this scope governed, so it is the one
-        // scope whose write can reach the pass.
+        // scope whose write can reach a registration.
         enable_workspace(&paths, WORKSPACE_ID)
             .await
             .expect("the local scope enables");
@@ -4309,12 +4333,17 @@ mod tests {
         )
         .await;
         let app = host.app();
+        let scope = resolve_scope_handle(&paths, WORKSPACE_ID)
+            .await
+            .expect("the governed scope resolves")
+            .1;
 
-        // Another scope's pass is running: a governed write would answer `scope_busy`, and that is
-        // exactly the answer these three scopes must NOT give, because their admission decides first.
+        // The governed scope's own pass is running: a governed write of that scope would answer
+        // `scope_busy`, and that is exactly the answer these three scopes must NOT give, because
+        // their admission decides first.
         let pass = host
-            .try_begin_exclusive_pass()
-            .expect("the pass is free before this test takes it");
+            .try_begin_exclusive_pass(&scope.as_str())
+            .expect("the registration is free before this test takes it");
 
         assert_eq!(
             app.add_workspace_rule(REMOTE_ID, "prefer unit tests")
@@ -4322,7 +4351,7 @@ mod tests {
                 .expect_err("a remote workspace is refused")
                 .code(),
             "remote_workspace_unsupported",
-            "the remote refusal is not preempted by the pass"
+            "the remote refusal is not preempted by the registration"
         );
         assert_eq!(
             app.add_workspace_rule("workspace-pass-absent", "prefer unit tests")
@@ -4330,7 +4359,7 @@ mod tests {
                 .expect_err("an unknown workspace is refused")
                 .code(),
             "workspace_not_found",
-            "a scope this catalogue does not hold never reaches the pass either"
+            "a scope this catalogue does not hold never reaches a registration either"
         );
         let assistant = app
             .add_workspace_rule(ASSISTANT_ID, "prefer unit tests")
@@ -4339,15 +4368,15 @@ mod tests {
         assert_ne!(
             assistant.code(),
             "scope_busy",
-            "a scope of another class answers its own refusal, never the pass's code"
+            "a scope of another class answers its own refusal, never the registration's code"
         );
 
-        // And the pass is still usable: a governed write answers `scope_busy` while it is held, so
-        // the assertions above were not passing because the pass was somehow free.
+        // And the registration is still held: a governed write of that very scope answers
+        // `scope_busy`, so the assertions above were not passing because it was somehow free.
         assert_eq!(
             app.add_workspace_rule(WORKSPACE_ID, "prefer unit tests")
                 .await
-                .expect("a busy host answers, it does not fail")
+                .expect("a busy scope answers, it does not fail")
                 .code,
             "scope_busy"
         );

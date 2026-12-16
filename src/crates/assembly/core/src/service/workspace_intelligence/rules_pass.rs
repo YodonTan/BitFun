@@ -12,8 +12,10 @@
 //! 1. The admission of the rescan entry, unchanged: this host's scope is resolved, the tier must be
 //!    `Intelligent`, and the control generation the stores are fenced with is read from the
 //!    authoritative control record.
-//! 2. The host's exclusive pass. A busy host answers [`SCOPE_BUSY_CODE`] without waiting and
-//!    without touching a store, and the guard is released on every exit path.
+//! 2. This scope's exclusive registration. A scope whose own pass is already running answers
+//!    [`SCOPE_BUSY_CODE`] without waiting and without touching a store, a draining or stopped host
+//!    answers [`HOST_STOPPING_CODE`], and the guard is released on every exit path. Another
+//!    workspace's pass never reaches this step: the registration is keyed by canonical scope.
 //! 3. The workspace's own model reference is resolved *before* anything is frozen, so an absent or
 //!    unresolvable reference answers [`SCAN_MODEL_UNRESOLVABLE_CODE`] with nothing read, nothing
 //!    frozen and nothing advanced. Only the reference the control record names is used: no default
@@ -122,7 +124,7 @@ use sha2::{Digest, Sha256};
 use crate::infrastructure::PathManager;
 
 use super::catalog_readonly::read_persisted_catalog;
-use super::host::WorkspaceIntelligenceHost;
+use super::host::{ExclusivePassRefusal, WorkspaceIntelligenceHost, HOST_STOPPING_CODE};
 use super::mode::{WorkspaceIntelligenceTier, WorkspaceModelRef};
 #[cfg(test)]
 use super::mode::WorkspaceModelResolution;
@@ -879,7 +881,8 @@ pub(crate) async fn scan_rules_once(
 ///
 /// The deadline bounds both model calls the pass makes - the one generation and the one semantic
 /// classification - and the two are **sequential**, so a worst-case pass waits about twice the
-/// deadline while it holds the host-wide exclusive fence. It is a parameter so a caller can state
+/// deadline while it holds its own scope's exclusive registration. It is a parameter so a caller
+/// can state
 /// the one value the pass otherwise owns, and so a test can bound it in milliseconds; the
 /// production entry above states [`GENERATION_DEADLINE`].
 pub(crate) async fn scan_rules_once_with_deadline(
@@ -903,10 +906,13 @@ pub(crate) async fn scan_rules_once_with_deadline(
     let Some(control) = control_facts(paths, &scope_id).await else {
         return ScanReport::refused(SCAN_CONTROL_UNAVAILABLE_CODE);
     };
-    // The fence is taken before a store is opened, so a busy scope reads nothing, freezes nothing
-    // and asks no model. The guard is held across the whole pass and dropped on every exit path.
-    let Some(_pass) = host.try_begin_exclusive_pass() else {
-        return ScanReport::refused(SCOPE_BUSY_CODE);
+    // The scope's registration is taken before a store is opened, so a busy scope reads nothing,
+    // freezes nothing and asks no model, and a host that is draining or stopped starts no pass at
+    // all. The guard is held across the whole pass and dropped on every exit path.
+    let _pass = match host.try_begin_exclusive_pass(&scope_id) {
+        Ok(guard) => guard,
+        Err(ExclusivePassRefusal::Busy) => return ScanReport::refused(SCOPE_BUSY_CODE),
+        Err(ExclusivePassRefusal::Stopping) => return ScanReport::refused(HOST_STOPPING_CODE),
     };
     // The model is resolved before anything is frozen: an absent or unresolvable reference is a
     // refusal with nothing read and nothing pinned.
@@ -2247,9 +2253,10 @@ async fn classify_candidates(
             .collect(),
     };
     // The classification is a bounded step like the generation, and for the same reason: it is a
-    // model call, this pass holds the host-wide exclusive fence while it runs, and a classifier that
-    // never answers would pin every other scope's scan and rescan at `scope_busy` for the life of
-    // the process. On elapse the verdicts are abandoned and reported; the proposals stay pending
+    // model call, this pass holds its own scope's exclusive registration while it runs, and a
+    // classifier that never answers would pin this scope's own scan, reset and settings writes at
+    // `scope_busy` for the life of the process. On elapse the verdicts are abandoned and reported;
+    // the proposals stay pending
     // with no verdict and the pass settles the input it generated from, because a classification is
     // a refinement of a recorded proposal, never a precondition for settling it.
     let verdicts = match tokio::time::timeout(deadline, dedup.classify(request)).await {

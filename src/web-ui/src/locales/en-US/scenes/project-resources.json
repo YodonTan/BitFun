@@ -133,13 +133,14 @@
         "nothing_selected": "No model was selected, so there was nothing to clear.",
         "selection_unresolvable": "This model cannot be used right now, so nothing was changed.",
         "blank_model_reference": "The host received no model reference, so nothing was changed.",
+        "scope_busy": "This project is running a pass right now, so nothing was changed. Wait for that pass to finish and try again.",
         "other": "The host answered {{code}}."
       }
     },
     "rules": {
       "title": "Learned rules",
       "description": "A scan reads this project's conversations and proposes rules. A candidate becomes a rule only when you approve it, or when a merge you press applies it. A rule you write yourself is in force as soon as you add it.",
-      "noBackgroundLearning": "Rules are learned only when you run a scan or a rescan, and merged only when you press Merge: nothing scans or merges on a schedule, when the workspace is opened, or while you are working. A learned rule takes effect only when you approve it, or when the merge you pressed applies it.",
+      "noBackgroundLearning": "Rules are learned only when you run a scan, and merged only when you press Merge: nothing scans or merges on a schedule, when the workspace is opened, or while you are working. A rescan only resets this project's learning progress and learns nothing itself, so press Run scan again to read the input from the start. A learned rule takes effect only when you approve it, or when the merge you pressed applies it.",
       "aiUnavailable": "AI learning is unavailable for this project right now: no governance model is selected, or the selected one cannot be used. Rules you approved or wrote yourself are still in force and are still injected.",
       "scan": "Run scan",
       "rescan": "Rescan",
@@ -186,6 +187,7 @@
         "limitReached": "This project already holds as many rules written by you as this version allows.",
         "duplicate": "This project already has a rule in force with exactly this text, so no new rule was written: one text is effective once per project.",
         "off": "Workspace intelligence is off for this project, so no rule can be written here. Turn it on first.",
+        "busy": "No rule was written: this project is running a pass right now. Wait for that pass to finish and try again.",
         "otherCode": "The host answered {{code}}."
       },
       "modelValue": "Model {{model}}",
@@ -231,6 +233,7 @@
         "otherCode": "The host answered {{reason}} and wrote nothing else.",
         "code": {
           "merged": "Merged. The proposals the check found clearly new are now in force.",
+          "scope_busy": "Nothing was applied: this project is running a pass right now, so the merge was not started. Wait for that pass to finish and run the merge again.",
           "nothing_applied": "Nothing applied: the check found no proposal it could apply on its own, so every proposal stayed a proposal.",
           "already_merged": "This merge was already recorded; nothing was applied twice.",
           "no_pending_candidates": "No merge ran: this project has no pending proposal.",
@@ -267,10 +270,12 @@
         "remote_workspace_unsupported": "This project lives on another machine, so this version cannot scan or learn rules for it.",
         "scope_not_intelligent": "AI learning needs workspace intelligence and a governance model for this project, and one of the two is missing.",
         "scope_not_intelligent_off": "Workspace intelligence is off for this project, so no AI learns rules here and no rule is injected. Turn it on first.",
-        "scope_not_intelligent_baseline": "Workspace intelligence is on for this project, but no governance model is selected, so AI cannot learn new rules here. Select a model first; rules you already approved or wrote are still injected."
+        "scope_not_intelligent_baseline": "Workspace intelligence is on for this project, but no governance model is selected, so AI cannot learn new rules here. Select a model first; rules you already approved or wrote are still injected.",
+        "scope_busy": "A pass is running for this project right now, so nothing was started. Wait for that pass to finish and try again."
       },
       "failure": {
-        "modelUnresolvable": "The governance model selected for this project is unavailable right now, so no rule is learned until it resolves or you select another model. Rules you already approved are kept."
+        "modelUnresolvable": "The governance model selected for this project is unavailable right now, so no rule is learned until it resolves or you select another model. Rules you already approved are kept.",
+        "transportTimeout": "The frontend stopped waiting for this answer. Nothing was cancelled: the host may still be running it, and nothing was retried automatically."
       },
       "code": {
         "generated": "Generated",
