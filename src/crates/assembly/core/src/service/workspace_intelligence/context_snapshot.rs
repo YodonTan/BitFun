@@ -589,23 +589,27 @@ fn overview_digest(overview: &[SessionOverview]) -> String {
 
 /// A deterministic digest over ordered content. It never reads a clock and never depends on the
 /// order the caller happened to pass its facts in.
-struct ContentDigest {
+///
+/// It is visible to the sibling `session_context` module on purpose: the session-private tail
+/// identity has to be derived by the same rule as a shared segment's, so there is one digest in this
+/// tree and not two that could drift apart.
+pub(super) struct ContentDigest {
     hasher: Sha256,
 }
 
 impl ContentDigest {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             hasher: Sha256::new(),
         }
     }
 
-    fn text(&mut self, value: &str) {
+    pub(super) fn text(&mut self, value: &str) {
         self.hasher.update(value.as_bytes());
         self.hasher.update([0u8]);
     }
 
-    fn optional(&mut self, value: Option<&str>) {
+    pub(super) fn optional(&mut self, value: Option<&str>) {
         match value {
             Some(text) => {
                 self.hasher.update([1u8]);
@@ -615,7 +619,7 @@ impl ContentDigest {
         }
     }
 
-    fn number(&mut self, value: u64) {
+    pub(super) fn number(&mut self, value: u64) {
         self.hasher.update(value.to_be_bytes());
     }
 
@@ -633,7 +637,7 @@ impl ContentDigest {
         self.hasher.update([u8::from(value)]);
     }
 
-    fn finish(self) -> String {
+    pub(super) fn finish(self) -> String {
         hex::encode(self.hasher.finalize())
     }
 }

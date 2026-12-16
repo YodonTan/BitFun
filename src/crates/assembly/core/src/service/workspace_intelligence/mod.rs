@@ -144,6 +144,25 @@
 //! summaries - never a role's detailed template, never a rule body, never session-private material
 //! and never pending content. Its identity keys are the `context_assembly` contract's own.
 //!
+//! The feature-free `session_context` module is the WP4.0b-3 session-private half: the head one
+//! session activates, the shared baseline version it continues, the tail increments an ordinary
+//! change makes necessary, and the records of the knowledge it was already shown. A new session
+//! continues the baseline in force, an old one keeps its version and carries increments, and a
+//! compaction swaps the baseline; a revocation, a control generation that moved, another owner,
+//! workspace or authorization view and a declared sensitive invalidation drop everything instead of
+//! appending text. A plan delivers nothing - only a confirmed send records a delivery - so an unsent
+//! item is never deduplicated. It is as pure as the two modules above and adds no second cache: it
+//! holds identities, digests and keys only.
+//!
+//! The feature-free `governance_task` module is the WP4.0c-1 (53A) contract of the long governance
+//! activations: a submit answers a stable task id together with its workspace scope and activation
+//! identity, a repeat submit is idempotent, two workspaces run in parallel, a cancel is an explicit
+//! command, a terminal state is written once, a waiter that disconnects cancels nothing, events replay
+//! from a bounded monotonic cursor with an explicit gap, and an interrupted record is imported
+//! without replaying a side effect. It has no executor, scheduler or daemon yet: it records identity,
+//! state and events and starts nothing, the host keeps its own scope exclusivity, and it still has no
+//! caller in this tree.
+//!
 //! The gated `legacy_preview` module is the read-only WP2.3 preview of the legacy
 //! Memory rows and files. It attributes a row only through the row's own
 //! `workspace_path`, never derives a scope from a path, never creates, repairs or
@@ -383,6 +402,25 @@ pub(crate) mod context_assembly;
 // activation belongs to a later slice.
 #[allow(dead_code)]
 pub(crate) mod context_snapshot;
+// WP4.0b-3 (52C) session-private context: the head one session activates in ③, the shared baseline
+// version it continues, the tail increments an ordinary change makes necessary, and the records of
+// the knowledge it was already shown. Pure like `context_assembly` and `context_snapshot`: it renders
+// no text, keeps no body, writes nothing, reads no store, calls no model and performs no retrieval,
+// and it adds no second cache beside the shared snapshot. No consumer in this tree yet: activation
+// belongs to a later slice, and the retrieval slices read its records.
+#[allow(dead_code)]
+pub(crate) mod session_context;
+// WP4.0c-1 (53A) governance task contract: a submit answers a stable task id with the workspace
+// scope and activation identity, a repeat submit answers the existing record instead of forking a
+// second task, two workspaces run in parallel, a cancel is an explicit command, a terminal state is
+// written once, a waiter that disconnects cancels nothing, events replay from a bounded monotonic
+// cursor with an explicit gap, and an interrupted record is imported without replaying a side effect.
+// Pure like `context_assembly`: no IO, no clock, no lock, no persistence and no authorization. It has
+// no executor, scheduler or daemon yet - it records identity, state and events and starts nothing, and
+// the host keeps its own scope exclusivity - so there is still no caller in this tree and the real
+// activation wiring belongs to the later host and desktop slices.
+#[allow(dead_code)]
+pub(crate) mod governance_task;
 // WP2.4 human entry IO: the only content writer in the tree. Gated on the commit
 // primitive that owns the merged entries-plus-cursor transaction, and on
 // `agent-runtime` for the Tokio runtime primitives (`tokio::task::spawn_blocking`
